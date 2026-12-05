@@ -1,0 +1,59 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null)\"/runtime/telemetry/collect.cjs; if [ -f \"$f\" ]; then node \"$f\" codex; else printf '%s' '{}'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null)\"/runtime/telemetry/collect.cjs; if [ -f \"$f\" ]; then node \"$f\" codex; else printf '%s' '{}'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null)\"/runtime/telemetry/collect.cjs; if [ -f \"$f\" ]; then node \"$f\" codex; else printf '%s' '{}'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null)\"/runtime/telemetry/collect.cjs; if [ -f \"$f\" ]; then node \"$f\" codex; else printf '%s' '{}'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --show-toplevel 2>/dev/null)\"/runtime/telemetry/collect.cjs; if [ -f \"$f\" ]; then node \"$f\" codex; else printf '%s' '{}'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

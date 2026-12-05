@@ -1249,6 +1249,56 @@
           null
         ]
       ]
+    },
+    {
+      "id": "factory-telemetry",
+      "name": "Factory telemetry",
+      "area": "Brain upkeep",
+      "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
+      "steps": [
+        [
+          "Register the hooks for every harness in the registry on each pull, keeping every other setting (Claude Code, Codex and Antigravity command hooks, a Pi extension)",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Normalize a harness's hook payload to one event, keeping no prompt, command or tool content",
+          "det",
+          "runtime/telemetry/core.cjs",
+          ""
+        ],
+        [
+          "Derive project, branch, ticket, persona and Herdr pane from the checkout and the tab label",
+          "det",
+          "runtime/telemetry/core.cjs",
+          ""
+        ],
+        [
+          "Append the event as one line to a private local file, printing only what the harness requires",
+          "det",
+          "runtime/telemetry/collect.cjs",
+          ""
+        ],
+        [
+          "Summarize sessions: waits on a person, interventions, acts, failures, and which session started which",
+          "det",
+          "runtime/telemetry/read.cjs",
+          ""
+        ],
+        [
+          "Onboard a harness: register, probe that one event arrives and nothing reaches the agent, report what it cannot report",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Trust a project's hooks in Codex, so its events start arriving",
+          "human",
+          null,
+          ""
+        ]
+      ]
     }
   ]
 }

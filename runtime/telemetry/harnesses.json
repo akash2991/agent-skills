@@ -1,0 +1,82 @@
+{
+  "formats": {
+    "claude-hooks": "A JSON settings file with `hooks.<Event>` arrays of `{ matcher?, hooks: [{ type, command, timeout }] }` (Claude Code's shape).",
+    "antigravity-hooks": "A JSON file of named hooks: `<name>.<Event>` arrays, flat for session events and grouped under a matcher for tool events.",
+    "pi-extension": "A Pi settings file whose `extensions` array names a JavaScript module."
+  },
+  "harnesses": {
+    "claude": {
+      "label": "Claude Code",
+      "format": "claude-hooks",
+      "config": ".claude/settings.json",
+      "root": "\"$CLAUDE_PROJECT_DIR\"",
+      "stdout": "",
+      "events": {
+        "SessionStart": "session.start",
+        "UserPromptSubmit": "prompt",
+        "PostToolUse": "tool",
+        "PostToolUseFailure": "tool.fail",
+        "PermissionRequest": "permission",
+        "Notification": "notify",
+        "SubagentStart": "subagent.start",
+        "SubagentStop": "subagent.stop",
+        "Stop": "turn.end",
+        "StopFailure": "turn.fail",
+        "PreCompact": "compact",
+        "SessionEnd": "session.end"
+      },
+      "notes": []
+    },
+    "codex": {
+      "label": "Codex CLI",
+      "format": "claude-hooks",
+      "config": ".codex/hooks.json",
+      "root": "\"$(git rev-parse --show-toplevel 2>/dev/null)\"",
+      "stdout": "{}",
+      "events": {
+        "SessionStart": "session.start",
+        "UserPromptSubmit": "prompt",
+        "PostToolUse": "tool",
+        "PermissionRequest": "permission",
+        "Stop": "turn.end"
+      },
+      "notes": [
+        "Codex runs a project's hooks only after a person trusts them in Codex; until then no event arrives.",
+        "No session-end, subagent, compaction or failed-turn event."
+      ]
+    },
+    "antigravity": {
+      "label": "Antigravity CLI (agy)",
+      "format": "antigravity-hooks",
+      "config": ".agents/hooks.json",
+      "root": "..",
+      "stdout": "{}",
+      "events": {
+        "SessionStart": "session.start",
+        "PreInvocation": "invoke",
+        "PostToolUse": "tool",
+        "Stop": "turn.end"
+      },
+      "notes": [
+        "No prompt event: the first model call after a turn ends is counted as the prompt.",
+        "No permission, session-end, subagent or compaction event."
+      ]
+    },
+    "pi": {
+      "label": "Pi",
+      "format": "pi-extension",
+      "config": ".pi/settings.json",
+      "events": {
+        "session_start": "session.start",
+        "input": "prompt",
+        "tool_execution_end": "tool",
+        "agent_end": "turn.end",
+        "session_compact": "compact",
+        "session_shutdown": "session.end"
+      },
+      "notes": [
+        "No permission event."
+      ]
+    }
+  }
+}

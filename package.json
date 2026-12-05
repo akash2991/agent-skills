@@ -1,6 +1,6 @@
 {
   "name": "agent-brain",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "engines": {
     "node": ">=22"
@@ -26,6 +26,9 @@
     "runtime/langfuse/package-lock.json",
     "runtime/langfuse/README.md",
     "runtime/guard/*.cjs",
+    "runtime/telemetry/*.cjs",
+    "runtime/telemetry/harnesses.json",
+    "runtime/telemetry/README.md",
     "agents/**",
     "references/**",
     "templates/**",
@@ -50,6 +53,7 @@
     "scripts/lib/langfuse.js",
     "scripts/lib/native-settings.js",
     "scripts/lib/guard-install.js",
+    "scripts/lib/telemetry-install.js",
     "scripts/lib/artifact-sync-settings.js"
   ],
   "scripts": {

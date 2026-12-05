@@ -196,6 +196,10 @@ function collectBuildFiles(buildRoot) {
       add(`.agent-brain/guard/${relative.slice('runtime/guard/'.length)}`, info);
       continue;
     }
+    if (relative.startsWith('runtime/telemetry/')) {
+      add(`.agent-brain/telemetry/${relative.slice('runtime/telemetry/'.length)}`, info);
+      continue;
+    }
     if (relative.startsWith('skills/')) {
       for (const host of skillHosts) add(`${host}/${relative}`, relocateSharedLinks(relative, info));
       continue;
