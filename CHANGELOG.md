@@ -10,7 +10,7 @@ Every version of the brain a project can install, newest first. The version is `
 - FAC-39 — Antigravity (`agy`) artifact sync (`documentation` W12) support: `agent-brain pull` registers the `Stop` hook in `.agents/hooks.json` (`agent-brain-artifact-sync`), and `artifact-sync.js` + `validate-models.js` now support running `artifact-sync` on `agy` alongside `claude` and `pi`.
 
 ### Fixed
-- FAC-47 — `runtime/guard/guard.cjs` now allows inline `git -c <key>=<value>` options with quoted dynamic values only for known data-valued keys (such as `http.extraHeader`, `user.name`) and safe `echo`/`printf` `credential.helper` forms, while continuing to block unknown keys, splitting/multiword expansions, execution-bearing keys (`core.fsmonitor`, `core.pager`, arbitrary `credential.helper=!$CMD`), inline aliases/includes, and short boolean `gh pr merge -d=true` flags.
+- FAC-47 — `runtime/guard/guard.cjs` now applies one execution-aware allowlist across `-c`, `--config-env`, and `GIT_CONFIG_*` (allowing data-valued keys like `http.extraHeader`, `user.*`, `color.*` and explicitly trusted `credential.helper` forms such as `!gh auth git-credential`, `store`, or `""`, while failing closed on execution-bearing keys, aliases/includes, malformed encodings, splitting/multiword expansions, and short boolean `gh pr merge -d=true` flags).
 
 ## 1.0.0 - 2026-11-28
 

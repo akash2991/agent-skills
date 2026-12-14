@@ -122,8 +122,9 @@ const BLOCKED = [
   'gh pr merge 46 --merge "$(printf \'a -d b\')"', // a substituted value that is not an option's value could be -d
   // inline aliases, and text that cannot be parsed but names the commands
   'git -c alias.nuke="branch -D" nuke x', 'git -c "$ALIAS" nuke x', 'git -c "${P}credential.helper=x" push origin feat', 'git -c credential.helper=$VAL push origin feat', 'git -c include.path="$CFG" status', 'git -c"$ALIAS" nuke x', 'git -c credential.helper="!f() { echo $(git branch -D x); }; f" push origin feat', 'X="git branch -D x"; git -c credential.helper="!$X" push origin feat',
-  'git -c credential.helper="!$CMD" push origin feat', 'git -c credential.helper="!f() { $CMD; }; f" push origin feat', 'git -c credential.helper="$HELPER" push origin feat',
-  'git -c core.fsmonitor="$CMD" status', 'git -c core.pager="$CMD" log', 'git -c core.sshCommand="$CMD" fetch', 'git -c core.editor="$CMD" commit', 'git -c diff.external="$CMD" diff',
+  'git -c credential.helper="!f() { echo username=x-access-token; echo password=$(gh auth token); }; f" push origin feat', 'git -c credential.helper="!$CMD" push origin feat', 'git -c credential.helper="!f() { $CMD; }; f" push origin feat', 'git -c credential.helper="$HELPER" push origin feat',
+  'git --config-env=credential.helper=HELPER push origin feat', 'git --config-env=core.fsmonitor=EVIL status', 'git -c filter.x.process=/tmp/evil status',
+  'git -c core.fsmonitor=/tmp/evil status', 'git -c core.fsmonitor="$CMD" status', 'git -c core.pager="$CMD" log', 'git -c core.sshCommand="$CMD" fetch', 'git -c core.editor="$CMD" commit', 'git -c diff.external="$CMD" diff',
   'set -- user worktree prune; git -c user.name="$@"', 'git -c user.name="${@}" status', 'git -c user.name="${arr[@]}" status', 'gh pr merge 5 --squash -t"$@"',
   'gh pr merge 52 -d=true', 'gh pr merge 52 -sd=true', 'gh pr merge 52 -d=1', 'gh pr merge 52 -ds=false',
   'git branch -D "unterminated', 'gh pr merge 1 -d "unterminated',
@@ -174,10 +175,10 @@ const ALLOWED = [
   "git worktree list | xargs echo",
   "find . -name \"*.js\" | xargs git add",
   "git -c user.name=x commit -m \"about git branch\"",
-  'git -c credential.helper="!f() { echo username=x-access-token; echo password=$(gh auth token); }; f" push origin feat',
-  'git -c credential.helper="!f() { echo password=$TOKEN; }; f" push origin feat',
-  'git -ccredential.helper="!f() { echo password=$(gh auth token); }; f" push origin feat',
+  "git -c credential.helper='!gh auth git-credential' push origin feat",
+  'git -c credential.helper="" -c credential.helper=store push origin feat',
   'git -c http.extraHeader="Authorization: Bearer $TOKEN" push origin feat',
+  'git --config-env=http.extraHeader=AUTH_HDR push origin feat',
   'git -c user.name="$NAME" commit -m "chore: update"',
   'git -C"$DIR" status',
   `echo ${LONG}`,
@@ -318,13 +319,10 @@ test('Antigravity hook denies guarded commands, denies malformed/missing-command
   const body = JSON.parse(denied.stdout);
   assert.equal(body.decision, 'deny');
   assert.match(body.reason, /branch guard/);
-  // Terminal input channel (`manage_task` send_input) is also guarded; non-input actions pass through.
-  const deniedInput = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input', Input: 'git branch -D feat\n' } } }));
+  // Terminal input channel (`manage_task` send_input) is denied fail-closed because chunks can be split; non-input actions pass through.
+  const deniedInput = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input', Input: 'git status\n' } } }));
   assert.equal(deniedInput.status, 0, deniedInput.stderr);
   assert.equal(JSON.parse(deniedInput.stdout).decision, 'deny');
-  const okInput = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input', Input: 'git status\n' } } }));
-  assert.equal(okInput.status, 0, okInput.stderr);
-  assert.deepEqual(JSON.parse(okInput.stdout), { decision: 'allow' });
   const okStatus = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'status', TaskId: 't1' } } }));
   assert.equal(okStatus.status, 0, okStatus.stderr);
   assert.deepEqual(JSON.parse(okStatus.stdout), { decision: 'allow' });
@@ -366,10 +364,13 @@ test('PATH shims (FAC-49) resolve across multiple installs without recursion, en
   assert.match(checkArgv('git', ['worktree', 'remove', 'wt']), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'alias.nuke=branch -D'" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'core.fsmonitor=/tmp/evil'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'filter.x.process=/tmp/evil'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "unquoted=bad" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'credential.helper=!sh /tmp/evil'" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'includeIf.gitdir:/tmp/.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'filter.x.process', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!sh /tmp/evil' }), /branch guard/);
   assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui=auto'" }), null);
   assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'Authorization: Bearer x' }), null);
@@ -395,15 +396,17 @@ test('PATH shims (FAC-49) resolve across multiple installs without recursion, en
   assert.equal(twoRes.status, 0, twoRes.stderr);
   assert.deepEqual(fs.readFileSync(countFile, 'utf8').trim().split('\n'), ['called'], 'real stand-in runs exactly once across two shim installs');
 
-  // Cleanup unwrappedEnv strips a differently named symlink to a shim dir, but keeps an unrelated `guard/bin`.
+  // Cleanup unwrappedEnv strips a differently named symlink to a shim dir, keeps an unrelated `guard/bin`, and never blocks on a FIFO.
   const { unwrappedEnv } = require('../skills/git-workflow-and-versioning/scripts/merge-pr');
   const linkedShim = path.join(tmpDir('linked-shim'), 'custom-shims');
   fs.symlinkSync(path.join(installA, 'guard/bin'), linkedShim);
   const unrelatedGuardBin = path.join(tmpDir('unrelated'), 'guard', 'bin');
   fs.mkdirSync(unrelatedGuardBin, { recursive: true });
   fs.writeFileSync(path.join(unrelatedGuardBin, 'git'), '#!/bin/sh\necho custom\n', { mode: 0o755 });
-  const stripped = unwrappedEnv({ PATH: [linkedShim, unrelatedGuardBin, '/usr/bin'].join(path.delimiter) }).PATH.split(path.delimiter);
-  assert.deepEqual(stripped, [unrelatedGuardBin, '/usr/bin']);
+  const fifoDir = tmpDir('fifo-dir');
+  assert.equal(spawnSync('mkfifo', [path.join(fifoDir, 'git')]).status, 0);
+  const stripped = unwrappedEnv({ PATH: [linkedShim, fifoDir, unrelatedGuardBin, '/usr/bin'].join(path.delimiter) }).PATH.split(path.delimiter);
+  assert.deepEqual(stripped, [fifoDir, unrelatedGuardBin, '/usr/bin']);
 
   const binDir = path.join(ROOT, 'runtime/guard/bin');
   const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` };

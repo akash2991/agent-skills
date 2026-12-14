@@ -20,7 +20,10 @@ const SHIM_MARKER = '# agent-brain-guard-shim';
 function isGuardShimDir(dir) {
   for (const name of ['git', 'gh']) {
     try {
-      const fd = fs.openSync(path.join(dir, name), 'r');
+      const target = path.join(dir, name);
+      // Only open regular files: a FIFO/named pipe on PATH would block openSync indefinitely.
+      if (!fs.statSync(target).isFile()) continue;
+      const fd = fs.openSync(target, 'r');
       try {
         const buf = Buffer.alloc(256);
         const n = fs.readSync(fd, buf, 0, buf.length, 0);

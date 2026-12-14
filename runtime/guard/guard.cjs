@@ -362,39 +362,72 @@ function ghDelete(t) {
   return cluster(t, 'd', 'tbFAR');
 }
 
-// Keys Git never executes as a command or config include (strict allowlist for quoted dynamic `-c` values).
+// Keys Git never executes as a command or config include (strict allowlist for `-c`, `--config-env`, and `GIT_CONFIG_*`).
 const SAFE_DATA_CONFIG_KEY = /^(?:http(?:\.[^=]+)?\.extraheader|user\.(?:name|email|signingkey)|(?:commit|tag)\.gpgsign|push\.autosetupremote|pull\.rebase|fetch\.prune|(?:color|advice)\.[a-z0-9.-]+|init\.defaultbranch|safe\.directory|protocol\.version|gc\.auto|core\.(?:autocrlf|quotepath|filemode|longpaths|eol|safecrlf))$/i;
 const CREDENTIAL_HELPER_KEY = /^credential(?:\.[^=]+)?\.helper$/i;
-// Safe dynamic credential.helper shell form: only `echo`/`printf` emitting `username=`/`password=`/`protocol=`/`host=` lines.
-const SAFE_CREDENTIAL_SHELL = /^!(?:f\(\)\s*\{\s*)?(?:(?:echo|printf)\s+(?:username|password|protocol|host)=[^;&|`$()]*;?\s*)+(?:\};\s*f\s*)?$/;
-// Execution-bearing or alias/include config keys refused in GIT_CONFIG_* environment overrides.
-const EXEC_OR_ALIAS_CONFIG_KEY = /^(?:alias|include|includeif)\.|^(?:core\.(?:fsmonitor|sshcommand|pager|editor|hookspath|askpass)|diff\.external|sequence\.editor|gpg(?:\.[^=]+)?\.program|filter\.[^=]+\.(?:clean|smudge)|(?:merge|diff)tool\.[^=]+\.cmd|uploadpack\.|receive\.)/i;
+// Built-in non-shell credential helper name (no `!`, no path separator, no spaces).
+const BUILTIN_CREDENTIAL_HELPER = /^[a-z0-9._-]+$/i;
 
-function safeCredentialValue(val) {
-  return val === '' || val === '!gh auth git-credential' || SAFE_CREDENTIAL_SHELL.test(val);
+// Single execution-aware policy shared across `-c`, `--config-env`, and `GIT_CONFIG_*`:
+// - Known data-valued keys (`http.extraHeader`, `user.*`, `color.*`, ...) are allowed (including quoted dynamic
+//   values and `--config-env`), provided they carry no guarded-command mention or hidden mention.
+// - `credential.helper` / `credential.*.helper` is allowed ONLY for explicitly trusted literal forms:
+//   empty string `""`, a built-in helper name (`store`, `cache`, `osxkeychain`, ...), or exact `!gh auth git-credential`.
+// - `core.pager=cat` is allowed as an exact literal value.
+// - Every other key (aliases, includes, fsmonitor, sshCommand, filter.*.process, hooksPath, dynamic credential
+//   shells, unknown keys, or `--config-env` on non-data keys) fails closed.
+function configEntryUnsafe(key, val, { dynamic = false, fromEnv = false, hidden = null } = {}) {
+  if (!key) return true;
+  if (mentions(key) || mentions(val)) return true;
+  if (dynamic && hidden && hidden()) return true;
+  if (SAFE_DATA_CONFIG_KEY.test(key)) return false;
+  if (fromEnv || dynamic) return true;
+  if (/^core\.pager$/i.test(key) && val === 'cat') return false;
+  if (CREDENTIAL_HELPER_KEY.test(key)) {
+    return !(val === '' || val === '!gh auth git-credential' || BUILTIN_CREDENTIAL_HELPER.test(val));
+  }
+  return true;
 }
 
-// Inline `-c` / `--config-env` entry check:
-// - Literal non-alias/non-include entries without guarded-command mentions are allowed.
-// - Quoted, non-splitting dynamic values (`$VAR`, `$(...)`) are allowed ONLY for known data-valued keys
-//   (e.g. `http.extraHeader`, `user.name`) or the safe `echo`/`printf` credential.helper form, never for
-//   execution-bearing keys (`core.pager`, `core.fsmonitor`, `core.sshCommand`, arbitrary `credential.helper=!$CMD`).
-function inlineConfigUnsafe(w, prefixLen, hidden) {
+// Inline `-c` / `--config-env` word check using `configEntryUnsafe`.
+function inlineConfigUnsafe(w, prefixLen, hidden, fromEnv = false) {
   if (!w) return false;
   const body = w.text.slice(prefixLen);
-  if (mentions(body)) return true;
-  if (w.splits) return true;
+  if (mentions(body) || w.splits) return true;
   const eq = body.indexOf('=');
   const keyKnown = !w.unknown || (eq > 0 && w.firstUnknown > prefixLen + eq);
   if (!keyKnown) return true;
   const key = eq > 0 ? body.slice(0, eq) : body;
-  if (/^(?:alias|include|includeif)\./i.test(key)) return true;
-  if (!w.unknown) return false;
-  if (hidden && hidden()) return true;
-  if (SAFE_DATA_CONFIG_KEY.test(key)) return false;
   const val = eq > 0 ? body.slice(eq + 1) : '';
-  if (CREDENTIAL_HELPER_KEY.test(key) && SAFE_CREDENTIAL_SHELL.test(val)) return false;
-  return true;
+  return configEntryUnsafe(key, val, { dynamic: w.unknown, fromEnv, hidden });
+}
+
+// Strict parser for Git's single-quoted `GIT_CONFIG_PARAMETERS` list (`'key=val' 'key2=val2'`).
+// Returns null on any unsupported/malformed encoding so callers fail closed.
+function parseGitConfigParameters(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  const out = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    if (s[i] !== '\'') return null;
+    i++;
+    let item = '';
+    while (i < s.length) {
+      if (s[i] === '\'') {
+        if (s.startsWith("'\\''", i)) { item += '\''; i += 4; continue; }
+        i++;
+        break;
+      }
+      item += s[i++];
+    }
+    if (i < s.length && !/\s/.test(s[i])) return null;
+    const eq = item.indexOf('=');
+    out.push({ key: eq > 0 ? item.slice(0, eq) : item, val: eq > 0 ? item.slice(eq + 1) : '' });
+  }
+  return out;
 }
 
 // `git <global options> <subcommand> <args>`; `args` starts after `git`.
@@ -406,17 +439,17 @@ function gitRule(args, literalGit, hidden) {
     if (a.text === '-c' || a.text === '--config-env') {
       if (a.unknown) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
       const v = args[j + 1];
-      if (v && inlineConfigUnsafe(v, 0, hidden)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
+      if (v && inlineConfigUnsafe(v, 0, hidden, a.text === '--config-env')) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
       j += 2;
       continue;
     }
     if (/^-c./.test(a.text)) {
-      if (inlineConfigUnsafe(a, 2, hidden)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
+      if (inlineConfigUnsafe(a, 2, hidden, false)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
       j++;
       continue;
     }
     if (/^--config-env=/.test(a.text)) {
-      if (inlineConfigUnsafe(a, '--config-env='.length, hidden)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
+      if (inlineConfigUnsafe(a, '--config-env='.length, hidden, true)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
       j++;
       continue;
     }
@@ -650,32 +683,30 @@ function checkArgv(program, argv, env = {}) {
   if (!Array.isArray(argv)) return null;
   const words = argv.map(text => ({ text: String(text), unknown: false, quoted: true }));
   if (program === 'git') {
-    const entries = Object.entries(env || {});
-    for (const [key, val] of entries) {
-      if (!val || !/^GIT_CONFIG_(?:PARAMETERS|KEY_\d+|VALUE_\d+)$/.test(key)) continue;
-      if (mentions(val)) {
-        return reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias or command that hides a branch delete');
+    const cfgReason = reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias, include, or executable command that hides a branch delete');
+    const envObj = env || {};
+    if (envObj.GIT_CONFIG_PARAMETERS) {
+      const parsed = parseGitConfigParameters(envObj.GIT_CONFIG_PARAMETERS);
+      if (!parsed) return cfgReason;
+      for (const { key, val } of parsed) {
+        if (configEntryUnsafe(key, val, { dynamic: false, fromEnv: false })) return cfgReason;
       }
-      if (key === 'GIT_CONFIG_PARAMETERS') {
-        for (const match of String(val).matchAll(/'([^']*)'/g)) {
-          const item = match[1];
-          const eq = item.indexOf('=');
-          const cfgKey = eq > 0 ? item.slice(0, eq) : item;
-          const cfgVal = eq > 0 ? item.slice(eq + 1) : '';
-          if (EXEC_OR_ALIAS_CONFIG_KEY.test(cfgKey) || (CREDENTIAL_HELPER_KEY.test(cfgKey) && cfgVal.startsWith('!') && !safeCredentialValue(cfgVal))) {
-            return reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias, include, or executable command that hides a branch delete');
-          }
-        }
-        // Unquoted/malformed GIT_CONFIG_PARAMETERS carrying an execution/alias key: fail closed.
-        if (/(?:^|['"\s])(?:alias|include|includeif)\.|(?:^|['"\s])(?:core\.(?:fsmonitor|sshcommand|pager|editor|hookspath|askpass)|diff\.external|sequence\.editor|gpg(?:\.[^\s=]+)?\.program|filter\.[^\s=]+\.(?:clean|smudge)|(?:merge|diff)tool\.[^\s=]+\.cmd|uploadpack\.|receive\.)/i.test(val)) {
-          return reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias, include, or executable command that hides a branch delete');
-        }
-      } else if (key.startsWith('GIT_CONFIG_KEY_')) {
-        const idx = key.slice('GIT_CONFIG_KEY_'.length);
-        const cfgVal = String((env && env[`GIT_CONFIG_VALUE_${idx}`]) || '');
-        if (EXEC_OR_ALIAS_CONFIG_KEY.test(val) || (CREDENTIAL_HELPER_KEY.test(val) && cfgVal.startsWith('!') && !safeCredentialValue(cfgVal))) {
-          return reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias, include, or executable command that hides a branch delete');
-        }
+    }
+    if (envObj.GIT_CONFIG_COUNT !== undefined && envObj.GIT_CONFIG_COUNT !== '') {
+      if (!/^\d+$/.test(String(envObj.GIT_CONFIG_COUNT))) return cfgReason;
+      const count = Number(envObj.GIT_CONFIG_COUNT);
+      for (let i = 0; i < count; i++) {
+        const cfgKey = envObj[`GIT_CONFIG_KEY_${i}`];
+        const cfgVal = String(envObj[`GIT_CONFIG_VALUE_${i}`] ?? '');
+        if (typeof cfgKey !== 'string' || configEntryUnsafe(cfgKey, cfgVal, { dynamic: false, fromEnv: false })) return cfgReason;
+      }
+    }
+    for (const [k, v] of Object.entries(envObj)) {
+      if (!v || !/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(k)) continue;
+      if (k.startsWith('GIT_CONFIG_KEY_')) {
+        const idx = k.slice('GIT_CONFIG_KEY_'.length);
+        const cfgVal = String(envObj[`GIT_CONFIG_VALUE_${idx}`] ?? '');
+        if (configEntryUnsafe(String(v), cfgVal, { dynamic: false, fromEnv: false })) return cfgReason;
       }
     }
     return gitRule(words, true);

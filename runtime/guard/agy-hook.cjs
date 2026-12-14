@@ -42,16 +42,10 @@ process.stdin.on('end', () => {
   if (toolName === 'manage_task') {
     const action = args && typeof args.Action === 'string' ? args.Action : null;
     if (action !== 'send_input') respond({ decision: 'allow' });
-    const text = args && typeof args.Input === 'string' ? args.Input : undefined;
-    if (typeof text !== 'string') {
-      deny('Blocked by the branch guard (FAC-47): manage_task send_input is missing a readable Input string.');
-    }
-    let refusal;
-    try { refusal = checkCommand(text); } catch (error) {
-      deny(`Blocked by the branch guard (FAC-47): it failed while checking terminal input (${error.message}).`);
-    }
-    if (refusal) deny(refusal);
-    respond({ decision: 'allow' });
+    // Terminal input can be split across multiple send_input calls before a newline submits the
+    // command, so per-chunk inspection cannot reliably validate the assembled command. Fail closed
+    // and direct agents to run_command (or the verified cleanup scripts).
+    deny('Blocked by the branch guard (FAC-47): sending raw terminal input via `manage_task` (`send_input`) cannot be safely inspected across chunks. Run shell commands with `run_command` instead.');
   }
   // Explicitly unrelated tool calls pass through; missing/malformed tool calls or `run_command`
   // calls without a string command are denied fail-closed.
