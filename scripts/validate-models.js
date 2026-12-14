@@ -10,7 +10,7 @@
  *   - both files parse and have the expected shape
  *   - exactly two independent reviewers on different models (agy effort
  *     variants of one model are the same model), plus a synthesis
- *   - an artifact-sync entry on a harness the sync runner can start (artifact-sync.js: claude, pi; not agy),
+ *   - an artifact-sync entry on a harness the sync runner can start (artifact-sync.js: claude, pi, agy),
  *     and artifacts as { path, sources, then?, outputs? } (documentation W12); in this
  *     repository every artifact path and output exists
  *   - each model family runs on one harness: Codex models on pi, Claude

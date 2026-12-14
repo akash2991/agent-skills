@@ -6,7 +6,7 @@
 // the agent and gh are faked.
 
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -489,7 +489,7 @@ test('scope: only the flow map is exempt; Markdown, HTML, models.json and both e
   assert.deepEqual([...sync.exemptPaths(CONFIG.artifacts)].sort(), ['docs/flow-map.html', 'docs/flow-map.json']);
 });
 
-test('the brain repository maps its artifacts, and the hook is wired for Claude and Pi', () => {
+test('the brain repository maps its artifacts, and the hook is wired for Claude, Pi, and Antigravity', () => {
   const ROOT = path.resolve(__dirname, '..');
   const models = JSON.parse(fs.readFileSync(path.join(ROOT, 'models.json'), 'utf8'));
   assert.ok(models.artifacts.some(a => a.path === 'docs/flow-map.json' && a.outputs.includes('docs/flow-map.html')));
@@ -502,4 +502,16 @@ test('the brain repository maps its artifacts, and the hook is wired for Claude 
   const calls = [];
   require('../skills/documentation/scripts/artifact-sync-pi.js')({ on: event => calls.push(event) });
   assert.deepEqual(calls, ['agent_end']);
+  const agy = JSON.parse(fs.readFileSync(path.join(ROOT, '.agents/hooks.json'), 'utf8'));
+  assert.ok(agy['agent-brain-artifact-sync'].Stop.some(h => h.command.includes('skills/documentation/scripts/artifact-sync.js')));
+  // Antigravity runner builds the expected CLI invocation and `hook --json` emits valid JSON on stdout.
+  const [cmd, args] = sync.HARNESSES.agy({ model: 'gemini-4-hydrogen-high', effort: 'high' }, 'update docs');
+  assert.equal(cmd, 'agy');
+  assert.deepEqual(args.slice(0, 8), ['-p', 'update docs', '--model', 'gemini-4-hydrogen-high', '--effort', 'high', '--mode', 'accept-edits']);
+  assert.equal(args[8], '--settings');
+  assert.deepEqual(JSON.parse(args[9]), { permissions: { allow: ['read_file(*)', 'edit_file(*)', 'write_file(*)'], deny: ['command(*)'] } });
+  const out = spawnSync(process.execPath, [path.join(ROOT, 'skills/documentation/scripts/artifact-sync.js'), 'hook', '--json'],
+    { input: JSON.stringify({ cwd: os.tmpdir() }), encoding: 'utf8', env: { ...process.env, BRAIN_ARTIFACT_SYNC: '1' } });
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout), {});
 });

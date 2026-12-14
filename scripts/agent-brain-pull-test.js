@@ -11,7 +11,7 @@ const test = require('node:test');
 const { buildBrain, assertSafeOutput, splitFrontmatter } = require('./lib/build-brain');
 const { stripFencedCodeBlocks, frontmatterYamlErrors, parseFrontmatter } = require('./lib/skill-lint');
 const { pullInstall, planInstall, validateRelPath, mergeProjectAgents, STATE_PATH } = require('./lib/pull-install');
-const { CLAUDE_COMMAND, PI_EXTENSION } = require('./lib/artifact-sync-settings');
+const { CLAUDE_COMMAND, PI_EXTENSION, AGY_HOOK_NAME, AGY_COMMAND } = require('./lib/artifact-sync-settings');
 const { labelErrors, nativeTools, nativePersona } = require('./lib/persona-tools');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -753,8 +753,12 @@ test('pull registers only the artifact sync hook in project settings, idempotent
   assert.deepEqual(once.hooks.Stop[0], { hooks: [theirs] });
   assert.ok(fs.existsSync(path.join(target, '.claude/skills/documentation/scripts/artifact-sync.js')), 'the hook script is installed where the command points');
   assert.ok(fs.existsSync(path.join(target, '.pi', PI_EXTENSION)), 'the Pi extension path resolves from .pi/');
+  const agyOnce = readJson(path.join(target, '.agents/hooks.json'));
+  assert.deepEqual(agyOnce[AGY_HOOK_NAME].Stop, [{ type: 'command', command: AGY_COMMAND, timeout: 10 }]);
+  assert.ok(fs.existsSync(path.join(target, '.agents/skills/documentation/scripts/artifact-sync.js')), 'the Antigravity Stop hook script is installed where the command points');
   const again = pullInstall({ sourceRoot: ROOT, target });
   assert.deepEqual(readJson(path.join(target, '.claude/settings.json')), once);
+  assert.deepEqual(readJson(path.join(target, '.agents/hooks.json')), agyOnce);
   assert.deepEqual(again.plan.settings, []);
   fs.writeFileSync(path.join(target, '.claude/settings.json'), '{not json');
   assert.throws(() => pullInstall({ sourceRoot: ROOT, target }), /artifact sync hook: .*not valid JSON/);
@@ -817,6 +821,20 @@ test("settings: a project's own wrapper is kept, malformed entries are refused, 
   assert.deepEqual(readJson(file).hooks.Stop, [custom, { hooks: [{ type: 'command', command: CLAUDE_COMMAND, timeout: 10 }] }]);
   pullInstall({ sourceRoot: ROOT, target });
   assert.deepEqual(readJson(file).hooks.Stop, [custom, { hooks: [{ type: 'command', command: CLAUDE_COMMAND, timeout: 10 }] }], 'survives a second pull');
+  // Antigravity .agents/hooks.json: reordered keys and duplicates normalize once in place; unrelated/custom handlers stay.
+  const agyFile = path.join(target, '.agents/hooks.json');
+  const userStop = { type: 'command', command: 'echo user-stop', timeout: 5 };
+  const customAgy = { type: 'command', command: AGY_COMMAND, timeout: 60 };
+  const reordered = { command: AGY_COMMAND, timeout: 10, type: 'command' };
+  fs.writeFileSync(agyFile, JSON.stringify({
+    'user-hook': { Stop: [userStop] },
+    [AGY_HOOK_NAME]: { Stop: [userStop, reordered, customAgy, reordered] },
+  }));
+  pullInstall({ sourceRoot: ROOT, target });
+  const agyAfter = readJson(agyFile);
+  assert.deepEqual(agyAfter['user-hook'], { Stop: [userStop] });
+  assert.deepEqual(agyAfter[AGY_HOOK_NAME].Stop, [userStop, { type: 'command', command: AGY_COMMAND, timeout: 10 }, customAgy]);
+  assert.deepEqual(pullInstall({ sourceRoot: ROOT, target }).plan.settings, [], 'normalized .agents/hooks.json is idempotent');
 });
 
 test("an unmanaged models.json, or an edited review-models.json, stops the pull before anything is written", () => {

@@ -2,8 +2,9 @@
 
 // One of the two settings changes a default `agent-brain pull` makes (docs/harness-layout.md; the other is the branch
 // guard, scripts/lib/guard-install.js): it registers the artifact
-// sync (documentation W12) as a Claude Code Stop and SubagentStop hook and as a Pi extension. Only these entries are
-// added or replaced; every other key, hook, and extension in the project's settings is left as it was.
+// sync (documentation W12) as a Claude Code Stop and SubagentStop hook, a Pi extension, and an Antigravity (agy) Stop
+// hook in .agents/hooks.json. Only these entries are added or replaced; every other key, hook, and extension in the
+// project's settings is left as it was.
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -12,11 +13,14 @@ const path = require('path');
 const CLAUDE_EVENTS = ['Stop', 'SubagentStop'];
 const CLAUDE_COMMAND = 'f="$CLAUDE_PROJECT_DIR/.claude/skills/documentation/scripts/artifact-sync.js"; [ ! -f "$f" ] || node "$f" hook';
 const PI_EXTENSION = '../.agents/skills/documentation/scripts/artifact-sync-pi.js';
+const AGY_HOOK_NAME = 'agent-brain-artifact-sync';
+// Antigravity runs commands in .agents/hooks.json with cwd set to .agents/, and expects JSON on stdout.
+const AGY_COMMAND = 'f="./skills/documentation/scripts/artifact-sync.js"; if [ -f "$f" ]; then node "$f" hook --json; else printf \'{}\\n\'; fi';
 
 function readJson(file) {
   let st;
   try { st = fs.lstatSync(file); } catch (err) { if (err.code === 'ENOENT') return {}; throw err; }
-  if (!st.isFile()) throw new Error(`${file} is not a regular file`);
+  if (!st.isFile() || st.isSymbolicLink()) throw new Error(`${file} is not a regular file`);
   let value;
   try { value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')); }
   catch { throw new Error(`${file} is not valid JSON`); }
@@ -55,17 +59,57 @@ function mergePi(settings) {
   return { ...settings, extensions };
 }
 
+function mergeAgy(settings) {
+  if (settings[AGY_HOOK_NAME] !== undefined && (!settings[AGY_HOOK_NAME] || typeof settings[AGY_HOOK_NAME] !== 'object' || Array.isArray(settings[AGY_HOOK_NAME]))) {
+    throw new Error(`.agents/hooks.json ${AGY_HOOK_NAME} must be an object`);
+  }
+  const own = structuredClone(settings[AGY_HOOK_NAME] || {});
+  if (own.Stop !== undefined && !Array.isArray(own.Stop)) {
+    throw new Error(`.agents/hooks.json ${AGY_HOOK_NAME}.Stop must be an array`);
+  }
+  const entries = own.Stop || [];
+  if (entries.some(e => !e || typeof e !== 'object' || Array.isArray(e))) {
+    throw new Error(`.agents/hooks.json ${AGY_HOOK_NAME}.Stop must be an array of handler objects`);
+  }
+  const isOurs = e => Object.keys(e).length === 3
+    && e.type === 'command'
+    && e.command === AGY_COMMAND
+    && e.timeout === 10;
+  const canonical = { type: 'command', command: AGY_COMMAND, timeout: 10 };
+  const ours = entries.filter(isOurs);
+  if (ours.length === 1 && JSON.stringify(ours[0]) === JSON.stringify(canonical)) return settings;
+  const next = [];
+  let placed = false;
+  for (const e of entries) {
+    if (!isOurs(e)) { next.push(e); continue; }
+    if (!placed) { next.push(canonical); placed = true; }
+  }
+  if (!placed) next.push(canonical);
+  own.Stop = next;
+  return { ...settings, [AGY_HOOK_NAME]: own };
+}
+
 // Reads and merges without writing, so a pull can refuse before it changes anything.
 function planArtifactSyncSettings(targetRoot) {
+  for (const rel of ['.claude', '.pi', '.agents']) {
+    try {
+      const st = fs.lstatSync(path.join(targetRoot, rel));
+      if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(`${rel} is not a directory`);
+    } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
   const claudeFile = path.join(targetRoot, '.claude', 'settings.json');
   const piFile = path.join(targetRoot, '.pi', 'settings.json');
+  const agyFile = path.join(targetRoot, '.agents', 'hooks.json');
   const claudeBefore = readJson(claudeFile);
   const piBefore = readJson(piFile);
+  const agyBefore = readJson(agyFile);
   const writes = [];
   const claude = mergeClaude(claudeBefore);
   const pi = mergePi(piBefore);
+  const agy = mergeAgy(agyBefore);
   if (JSON.stringify(claude) !== JSON.stringify(claudeBefore)) writes.push({ rel: '.claude/settings.json', file: claudeFile, value: claude });
   if (JSON.stringify(pi) !== JSON.stringify(piBefore)) writes.push({ rel: '.pi/settings.json', file: piFile, value: pi });
+  if (JSON.stringify(agy) !== JSON.stringify(agyBefore)) writes.push({ rel: '.agents/hooks.json', file: agyFile, value: agy });
   return writes;
 }
 
@@ -82,4 +126,4 @@ function applyArtifactSyncSettings(writes) {
   }
 }
 
-module.exports = { CLAUDE_COMMAND, PI_EXTENSION, mergeClaude, mergePi, planArtifactSyncSettings, applyArtifactSyncSettings };
+module.exports = { CLAUDE_COMMAND, PI_EXTENSION, AGY_HOOK_NAME, AGY_COMMAND, mergeClaude, mergePi, mergeAgy, planArtifactSyncSettings, applyArtifactSyncSettings };
