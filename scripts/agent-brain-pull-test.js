@@ -864,9 +864,11 @@ for (const layout of ['source', 'installed']) {
     assert.match(unknown, /Reason: "no landed inspection"/);
     assert.doesNotMatch(unknown, /Inspected source commit/);
     assert.equal((await pi(path.join(cwd, 'rendered.html'))).content[1].text, unknown);
-    for (const file of ['current.md', 'conflict.md', 'bad.md']) {
-      assert.equal(await pi(file), undefined, file);
-      assert.equal(claude(file), undefined, file);
+    assert.equal(await pi('current.md'), undefined);
+    assert.equal(claude('current.md'), undefined);
+    for (const file of ['conflict.md', 'bad.md']) {
+      assert.match((await pi(file)).content[1].text, /inspection unavailable or ambiguous/);
+      assert.match(claude(file), /inspection unavailable or ambiguous/);
     }
   });
 }

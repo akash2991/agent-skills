@@ -58,6 +58,8 @@ function formatNote(result) {
 
 async function freshnessNote(cwd, file, signal) {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || typeof file !== 'string' || !file || file.includes('\0') || signal?.aborted) return undefined;
+  let mappedFile;
+  const unavailable = () => mappedFile && !signal?.aborted ? formatNote({ status: 'unknown', artifact: mappedFile, reason: 'inspection unavailable or ambiguous' }) : undefined;
   try {
     const root = await worktreeRoot(path.resolve(cwd));
     if (!root) return undefined;
@@ -66,13 +68,15 @@ async function freshnessNote(cwd, file, signal) {
     if (!relative || !await isMapped(root, relative)) return undefined;
     // Do not apply this checkout's history to bytes read through a symlink to another file.
     if (await fs.realpath(absolute) !== path.join(await fs.realpath(root), relative)) return undefined;
+    mappedFile = relative;
     const { stdout } = await exec(process.execPath, [SCRIPT, 'context', '--path', relative.startsWith('--') ? `./${relative}` : relative, '--cwd', root], {
       cwd: root, signal, timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
       // No automatic object fetches in a partial clone (including old Git), nor optional index writes.
       env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_OPTIONAL_LOCKS: '0' },
     });
-    return formatNote(JSON.parse(stdout));
-  } catch { return undefined; } // malformed map, missing or older CLI, timeout, abort, etc.: leave the read alone
+    const report = JSON.parse(stdout);
+    return report?.status === 'current' ? undefined : formatNote(report) || unavailable();
+  } catch { return unavailable(); } // a failed check on a known mapped read is not a freshness guarantee
 }
 
 async function claudeHook() {

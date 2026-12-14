@@ -622,7 +622,7 @@ test('the brain repository maps its artifacts, and the hook is wired for Claude,
   assert.ok(pi.extensions.includes('../skills/documentation/scripts/artifact-sync-pi.js'));
   const calls = [];
   require('../skills/documentation/scripts/artifact-sync-pi.js')({ on: event => calls.push(event) });
-  assert.deepEqual(calls, ['agent_end']);
+  assert.deepEqual(calls.sort(), ['agent_end', 'tool_result']);
   const agy = JSON.parse(fs.readFileSync(path.join(ROOT, '.agents/hooks.json'), 'utf8'));
   assert.ok(agy['agent-brain-artifact-sync'].Stop.some(h => h.command.includes('skills/documentation/scripts/artifact-sync.js')));
   // Antigravity runner builds the expected CLI invocation and `hook --json` emits valid JSON on stdout.
