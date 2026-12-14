@@ -1101,7 +1101,7 @@
           ""
         ],
         [
-          "Refuse a raw branch delete, worktree removal or `gh pr merge --delete-branch` before it runs (Claude PreToolUse on Bash and Monitor, Pi tool_call on bash, Antigravity PreToolUse on run_command and manage_task, and `.agent-brain/guard/bin/` PATH shims)",
+          "Refuse a raw branch delete, worktree removal or `gh pr merge --delete-branch` before it runs (Claude PreToolUse on Bash and Monitor, Pi tool_call on bash, Antigravity PreToolUse on run_command, with raw manage_task send_input denied, and `.agent-brain/guard/bin/` PATH shims)",
           "det",
           "runtime/guard/guard.cjs",
           "P7"
