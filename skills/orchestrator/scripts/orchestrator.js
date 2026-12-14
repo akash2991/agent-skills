@@ -398,12 +398,8 @@ function brief(row, request, { context } = {}) {
   const lines = [
     `[orchestrator S${row.id}] ${request}`,
     '',
-    `The orchestrator started you as the worker for session S${row.id}: "${row.title}".`,
-    'Keep its record current: run `node "$ORCHESTRATOR_CLI" report --summary "<what this session is for, what is done, what remains>"` ' +
-      'when that changes and before you stop for the user. Add `--ticket <id>` once the work has a ticket, ' +
-      '`--worktree <path>` once you have created your worktree (or when it changes), and `--resolved` when ' +
-      'its ticket is Done, its PR is merged, or a ticketless assignment is fully answered with no follow-up pending. ' +
-      'Idle, blocked, or waiting for review is not finished. Never close this tab yourself.',
+    'Handoff: `node "$ORCHESTRATOR_CLI" report --summary "<outcome; what remains or blocks>"`. ' +
+      'Use `--finish-on-merge <PR URL>` if that merge finishes the assignment, or `--resolved` for confirmed completion.',
   ];
   // Only a hint: the record cannot know whether that worktree still exists or
   // whether another session uses it now.
@@ -774,6 +770,25 @@ function cleanupResolved(db, id, token) {
   });
 }
 
+// An explicitly bound final deliverable, not a branch name or the latest PR.
+const prUrl = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*$/;
+function verifyCompletion(db, row) {
+  if (row.status !== 'open' || !row.completion_pr || !prUrl.test(row.completion_pr) || store.pendingOf(row).length) return;
+  let pr;
+  try {
+    pr = JSON.parse(execFileSync('gh', ['pr', 'view', row.completion_pr, '--json', 'url,state,mergedAt'],
+      { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GH_PROMPT_DISABLED: '1' } }));
+  } catch { return; } // offline or unauthorized: retain the binding and retry
+  if (pr?.url !== row.completion_pr || pr.state !== 'MERGED' || !Date.parse(pr.mergedAt)) return;
+  store.transaction(db, () => {
+    const current = store.getSession(db, row.id);
+    if (!current || current.status !== 'open' || current.completion_pr !== row.completion_pr || current.succession !== row.succession ||
+        current.launch_token !== row.launch_token || store.pendingOf(current).length) return;
+    store.updateSession(db, row.id, { status: 'resolved', resolved_at: store.now() });
+    store.addEvent(db, row.id, 'merge-verified', pr.url);
+  });
+}
+
 function reconcile(db) {
   const agents = liveAgents();
   if (agents === null) return { skipped: 'herdr agent list failed', closed: [], adopted: [] };
@@ -781,6 +796,7 @@ function reconcile(db) {
   const closed = [];
   const adopted = [];
   for (let row of store.listSessions(db)) {
+    if (row.completion_pr) { verifyCompletion(db, row); row = store.getSession(db, row.id); }
     if (row.status === 'resolved' && cleanupResolved(db, row.id)) { closed.push(`S${row.id}`); continue; }
     if (row.pane_id && !isLive(row, byPane.get(row.pane_id))) {
       const pane = paneInfo(row.pane_id);
@@ -880,6 +896,10 @@ const commands = {
     return withDb(opts, (db, file) => {
       requireOwner(db);
       const parent = opts.from ? getRow(db, sessionArg({ _: [opts.from] })) : null;
+      const assigned = opts.worktree ? workingTree(path.resolve(opts.worktree)) : null;
+      if (opts.worktree && (!assigned || assigned.main || assigned.top === store.getProjectRoot(db) || opts.cwd)) {
+        throw usageError('--worktree assigns a linked worker checkout, not the project checkout; do not also pass --cwd');
+      }
       const id = store.createSession(db, {
         title,
         intent: (opts.intent || request).trim(),
@@ -889,7 +909,7 @@ const commands = {
         persona: opts.persona || null,
         ticket: opts.ticket || (parent && parent.ticket) || null,
         native_session_id: TRACKED.has(harness) ? crypto.randomUUID() : null,
-        cwd: path.resolve(opts.cwd || projectRoot()),
+        cwd: assigned?.top || path.resolve(opts.cwd || projectRoot()), worktree: assigned?.top,
         parent_id: parent ? parent.id : null,
       });
       const row = store.getSession(db, id);
@@ -1208,8 +1228,15 @@ const commands = {
     const id = sessionArg(opts, { fromEnv: true });
     if (opts.resolved && opts.open) throw usageError('--resolved and --open are exclusive');
     return withDb(opts, db => {
-      getRow(db, id);
+      const original = getRow(db, id);
       const fields = {};
+      if (opts['finish-on-merge']) {
+        if (!prUrl.test(opts['finish-on-merge']) || original.status !== 'open' || opts.open || opts.resolved) throw usageError('--finish-on-merge needs an open assignment and its final https://github.com/OWNER/REPO/pull/NUMBER');
+        if (process.env.ORCHESTRATOR_SESSION) {
+          if (String(id) !== process.env.ORCHESTRATOR_SESSION || !original.pane_id || original.pane_id !== process.env.HERDR_PANE_ID || !original.launch_token || original.launch_token !== process.env.ORCHESTRATOR_LAUNCH) throw new CliError('not the current worker launch');
+        } else requireOwner(db);
+        fields.completion_pr = opts['finish-on-merge'];
+      }
       if (opts.summary) Object.assign(fields, { summary: opts.summary.trim(), summary_at: store.now() });
       if (opts.title) fields.title = opts.title.trim();
       if (opts.ticket) fields.ticket = opts.ticket.trim();
@@ -1230,8 +1257,13 @@ const commands = {
       if (opts.resolved) Object.assign(fields, { status: 'resolved', resolved_at: store.now() });
       if (opts.open) Object.assign(fields, { status: 'open', resolved_at: null });
       if (!Object.keys(fields).length) throw usageError('nothing to report: pass --summary, --title, --ticket, --worktree, --resolved, or --open');
-      store.updateSession(db, id, { ...fields, last_active_at: store.now() });
-      logEvent(db, id, 'report', Object.keys(fields).filter(k => k !== 'summary_at').join(','));
+      store.transaction(db, () => {
+        const current = getRow(db, id);
+        if (process.env.ORCHESTRATOR_LAUNCH && (String(id) !== process.env.ORCHESTRATOR_SESSION || current.launch_token !== process.env.ORCHESTRATOR_LAUNCH)) throw new CliError('not the current worker launch');
+        if (fields.completion_pr && (current.status !== 'open' || current.succession !== original.succession || current.pane_id !== original.pane_id)) throw new CliError('assignment changed during report');
+        store.updateSession(db, id, { ...fields, last_active_at: store.now() });
+        logEvent(db, id, 'report', Object.keys(fields).filter(k => k !== 'summary_at').join(','));
+      });
       const updated = store.getSession(db, id);
       if (opts.resolved) waitForSettlement(dbPath(opts), updated);
       if ((fields.ticket || fields.title || fields.worktree) && updated.tab_id && process.env.HERDR_ENV === '1') {
@@ -1281,6 +1313,12 @@ const commands = {
       if (!db) return;
       try {
         store.recordHookEvent(db, sessionId, event);
+        // Pi's writer is detached. Synchronous Claude hooks never wait on GitHub;
+        // owner reconciliation checks the same durable binding for every harness.
+        if (harness === 'pi' && event.kind === 'stop' && event.launch && event.launch === process.env.ORCHESTRATOR_LAUNCH) {
+          const row = store.getSession(db, sessionId);
+          if (row?.launch_token === event.launch) verifyCompletion(db, row);
+        }
         if (event.kind === 'stop' && event.launch && event.launch === process.env.ORCHESTRATOR_LAUNCH &&
             store.getSession(db, sessionId)?.status === 'resolved') cleanupResolved(db, sessionId, event.launch);
       } finally { db.close(); }
@@ -1300,7 +1338,7 @@ Orchestrator (needs ownership; run inside Herdr):
   start                      own this project's orchestration, reconcile, list open sessions
   release                    give ownership up
   new --title T --request R --reason W [--intent I] [--persona P] [--ticket T]
-      [--harness claude|pi|<herdr kind>] [--model M] [--effort E] [--cwd DIR] [--from S<id>] [--considered S1,S2]
+      [--harness claude|pi|<herdr kind>] [--model M] [--effort E] [--cwd DIR|--worktree DIR] [--from S<id>] [--considered S1,S2]
   resume S<id> [--request R] --reason W [--considered ...]  reopen an open session's conversation in a new tab
   relaunch S<id> --request R --reason W [--considered ...]  give an open session a new conversation, seeded from the record
   send S<id> --request R --reason W [--considered ...]      message a live session
@@ -1313,7 +1351,7 @@ Orchestrator (needs ownership; run inside Herdr):
 
 Anyone:
   find [--query TEXT] [--all] [--limit N]   rank sessions against a request
-  report [S<id>] [--summary S] [--title T] [--ticket T] [--worktree DIR] [--resolved|--open]   the worker's own update
+  report [S<id>] [--summary S] [--title T] [--ticket T] [--worktree DIR] [--finish-on-merge URL|--resolved|--open]   the worker's own update
 
 Defaults: ${Object.entries(DEFAULTS).map(([h, d]) => `${h} ${[d.model || 'its own model', d.effort].join(' ')}`).join('; ')}; harness ${DEFAULT_HARNESS}.
 new, resume, relaunch, and deliver can wait minutes for an agent to start and settle; give them a long tool timeout.
