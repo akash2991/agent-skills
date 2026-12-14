@@ -595,7 +595,13 @@
           "W12"
         ],
         [
-          "On context reads, compare the mapped document's known source revision against the reader's checkout",
+          "On a Claude Code Read or Pi read of a mapped document or rendered output, attach a warning if it is stale or unverified in the reader's checkout",
+          "det",
+          "skills/documentation/scripts/artifact-context.cjs",
+          "W12"
+        ],
+        [
+          "After a shell read or on another harness, before relying on the document, run `artifact-sync.js context` to compare its known source revision against the reader's checkout",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"
@@ -1055,7 +1061,7 @@
           ""
         ],
         [
-          "Pull the brain into a repository, recording the version and printing the changes, and register the branch guard and artifact sync in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (plus `.agent-brain/guard/bin/` PATH shims)",
+          "Pull the brain into a repository, recording the version and printing the changes, and register the branch guard, artifact sync, and mapped-read freshness notes (Claude Code and Pi) in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (plus `.agent-brain/guard/bin/` PATH shims)",
           "det",
           "scripts/agent-brain.js",
           ""
