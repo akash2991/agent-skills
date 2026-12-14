@@ -361,6 +361,29 @@ test('context: pending, failed, unmerged, no-op, and scheduling watermarks are n
   assert.equal(context(noOp.root).status, 'unknown');
 });
 
+test('a pending or failed successor keeps the exact last landed source revision for the reader', () => {
+  const r = repo();
+  runIt(r);
+  git(['merge', '-q', '--ff-only', readState(r.root).published], r.root);
+  const file = 'docs/map.html';
+  assert.equal(context(r.root, file).status, 'current');
+  fs.writeFileSync(path.join(r.root, 'src/a.js'), 'new source revision\n');
+  git(['commit', '-qam', 'advance source'], r.root);
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  const head = git(['rev-parse', 'HEAD'], r.root);
+  const stale = () => {
+    const result = context(r.root, file);
+    assert.equal(result.status, 'stale');
+    assert.equal(result.inspectedSourceCommit, r.head);
+    assert.deepEqual(result.changedSources, ['src/a.js']);
+  };
+  assert.match(sync.hook(r.root, {}, fakeLaunch([])), /started/);
+  stale();
+  fs.rmSync(stateFile(r.root, 'lock'));
+  assert.throws(() => runIt(r, { head, deps: { push() { throw Error('fixture push failed'); } } }), /fixture push failed/);
+  stale();
+});
+
 test('context CLI reads a landed per-artifact inspection in a fresh clone, not a review exemption', () => {
   const { r, published, view } = publishedFlow();
   git(['merge', '--no-ff', '-qm', 'land artifact', published], r.root);
