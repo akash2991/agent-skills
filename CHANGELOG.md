@@ -5,7 +5,7 @@ Every version of the brain a project can install, newest first. The version is `
 ## 1.2.0 - 2026-12-14
 
 ### Added
-- PR-55 — `/orchestrator new --worktree` records an assignment at launch. `report --finish-on-merge` binds the final PR for verified completion; the worker brief now asks only for semantic handoff information.
+- PR-56 — `/orchestrator new --worktree` records an assignment at launch. `report --finish-on-merge` binds the final PR for verified completion; the worker brief now asks only for semantic handoff information.
 
 ## 1.1.2 - 2026-12-14
 
