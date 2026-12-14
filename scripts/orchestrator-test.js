@@ -1313,6 +1313,56 @@ test('automatic cleanup needs explicit completion, owned placement, exact identi
   } finally { t.cleanup(); }
 });
 
+test('a final PR binding survives resume; missing events or unverified responses never complete it', () => {
+  const t = setup();
+  try {
+    const url = 'https://github.com/example/project/pull/19';
+    const gh = path.join(t.dir, 'gh');
+    fs.writeFileSync(gh, '#!/bin/sh\nprintf "%s" "$GH_RESULT"\n', { mode: 0o755 });
+    const env = { PATH: `${t.dir}:${process.env.PATH}` };
+    ok(t.run(['start']));
+    ok(t.run(['new', '--harness', 'pi', '--title', 'Final PR', '--request', 'deliver', '--reason', 'r']));
+    const report = (token) => t.run(['report', '--finish-on-merge', url], { HERDR_PANE_ID: t.row(1).pane_id, ORCHESTRATOR_SESSION: '1', ORCHESTRATOR_LAUNCH: token });
+    ok(report(t.row(1).launch_token));
+    const prev = t.row(1).launch_token;
+    ok(t.run(['stop', 'S1']));
+    ok(t.run(['resume', 'S1', '--request', 'continue checking the same PR', '--reason', 'r']));
+    assert.equal(t.row(1).completion_pr, url);
+    assert.notEqual(report(prev).status, 0);
+    const refresh = result => ok(t.run(['reconcile'], { ...env, GH_RESULT: JSON.stringify(result) }));
+    const merged = { url, state: 'MERGED', mergedAt: new Date().toISOString() };
+    for (const unverified of [null, { ...merged, state: 'OPEN' }, { ...merged, url: url + '0' }]) {
+      refresh(unverified); assert.equal(t.row(1).status, 'open');
+    }
+    refresh(merged); refresh(merged);
+    assert.equal(t.row(1).status, 'resolved');
+    assert.equal(t.events(1).filter(k => k === 'merge-verified').length, 1);
+    ok(t.run(['reopen', 'S1'])); refresh(merged);
+    assert.equal(t.row(1).status, 'open');
+    ok(t.run(['resume', 'S1', '--request', 'check final deliverable', '--reason', 'r']));
+    ok(report(t.row(1).launch_token));
+    const launch = t.row(1).launch_token;
+    const settled = () => ok(t.run(['hook', 'pi'], { ...env, GH_RESULT: JSON.stringify(merged), ORCHESTRATOR_SESSION: '1', ORCHESTRATOR_LAUNCH: launch }, JSON.stringify({ kind: 'stop', seq: 3, launch })));
+    settled(); settled();
+    assert.equal(t.row(1).status, 'resolved');
+    assert.equal(t.events(1).filter(k => k === 'merge-verified').length, 2, 'one verified transition per binding');
+  } finally { t.cleanup(); }
+});
+
+test('assignment captures its explicit checkout and ticket, without relying on hook delivery or later cwd', () => {
+  const t = setup();
+  try {
+    const { linked } = gitWorktree(t, 'FAC-12-demo');
+    ok(t.run(['start']));
+    ok(t.run(['new', '--ticket', 'FAC-12', '--worktree', linked, '--title', 'demo', '--request', 'demo', '--reason', 'r']));
+    const r = t.row(1);
+    assert.equal(r.worktree, fs.realpathSync(linked)); assert.equal(r.ticket, 'FAC-12');
+    const hook = () => ok(t.run(['hook', 'pi'], { ORCHESTRATOR_SESSION: '1', ORCHESTRATOR_LAUNCH: r.launch_token }, JSON.stringify({ kind: 'compact', launch: r.launch_token, seq: 7, cwd: t.dir })));
+    hook(); hook();
+    assert.equal(t.row(1).compactions, 1); assert.equal(t.row(1).worktree, r.worktree);
+  } finally { t.cleanup(); }
+});
+
 test('settlement waiter repeats safely, including when the pane has already closed', () => {
   const t = setup();
   try {
@@ -1845,7 +1895,7 @@ test('a worker that reports its worktree is relabelled <worktree> (<persona>), a
     ok(t.run(['start']));
     const first = json(t.run(['new', '--json', '--title', 'Fix login', '--request', 'fix it', '--reason', 'r', '--persona', 'web-engineer', '--ticket', 'FAC-41']));
     assert.strictEqual(first.label, 'FAC-41 S1 fix-login (web-engineer)');
-    assert.match(t.herdrState().prompts.at(-1).text, /report --worktree <path>|--worktree <path>/);
+    assert.doesNotMatch(t.herdrState().prompts.at(-1).text, /--worktree|Never close|Keep its record current/);
     const { main, linked: worktree } = gitWorktree(t, 'FAC-41-login-fix');
     ok(t.run(['report', '--worktree', worktree], { ORCHESTRATOR_SESSION: '1' }));
     assert.strictEqual(t.row(1).worktree, worktree);

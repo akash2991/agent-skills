@@ -919,7 +919,13 @@
           ""
         ],
         [
-          "Worker keeps its summary, ticket, worktree, and resolution current",
+          "Record assigned ticket and linked checkout at launch; verify a bound final PR against GitHub at settlement or reconciliation",
+          "det",
+          "skills/orchestrator/scripts/orchestrator.js",
+          ""
+        ],
+        [
+          "Worker states outcome, remaining work and which deliverable finishes the assignment",
           "judgment",
           null,
           ""

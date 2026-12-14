@@ -2,6 +2,11 @@
 
 Every version of the brain a project can install, newest first. The version is `version` in `package.json` and follows semver: major when a project must act, minor when something is added, patch for fixes and rewording. The rules are in the brain repository's `AGENTS.md`, under "Versioning and changelog".
 
+## 1.2.0 - 2026-12-14
+
+### Added
+- PR-55 — `/orchestrator new --worktree` records an assignment at launch. `report --finish-on-merge` binds the final PR for verified completion; the worker brief now asks only for semantic handoff information.
+
 ## 1.1.2 - 2026-12-14
 
 ### Fixed

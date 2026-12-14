@@ -8,7 +8,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const PROMPT_LIMIT = 4000;
 const ORCHESTRATOR_MARK = /\[orchestrator S\d+\]/;
 
@@ -112,12 +112,14 @@ ALTER TABLE sessions ADD COLUMN worktree TEXT;
 -- The project's own checkout, recorded by the orchestrator where it starts:
 -- where the record is stored says nothing about it.
 CREATE TABLE project (id INTEGER PRIMARY KEY CHECK (id = 1), root TEXT NOT NULL);
-`];
+`, `ALTER TABLE sessions ADD COLUMN completion_pr TEXT;
+CREATE TABLE recorder_receipts (session_id INTEGER NOT NULL, launch TEXT NOT NULL, seq INTEGER NOT NULL,
+  PRIMARY KEY(session_id, launch, seq));`];
 
 const UPDATABLE = new Set([
   'title', 'intent', 'summary', 'status', 'model', 'effort', 'persona', 'ticket', 'native_session_id',
   'transcript_path', 'cwd', 'tab_id', 'pane_id', 'agent_name', 'last_active_at', 'resolved_at',
-  'last_compacted_at', 'launches', 'identity_seq', 'launch_token', 'summary_at', 'pending', 'parent_generation', 'worktree',
+  'last_compacted_at', 'launches', 'identity_seq', 'launch_token', 'summary_at', 'pending', 'parent_generation', 'worktree', 'completion_pr',
 ]);
 
 const now = () => new Date().toISOString();
@@ -193,11 +195,11 @@ function transaction(db, fn, site = null) {
 function createSession(db, fields) {
   const at = now();
   const row = db.prepare(`INSERT INTO sessions
-    (title, intent, summary, status, harness, model, effort, persona, ticket, native_session_id, cwd, parent_id, started_at, last_active_at)
-    VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    (title, intent, summary, status, harness, model, effort, persona, ticket, native_session_id, cwd, parent_id, started_at, last_active_at, worktree)
+    VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     fields.title, fields.intent, fields.summary ?? null, fields.harness, fields.model ?? null,
     fields.effort ?? null, fields.persona ?? null, fields.ticket ?? null, fields.native_session_id ?? null,
-    fields.cwd, fields.parent_id ?? null, at, at);
+    fields.cwd, fields.parent_id ?? null, at, at, fields.worktree ?? null);
   return Number(row.lastInsertRowid);
 }
 
@@ -217,7 +219,7 @@ function updateSession(db, id, fields) {
   for (const key of keys) if (!UPDATABLE.has(key)) throw new Error(`not an updatable session field: ${key}`);
   if (!keys.length) return;
   const sets = keys.map(k => `${k} = ?`);
-  if (fields.status === 'open') sets.push('succession = succession + 1');
+  if (fields.status === 'open') sets.push('succession = succession + 1', 'completion_pr = NULL');
   db.prepare(`UPDATE sessions SET ${sets.join(', ')} WHERE id = ?`)
     .run(...keys.map(k => fields[k] ?? null), Number(id));
 }
@@ -359,6 +361,10 @@ function recordHookEvent(db, sessionId, event) {
     if (!row) return false;
     const at = now();
     const current = event.launch == null || String(event.launch) === String(row.launch_token);
+    // Pi stamps a launch-local sequence across extension reloads. Older events
+    // without an identity cannot safely be deduplicated by text or timestamp.
+    if (current && event.launch && Number.isSafeInteger(event.seq) && event.seq > 0 &&
+        !db.prepare('INSERT OR IGNORE INTO recorder_receipts VALUES (?, ?, ?)').run(row.id, event.launch, event.seq).changes) return false;
     switch (event.kind) {
       case 'start': {
         const seq = event.seq == null ? null : Number(event.seq);
