@@ -224,9 +224,10 @@ class Parser {
           else if (src[j] === ')' && --depth === 0) break;
         }
         if (j >= src.length) throw new ParseError('unterminated arithmetic expansion');
-        new Parser(src.slice(this.i + 3, j - 1), this.out).dquote({ text: '', unknown: false }, null);
+        const nested = { text: '', unknown: false };
+        new Parser(src.slice(this.i + 3, j - 1), this.out).dquote(nested, null);
         this.i = j + 1;
-        return true;
+        return nested.splits ? 'split' : true;
       }
       this.i += 2;
       this.list(')');
@@ -241,10 +242,11 @@ class Parser {
       }
       if (j >= src.length) throw new ParseError('unterminated parameter expansion');
       const inner = src.slice(this.i + 2, j);
-      new Parser(inner, this.out).dquote({ text: '', unknown: false }, null);
+      const nested = { text: '', unknown: false };
+      new Parser(inner, this.out).dquote(nested, null);
       this.i = j + 1;
-      // Positional/array multiword expansions produce multiple argv words even inside double quotes.
-      if (/^@(?![A-Za-z0-9_])|\[@\]/.test(inner)) return 'split';
+      // Positional/array multiword expansions (direct or nested, e.g. "${unset:-$@}") split even inside double quotes.
+      if (nested.splits || /^@(?![A-Za-z0-9_])|\[@\]/.test(inner)) return 'split';
       return true;
     }
     if (n === '\'') {
@@ -365,17 +367,20 @@ function ghDelete(t) {
 // Keys Git never executes as a command or config include (strict allowlist for `-c`, `--config-env`, and `GIT_CONFIG_*`).
 const SAFE_DATA_CONFIG_KEY = /^(?:http(?:\.[^=]+)?\.extraheader|user\.(?:name|email|signingkey)|(?:commit|tag)\.gpgsign|push\.autosetupremote|pull\.rebase|fetch\.prune|(?:color|advice)\.[a-z0-9.-]+|init\.defaultbranch|safe\.directory|protocol\.version|gc\.auto|core\.(?:autocrlf|quotepath|filemode|longpaths|eol|safecrlf))$/i;
 const CREDENTIAL_HELPER_KEY = /^credential(?:\.[^=]+)?\.helper$/i;
-// Built-in non-shell credential helper name (no `!`, no path separator, no spaces).
-const BUILTIN_CREDENTIAL_HELPER = /^[a-z0-9._-]+$/i;
+// Finite allowlist of standard Git credential helpers (unknown bare names resolve to external `git-credential-<name>`).
+const TRUSTED_CREDENTIAL_HELPERS = new Set([
+  '', 'store', 'cache', 'osxkeychain', 'manager', 'manager-core', 'libsecret', 'wincred', 'netrc',
+  '!gh auth git-credential',
+]);
 
 // Single execution-aware policy shared across `-c`, `--config-env`, and `GIT_CONFIG_*`:
 // - Known data-valued keys (`http.extraHeader`, `user.*`, `color.*`, ...) are allowed (including quoted dynamic
 //   values and `--config-env`), provided they carry no guarded-command mention or hidden mention.
-// - `credential.helper` / `credential.*.helper` is allowed ONLY for explicitly trusted literal forms:
-//   empty string `""`, a built-in helper name (`store`, `cache`, `osxkeychain`, ...), or exact `!gh auth git-credential`.
+// - `credential.helper` / `credential.*.helper` is allowed ONLY for explicitly trusted literal forms in
+//   TRUSTED_CREDENTIAL_HELPERS.
 // - `core.pager=cat` is allowed as an exact literal value.
-// - Every other key (aliases, includes, fsmonitor, sshCommand, filter.*.process, hooksPath, dynamic credential
-//   shells, unknown keys, or `--config-env` on non-data keys) fails closed.
+// - Every other key (aliases, includes, fsmonitor, sshCommand, filter.*.process, hooksPath, unknown bare
+//   credential helpers, dynamic credential shells, unknown keys, or `--config-env` on non-data keys) fails closed.
 function configEntryUnsafe(key, val, { dynamic = false, fromEnv = false, hidden = null } = {}) {
   if (!key) return true;
   if (mentions(key) || mentions(val)) return true;
@@ -383,9 +388,7 @@ function configEntryUnsafe(key, val, { dynamic = false, fromEnv = false, hidden 
   if (SAFE_DATA_CONFIG_KEY.test(key)) return false;
   if (fromEnv || dynamic) return true;
   if (/^core\.pager$/i.test(key) && val === 'cat') return false;
-  if (CREDENTIAL_HELPER_KEY.test(key)) {
-    return !(val === '' || val === '!gh auth git-credential' || BUILTIN_CREDENTIAL_HELPER.test(val));
-  }
+  if (CREDENTIAL_HELPER_KEY.test(key)) return !TRUSTED_CREDENTIAL_HELPERS.has(val);
   return true;
 }
 
@@ -402,8 +405,8 @@ function inlineConfigUnsafe(w, prefixLen, hidden, fromEnv = false) {
   return configEntryUnsafe(key, val, { dynamic: w.unknown, fromEnv, hidden });
 }
 
-// Strict parser for Git's single-quoted `GIT_CONFIG_PARAMETERS` list (`'key=val' 'key2=val2'`).
-// Returns null on any unsupported/malformed encoding so callers fail closed.
+// Strict parser for Git's single-quoted `GIT_CONFIG_PARAMETERS` list (`'key=val'` or `'key'='val'`).
+// Requires matching closing quotes and returns null on any unsupported/malformed encoding so callers fail closed.
 function parseGitConfigParameters(raw) {
   const s = String(raw || '').trim();
   if (!s) return [];
@@ -412,18 +415,31 @@ function parseGitConfigParameters(raw) {
   while (i < s.length) {
     while (i < s.length && /\s/.test(s[i])) i++;
     if (i >= s.length) break;
-    if (s[i] !== '\'') return null;
-    i++;
     let item = '';
-    while (i < s.length) {
+    let sawQuote = false;
+    while (i < s.length && !/\s/.test(s[i])) {
       if (s[i] === '\'') {
-        if (s.startsWith("'\\''", i)) { item += '\''; i += 4; continue; }
+        sawQuote = true;
         i++;
-        break;
+        let closed = false;
+        while (i < s.length) {
+          if (s[i] === '\'') {
+            if (s.startsWith("'\\''", i)) { item += '\''; i += 4; continue; }
+            i++;
+            closed = true;
+            break;
+          }
+          item += s[i++];
+        }
+        if (!closed) return null;
+      } else if (s[i] === '=' && sawQuote && !item.includes('=')) {
+        item += '=';
+        i++;
+      } else {
+        return null;
       }
-      item += s[i++];
     }
-    if (i < s.length && !/\s/.test(s[i])) return null;
+    if (!sawQuote) return null;
     const eq = item.indexOf('=');
     out.push({ key: eq > 0 ? item.slice(0, eq) : item, val: eq > 0 ? item.slice(eq + 1) : '' });
   }

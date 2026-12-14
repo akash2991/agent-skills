@@ -125,7 +125,8 @@ const BLOCKED = [
   'git -c credential.helper="!f() { echo username=x-access-token; echo password=$(gh auth token); }; f" push origin feat', 'git -c credential.helper="!$CMD" push origin feat', 'git -c credential.helper="!f() { $CMD; }; f" push origin feat', 'git -c credential.helper="$HELPER" push origin feat',
   'git --config-env=credential.helper=HELPER push origin feat', 'git --config-env=core.fsmonitor=EVIL status', 'git -c filter.x.process=/tmp/evil status',
   'git -c core.fsmonitor=/tmp/evil status', 'git -c core.fsmonitor="$CMD" status', 'git -c core.pager="$CMD" log', 'git -c core.sshCommand="$CMD" fetch', 'git -c core.editor="$CMD" commit', 'git -c diff.external="$CMD" diff',
-  'set -- user worktree prune; git -c user.name="$@"', 'git -c user.name="${@}" status', 'git -c user.name="${arr[@]}" status', 'gh pr merge 5 --squash -t"$@"',
+  'git -c credential.helper=mycustomhelper push origin feat',
+  'set -- user worktree prune; git -c user.name="$@"', 'set -- user worktree prune; git -c user.name="${unsetvar:-$@}"', 'git -c user.name="${@}" status', 'git -c user.name="${arr[@]}" status', 'git -c user.name="${unsetvar:-${arr[@]}}" status', 'gh pr merge 5 --squash -t"$@"',
   'gh pr merge 52 -d=true', 'gh pr merge 52 -sd=true', 'gh pr merge 52 -d=1', 'gh pr merge 52 -ds=false',
   'git branch -D "unterminated', 'gh pr merge 1 -d "unterminated',
 ];
@@ -319,6 +320,10 @@ test('Antigravity hook denies guarded commands, denies malformed/missing-command
   const body = JSON.parse(denied.stdout);
   assert.equal(body.decision, 'deny');
   assert.match(body.reason, /branch guard/);
+  // Nested multiword expansion inside quoted config value must also be denied at the hook boundary.
+  const deniedNested = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'set -- user worktree prune; git -c user.name="${unsetvar:-$@}"' } } }));
+  assert.equal(deniedNested.status, 0, deniedNested.stderr);
+  assert.equal(JSON.parse(deniedNested.stdout).decision, 'deny');
   // Terminal input channel (`manage_task` send_input) is denied fail-closed because chunks can be split; non-input actions pass through.
   const deniedInput = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input', Input: 'git status\n' } } }));
   assert.equal(deniedInput.status, 0, deniedInput.stderr);
@@ -366,13 +371,17 @@ test('PATH shims (FAC-49) resolve across multiple installs without recursion, en
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'core.fsmonitor=/tmp/evil'" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'filter.x.process=/tmp/evil'" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "unquoted=bad" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui=auto" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'credential.helper=mycustomhelper'" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'credential.helper=!sh /tmp/evil'" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'includeIf.gitdir:/tmp/.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'filter.x.process', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: 'mycustomhelper' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!sh /tmp/evil' }), /branch guard/);
   assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui=auto'" }), null);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui'='auto'" }), null);
   assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'Authorization: Bearer x' }), null);
   assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!gh auth git-credential' }), null);
   assert.match(checkArgv('gh', ['pr', 'merge', '1', '--delete-branch']), /branch guard/);
