@@ -925,7 +925,7 @@
           ""
         ],
         [
-          "Close a settled worker's tab, keeping its record",
+          "After explicit resolution and settlement, release the verified original worker pane; keep sibling panes and the record",
           "det",
           "skills/orchestrator/scripts/orchestrator.js",
           ""

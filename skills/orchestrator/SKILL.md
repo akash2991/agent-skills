@@ -41,7 +41,7 @@ For any message about an issue's work, hand its writer the quotation under `line
 |---|---|
 | asks for work: a fix, a feature, an investigation, a review | route it (step 3) |
 | asks where something stands | `orch status S<id>`; add `--ask` to ask a live, idle worker to update it first (step 5) |
-| says something is done, or no longer wanted | `orch resolve S<id>`, then `orch stop S<id>` once it is settled |
+| says something is done, or no longer wanted | `orch resolve S<id>`; cleanup waits for settlement |
 | wants an old session reconsidered | `orch reopen S<id>` |
 | asks what is running or what was done | `orch find --all` |
 
@@ -102,7 +102,7 @@ For an update, `orch status S<id>` shows the record: its summary and how long ag
 
 ### 6. Close what is finished
 
-A worker marks its session resolved when its ticket is Done or its PR is merged (`report --resolved`). When the user confirms that work is finished, or a resolved worker sits idle, run `orch stop S<id>`. It closes the tab only when the worker is idle, and the record stays. Stopping a session that is still open keeps it resumable. A worker that is working, or blocked waiting on the user (a permission prompt mid-turn, or a trust or login prompt at startup), closes only with `--force`, and only on the user's word. A tab that now runs another conversation, such as one the user started there, is never closed: the session is detached from it.
+A worker reports `--resolved` when its ticket is Done, its PR is merged, or a ticketless assignment has been fully answered with nothing pending. An idle turn, a blocked turn, and a request awaiting review are not completed assignments. On explicit resolution the CLI waits for settlement, then closes only the pane it created if the original conversation is still there. Herdr removes the tab when its last pane closes. Settlement events and reconciliation can retry. Adopted, legacy, or unverifiable placements are not automatically closed. The session record stays. Stopping a session that is still open keeps it resumable. A worker that is working, or blocked waiting on the user (a permission prompt mid-turn, or a trust or login prompt at startup), closes only with `--force`, and only on the user's word. A tab that now runs another conversation, such as one the user started there, is never closed: the session is detached from it.
 
 ## What the workers do
 
