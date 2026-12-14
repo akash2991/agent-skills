@@ -5,7 +5,7 @@ Every version of the brain a project can install, newest first. The version is `
 ## 1.1.2 - 2026-12-14
 
 ### Fixed
-- S3 — `/orchestrator` releases a finished worker’s pane after explicit resolution and settlement; a sibling pane keeps its tab.
+- PR-55 — `/orchestrator` releases a finished worker’s pane after explicit resolution and settlement; a sibling pane keeps its tab.
 
 ## 1.1.1 - 2026-12-14
 
