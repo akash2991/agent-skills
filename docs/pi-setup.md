@@ -7,7 +7,7 @@
 Run from the consuming project's root:
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain pull
+npx --yes --package=github:akash2991/brainfab#main agent-brain pull
 ```
 
 This installs the complete brain, including full personas in `.pi/agents/`, full skills in `.agents/skills/`, and commands in `.pi/prompts/`. Rerun to update, or add `--dry-run` to preview. See [Pull installation](pull-install.md) for prerequisites, pinning, and update behavior.
@@ -29,7 +29,7 @@ pi-herdr-agents tells the model to name each child `<task>-<role>[-n]` from a fi
 Opt in when importing the brain into each consuming repository:
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain pull --langfuse
+npx --yes --package=github:akash2991/brainfab#main agent-brain pull --langfuse
 ```
 
 This now registers **both Pi and Claude Code** through their native plugin managers. Requires both CLIs, a runtime for Claude's Python hook, per-developer credentials, and project approval. After setup, new sessions in each harness trace automatically. Ordinary imports without the flag do not enable telemetry.

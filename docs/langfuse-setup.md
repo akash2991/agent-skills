@@ -11,7 +11,7 @@ This observes Pi/Claude development sessions, not the consuming application's AI
 Use a revision containing this runtime, **not an older published revision with the leaking official-plugin setup**:
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#<reviewed-first-party-commit> agent-brain pull --langfuse
+npx --yes --package=github:akash2991/brainfab#<reviewed-first-party-commit> agent-brain pull --langfuse
 ```
 
 Requirements: Node 22+, npm, Pi 1.3.0+, Claude Code 2.1.304+, and a project you have reviewed and chosen to trust. No Python/uv dependency. The installer does not approve project code, pass permission-bypass flags, or alter saved trust decisions.
