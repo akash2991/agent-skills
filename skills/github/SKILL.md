@@ -38,6 +38,8 @@ The server entry is in this skill's `mcp.json`; copy it into your tool's MCP con
 | Merge: merge commit with the ticket id, delete the branch | Do not call `merge_pull_request` directly: it skips the gate | `git-workflow-and-versioning`'s `scripts/merge-pr.js <pr>`, which refuses a draft, checks the blast radius, CI, outstanding change requests, and (for a high PR, or with `--require-review`) the approval on the inspected head, prints the review that passed the gate, merges with a merge commit, and removes the branch |
 | Tag and release a surface, `<surface>-vX.Y.Z` | `create_release` | `git tag -a <surface>-vX.Y.Z -m "<Surface> X.Y.Z" && git push origin <surface>-vX.Y.Z && gh release create <surface>-vX.Y.Z --notes-file <changelog entry>` |
 
+After creating a same-repository code PR through MCP, the web UI, or an unwrapped `gh`, hand off to the documentation sync from a trusted local checkout of **that PR's head branch** with its pushed tip available on `origin`: run `node .agents/skills/documentation/scripts/artifact-sync.js hook` (`node skills/documentation/scripts/artifact-sync.js hook` in BrainFab). This schedules work and returns; it does not wait for the model. If no such checkout or script is available, report that the handoff did not run. Creating a PR on GitHub alone cannot start a local agent.
+
 ## Interaction with other skills
 
 - `git-workflow-and-versioning` decides what to do and when; this skill only performs it on GitHub.

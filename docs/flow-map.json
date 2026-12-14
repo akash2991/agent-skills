@@ -562,10 +562,10 @@
       "id": "artifact-sync",
       "name": "Keep artifacts current",
       "area": "Planning and design",
-      "summary": "W12: when an agent finishes, a hook decides which mapped artifacts are stale; a cheaper model updates them in its own PR, asynchronously to the code.",
+      "summary": "W12 schedules updates to mapped artifacts in a separate PR. Readers check source coverage in their own checkout, independently of the job.",
       "steps": [
         [
-          "An agent finishes: compare the branch's pushed commits since the last sync with the artifact map in models.json",
+          "After local code PR creation or agent finish, compare pushed commits since the baseline with the artifact map in models.json",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"
@@ -590,6 +590,18 @@
         ],
         [
           "Merge the artifact PR into the code branch",
+          "judgment",
+          null,
+          "W12"
+        ],
+        [
+          "On context reads, compare the mapped document's known source revision against the reader's checkout",
+          "det",
+          "skills/documentation/scripts/artifact-sync.js",
+          "W12"
+        ],
+        [
+          "Read changed sources, or verify against scoped code if coverage is unknown",
           "judgment",
           null,
           "W12"

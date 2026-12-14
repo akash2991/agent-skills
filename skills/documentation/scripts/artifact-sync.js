@@ -10,6 +10,7 @@
 //                                         (background) update the artifacts in a fresh worktree at <head>, commit once,
 //                                         push that commit to <b>-artifacts, and open a PR into <b>
 //   due [--cwd <dir>]                     print what `hook` would sync now, without starting anything
+//   context --path <repo-relative file> [--cwd <dir>]  JSON freshness for one mapped artifact or rendered output
 //   scope --pr <number>                   exit 0 when the PR is this clone's published sync commit on <base>-artifacts,
 //                                         from the same repository, and changes only the brain's flow map
 //   merge --pr <number>                   scope, run the flow map's check at the head, refuse any red GitHub check,
@@ -349,7 +350,11 @@ function checkPublication(cwd, head, commit, allowed) {
   if (bad.length) throw new Error(`the artifact commit changes more than its artifacts; not pushed: ${bad.join(', ')}`);
 }
 
-function commitMessage({ due, head, ticket, sync }) {
+// Read-side evidence only. Never use commit text to authorize a push, review exemption, or merge.
+const INSPECTION = 'W12-Inspection-v1: ';
+
+function commitMessage({ due, head, branch, tree, touched, ticket, sync }) {
+  const artifacts = due.filter(d => [d.path, ...(d.outputs || [])].some(f => touched.includes(f))).map(d => d.path);
   return [
     `docs(artifacts): bring ${due.length} artifact${due.length === 1 ? '' : 's'} up to date with ${head.slice(0, 7)}${ticket ? ` [${ticket}]` : ''}`,
     '',
@@ -359,6 +364,7 @@ function commitMessage({ due, head, ticket, sync }) {
     `Model: ${sync.model}`,
     `Thinking-effort: ${sync.effort}`,
     `Harness: ${sync.harness}`,
+    `${INSPECTION}${JSON.stringify({ source: head, tree, branch, artifacts })}`,
   ].join('\n');
 }
 
@@ -378,6 +384,75 @@ function prBody({ branch, base, head, due, ticket }) {
 // NUL-delimited and with rename detection off, so every path arrives literally and both ends of a move are listed.
 function changedFiles(args, cwd) {
   return execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', ...args], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+}
+
+function untrackedFiles(cwd) {
+  return execFileSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+}
+
+// Only inspections incorporated into code history count. Looking through HEAD alone would treat a checkout of
+// the open artifact PR as current. The default branch also witnesses landing after a topic branch is deleted.
+function landed(root, commit, branch) {
+  if (typeof branch !== 'string' || branch.endsWith(SUFFIX) || tryGit(['check-ref-format', `refs/heads/${branch}`], root) === null) return false;
+  return [branch, defaultBranch(root)].some(b => ['refs/heads/', 'refs/remotes/origin/'].some(prefix =>
+    tryGit(['merge-base', '--is-ancestor', commit, `${prefix}${b}`], root) !== null));
+}
+
+function inspection(root, artifact) {
+  // Do not look at other tips, the scheduler's watermark, an attempted sync, or the last edit of the doc.
+  const candidates = lines(git(['log', '--topo-order', '--format=%H', `--grep=^${INSPECTION}`, 'HEAD'], root));
+  for (const commit of candidates) {
+    const trailer = git(['log', '-1', '--format=%B', commit], root).split('\n').pop();
+    if (!trailer.startsWith(INSPECTION)) continue;
+    let proof;
+    try { proof = JSON.parse(trailer.slice(INSPECTION.length)); } catch { continue; }
+    if (!Array.isArray(proof?.artifacts) || !proof.artifacts.includes(artifact.path)) continue;
+    const [tree, parent] = git(['show', '-s', '--format=%T%n%P', commit], root).split('\n');
+    if (tree !== proof.tree || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(parent) || parent !== proof.source || !landed(root, commit, proof.branch)) continue;
+    const config = configAt(root, parent);
+    const mapped = config?.artifacts.filter(a => proof.artifacts.includes(a.path)) || [];
+    const entry = mapped.find(a => a.path === artifact.path);
+    if (!entry || mapped.length !== proof.artifacts.length) continue;
+    checkPublication(root, parent, commit, ownedPaths(mapped));
+    const paths = ownedPaths([entry]);
+    if (!changedFiles([parent, commit], root).some(f => paths.has(f))) continue;
+    return { commit, source: parent, entry };
+  }
+  return null;
+}
+
+function artifactContext(cwd, file) {
+  const result = { path: file, artifact: null, status: 'unknown', inspectedSourceCommit: null, sources: [], changedSources: [], changedArtifacts: [] };
+  try {
+    const root = git(['rev-parse', '--show-toplevel'], cwd);
+    result.path = path.relative(root, path.resolve(root, file)).split(path.sep).join('/');
+    const owners = loadConfig(root)?.artifacts.filter(a => ownedPaths([a]).has(result.path));
+    if (owners?.length !== 1) return { ...result, reason: 'path has no unique mapping in models.json' };
+    const [entry] = owners;
+    result.artifact = entry.path;
+    result.sources = entry.sources;
+    const proof = inspection(root, entry);
+    // With no proof, show candidate changes since the default branch fork, not a fictitious inspection at it.
+    const main = defaultBranch(root);
+    const since = proof?.source || tryGit(['merge-base', 'HEAD', `refs/remotes/origin/${main}`], root) || 'HEAD';
+    const local = [...changedFiles(['--cached', 'HEAD'], root), ...changedFiles([], root), ...untrackedFiles(root)];
+    const changes = [...new Set([...changedFiles([since, 'HEAD'], root), ...local])].sort();
+    result.changedSources = dueEntries([entry], changes)[0]?.changed || [];
+    if (!proof) return { ...result, reason: 'no landed W12 inspection for this artifact' };
+    result.inspectedSourceCommit = proof.source;
+    const definition = a => JSON.stringify([a.sources, a.outputs || [], a.then || null]);
+    if (definition(entry) !== definition(proof.entry)) return { ...result, reason: 'mapping changed since inspection' };
+    const paths = ownedPaths([entry]);
+    const tree = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', proof.commit, '--', ...paths], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+    if (tree.length !== paths.size || tree.some(row => !/^100(?:644|755) blob /.test(row))) return { ...result, reason: 'publication lacks an inspected artifact or output' };
+    // A sparse checkout or assume-unchanged entry can hide a real edit (or a missing file) from git diff.
+    const hidden = execFileSync('git', ['ls-files', '-v', '-z'], { cwd: root, encoding: 'utf8' }).split('\0')
+      .filter(row => /^[a-zS] /.test(row)).map(row => row.slice(2)).filter(f => paths.has(f) || matchesAny(f, entry.sources));
+    if (hidden.length) return { ...result, reason: `git skips worktree checks for: ${hidden.join(', ')}` };
+    result.changedArtifacts = [...new Set([...changedFiles([proof.commit, 'HEAD'], root), ...local].filter(f => paths.has(f)))].sort();
+    result.status = result.changedSources.length || result.changedArtifacts.length ? 'stale' : 'current';
+    return result;
+  } catch (err) { return { ...result, reason: `cannot establish freshness: ${err.message}` }; }
 }
 
 // deps.spawnSync runs the agent and gh, deps.push the push: tests replace them, never git itself.
@@ -422,14 +497,16 @@ function run({ root, branch, head, token }, deps = {}) {
     for (const d of due) if (d.then) sh(d.then, wt.dir);
     const allowed = ownedPaths(due);
     const touched = [...new Set([...changedFiles(['HEAD'], wt.dir),
-      ...execFileSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], { cwd: wt.dir, encoding: 'utf8' }).split('\0').filter(Boolean)])];
+      ...untrackedFiles(wt.dir)])];
     const outside = touched.filter(f => !allowed.has(f));
     if (outside.length) throw new Error(`the sync agent changed files that are not its artifacts, nothing published: ${outside.join(', ')}`);
     if (!touched.length) { writeState(dir, branch, { synced: head, ...keep, error: null }); return 'artifacts already current'; }
     git(['add', '--', ...touched], wt.dir);
-    execFileSync('git', ['commit', '--quiet', '-F', '-'], { cwd: wt.dir, input: commitMessage({ due, head, ticket, sync: config.sync }), env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const tree = git(['write-tree'], wt.dir);
+    execFileSync('git', ['commit', '--quiet', '-F', '-'], { cwd: wt.dir, input: commitMessage({ due, head, branch, tree, touched, ticket, sync: config.sync }), env, stdio: ['pipe', 'pipe', 'pipe'] });
     const commit = git(['rev-parse', 'HEAD'], wt.dir);
     checkPublication(wt.dir, head, commit, allowed);
+    if (git(['rev-parse', `${commit}^{tree}`], wt.dir) !== tree) throw new Error('the artifact tree changed during commit; not pushed');
     // <branch>-artifacts is replaced only when it is absent or still holds what this clone last published.
     checkTip(); // the code branch may have moved while the agent worked
     const current = tipOf(name);
@@ -573,6 +650,12 @@ async function main(argv) {
     if (jsonOut) process.stdout.write('{}\n');
     return 0;
   }
+  if (cmd === 'context') {
+    const file = option(args, '--path');
+    if (!file || file.startsWith('--')) { console.error('context needs --path <repo-relative file>'); return 2; }
+    console.log(JSON.stringify(artifactContext(option(args, '--cwd') || process.cwd(), file), null, 2));
+    return 0;
+  }
   if (cmd === 'due') {
     const p = plan(option(args, '--cwd') || process.cwd());
     if (!p.skip) {
@@ -612,10 +695,10 @@ async function main(argv) {
     console.log(`PR #${pr} merged at ${merged}`);
     return 0;
   }
-  console.error('usage: artifact-sync.js hook [--cwd <dir>] | due [--cwd <dir>] | scope --pr <number> | merge --pr <number> | run --root <dir> --branch <b> --base <sha> --head <sha>');
+  console.error('usage: artifact-sync.js hook [--cwd <dir>] | due [--cwd <dir>] | context --path <file> [--cwd <dir>] | scope --pr <number> | merge --pr <number> | run --root <dir> --branch <b> --base <sha> --head <sha>');
   return 2;
 }
 
 if (require.main === module) main(process.argv.slice(2)).then(code => { process.exitCode = code; });
 
-module.exports = { CONFIG, ENV_FLAG, HARNESSES, changedFiles, mergeExempt, originRepo, releaseLock, exemptPaths, prScope, safeName, claimLock, globToRegExp, matchesAny, parseConfig, dueEntries, ownedPaths, ticketOf, plan, hook, run, scope, prompt, commitMessage, acquireLock };
+module.exports = { CONFIG, ENV_FLAG, HARNESSES, artifactContext, changedFiles, mergeExempt, originRepo, releaseLock, exemptPaths, prScope, safeName, claimLock, globToRegExp, matchesAny, parseConfig, dueEntries, ownedPaths, ticketOf, plan, hook, run, scope, prompt, commitMessage, acquireLock };

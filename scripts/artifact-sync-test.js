@@ -336,6 +336,102 @@ test('a run that edits nothing does not move the baseline past an unmerged publi
   assert.ok(git(['diff', '--name-only', head3, third], r.root).split('\n').includes('docs/map.md'), 'the earlier map.md work is carried, not dropped');
 });
 
+const context = (cwd, file = 'docs/map.md') => sync.artifactContext(cwd, file);
+
+test('context: pending, failed, unmerged, no-op, and scheduling watermarks are not inspections', () => {
+  const r = repo();
+  const unknown = () => {
+    const result = context(r.root);
+    assert.equal(result.status, 'unknown');
+    assert.equal(result.inspectedSourceCommit, null);
+    assert.deepEqual(result.changedSources, ['src/a.js']);
+  };
+  unknown();
+  sync.hook(r.root, {}, fakeLaunch([]));
+  unknown();
+  fs.rmSync(stateFile(r.root, 'lock'));
+  assert.throws(() => runIt(r, { deps: { push: () => { throw new Error('unavailable'); } } }), /unavailable/);
+  unknown();
+  runIt(r);
+  unknown();
+  git(['checkout', '-q', '--detach', readState(r.root).published], r.root);
+  unknown(); // Even from the unmerged publication's own tree.
+  const noOp = repo();
+  assert.match(runIt(noOp, { edit: () => {} }), /already current/);
+  assert.equal(context(noOp.root).status, 'unknown');
+});
+
+test('context CLI reads a landed per-artifact inspection in a fresh clone, not a review exemption', () => {
+  const { r, published, view } = publishedFlow();
+  git(['merge', '--no-ff', '-qm', 'land artifact', published], r.root);
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  const fresh = path.join(r.top, 'reader');
+  git(['clone', '-qb', BRANCH, r.origin, fresh], r.top);
+  const cli = require.resolve('../skills/documentation/scripts/artifact-sync');
+  const read = file => JSON.parse(execFileSync(process.execPath, [cli, 'context', '--cwd', fresh, '--path', file], { encoding: 'utf8' }));
+  for (const file of ['docs/flow-map.json', 'docs/flow-map.html']) {
+    assert.deepEqual(read(file), { path: file, artifact: 'docs/flow-map.json', status: 'current', inspectedSourceCommit: r.head,
+      sources: ['lib/**'], changedSources: [], changedArtifacts: [] });
+  }
+  assert.match(sync.prScope(fresh, 1, view()).reasons.join(), /not the commit this clone's sync published/);
+  assert.equal(read('docs/page.html').status, 'unknown');
+  assert.equal(read('not-mapped').status, 'unknown');
+  assert.equal(spawnSync(process.execPath, [cli, 'context'], { cwd: fresh }).status, 2);
+  assert.equal(git(['status', '--porcelain'], fresh), '');
+});
+
+test('context reports committed, staged, unstaged, untracked and renamed sources; output drift is not source drift', () => {
+  const r = repo();
+  runIt(r);
+  git(['merge', '-q', '--ff-only', readState(r.root).published], r.root);
+  const c = () => context(r.root, 'docs/map.html');
+  assert.equal(c().status, 'current');
+  fs.writeFileSync(path.join(r.root, 'src/a.js'), 'unstaged only');
+  assert.deepEqual(c().changedSources, ['src/a.js']);
+  assert.equal(c().status, 'stale');
+  git(['update-index', '--assume-unchanged', 'src/a.js'], r.root);
+  assert.equal(c().status, 'unknown');
+  git(['update-index', '--no-assume-unchanged', 'src/a.js'], r.root);
+  git(['restore', 'src/a.js'], r.root);
+  fs.writeFileSync(path.join(r.root, 'web/app.js'), 'unrelated');
+  assert.equal(c().status, 'current');
+  fs.writeFileSync(path.join(r.root, 'docs/map.html'), 'manual output edit');
+  assert.deepEqual(c().changedSources, []);
+  assert.deepEqual(c().changedArtifacts, ['docs/map.html']);
+  assert.equal(c().status, 'stale');
+  git(['restore', '.'], r.root);
+  git(['mv', 'src/a.js', 'src/committed.js'], r.root);
+  git(['commit', '-qm', 'unpushed rename'], r.root);
+  fs.writeFileSync(path.join(r.root, 'src/staged.js'), 'staged');
+  git(['add', 'src/staged.js'], r.root);
+  fs.rmSync(path.join(r.root, 'src/committed.js'));
+  fs.writeFileSync(path.join(r.root, 'src/loose file.js'), 'untracked');
+  assert.deepEqual(c().changedSources, ['src/a.js', 'src/committed.js', 'src/loose file.js', 'src/staged.js']);
+  assert.equal(c().status, 'stale');
+  assert.equal(c().inspectedSourceCommit, r.head);
+  const changedMap = structuredClone(CONFIG);
+  changedMap.artifacts[0].sources = ['web/**'];
+  fs.writeFileSync(path.join(r.root, 'models.json'), JSON.stringify(changedMap));
+  assert.equal(c().status, 'unknown', 'a new source definition has not been inspected');
+});
+
+test('context never transfers a publication or a copied trailer to another artifact or source revision', () => {
+  const r = repo();
+  const head = pushChange(r.root, 'web/app.js');
+  runIt(r, { head }); // Both map.md and page.html due, only the map edited.
+  const published = readState(r.root).published;
+  git(['merge', '-q', '--ff-only', published], r.root);
+  assert.equal(context(r.root, 'docs/page.html').status, 'unknown');
+  fs.writeFileSync(path.join(r.root, 'src/a.js'), 'new source');
+  git(['commit', '-qa', '-C', published], r.root);
+  assert.equal(context(r.root).inspectedSourceCommit, head);
+  assert.equal(context(r.root).status, 'stale');
+  git(['reset', '--hard', head], r.root);
+  fs.writeFileSync(path.join(r.root, 'docs/map.md'), 'different artifact on the original parent');
+  git(['commit', '-qa', '-C', published], r.root);
+  assert.equal(context(r.root).status, 'unknown', 'copied message does not attest a different tree on the same parent');
+});
+
 test('a PR head that lags the push is retried before it counts as a mismatch', () => {
   const r = repo();
   let lists = 0;
