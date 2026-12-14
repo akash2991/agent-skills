@@ -71,10 +71,21 @@ function mergeAgy(settings) {
   if (entries.some(e => !e || typeof e !== 'object' || Array.isArray(e))) {
     throw new Error(`.agents/hooks.json ${AGY_HOOK_NAME}.Stop must be an array of handler objects`);
   }
-  const OURS = JSON.stringify({ type: 'command', command: AGY_COMMAND, timeout: 10 });
-  const isOurs = e => JSON.stringify(e) === OURS;
-  if (entries.filter(isOurs).length === 1) return settings;
-  own.Stop = [...entries.filter(e => !isOurs(e)), { type: 'command', command: AGY_COMMAND, timeout: 10 }];
+  const isOurs = e => Object.keys(e).length === 3
+    && e.type === 'command'
+    && e.command === AGY_COMMAND
+    && e.timeout === 10;
+  const canonical = { type: 'command', command: AGY_COMMAND, timeout: 10 };
+  const ours = entries.filter(isOurs);
+  if (ours.length === 1 && JSON.stringify(ours[0]) === JSON.stringify(canonical)) return settings;
+  const next = [];
+  let placed = false;
+  for (const e of entries) {
+    if (!isOurs(e)) { next.push(e); continue; }
+    if (!placed) { next.push(canonical); placed = true; }
+  }
+  if (!placed) next.push(canonical);
+  own.Stop = next;
   return { ...settings, [AGY_HOOK_NAME]: own };
 }
 

@@ -821,6 +821,20 @@ test("settings: a project's own wrapper is kept, malformed entries are refused, 
   assert.deepEqual(readJson(file).hooks.Stop, [custom, { hooks: [{ type: 'command', command: CLAUDE_COMMAND, timeout: 10 }] }]);
   pullInstall({ sourceRoot: ROOT, target });
   assert.deepEqual(readJson(file).hooks.Stop, [custom, { hooks: [{ type: 'command', command: CLAUDE_COMMAND, timeout: 10 }] }], 'survives a second pull');
+  // Antigravity .agents/hooks.json: reordered keys and duplicates normalize once in place; unrelated/custom handlers stay.
+  const agyFile = path.join(target, '.agents/hooks.json');
+  const userStop = { type: 'command', command: 'echo user-stop', timeout: 5 };
+  const customAgy = { type: 'command', command: AGY_COMMAND, timeout: 60 };
+  const reordered = { command: AGY_COMMAND, timeout: 10, type: 'command' };
+  fs.writeFileSync(agyFile, JSON.stringify({
+    'user-hook': { Stop: [userStop] },
+    [AGY_HOOK_NAME]: { Stop: [userStop, reordered, customAgy, reordered] },
+  }));
+  pullInstall({ sourceRoot: ROOT, target });
+  const agyAfter = readJson(agyFile);
+  assert.deepEqual(agyAfter['user-hook'], { Stop: [userStop] });
+  assert.deepEqual(agyAfter[AGY_HOOK_NAME].Stop, [userStop, { type: 'command', command: AGY_COMMAND, timeout: 10 }, customAgy]);
+  assert.deepEqual(pullInstall({ sourceRoot: ROOT, target }).plan.settings, [], 'normalized .agents/hooks.json is idempotent');
 });
 
 test("an unmanaged models.json, or an edited review-models.json, stops the pull before anything is written", () => {

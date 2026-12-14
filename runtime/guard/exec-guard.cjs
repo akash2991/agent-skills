@@ -6,9 +6,12 @@
 // Prepending `.agent-brain/guard/bin` to PATH protects any harness (Codex, Gemini CLI, Hermes, Cursor,
 // OpenCode, Antigravity, shell scripts, inline interpreters) using the exact same rules as guard.cjs.
 //
-// Safe invocations resolve and exec the real binary by absolute path while keeping PATH intact, so even a
-// configured git shell alias (`alias.nuke = !git branch -D`) that calls `git` hits this shim without looping.
-// Verified cleanup scripts (merge-pr.js, agent-env.js) strip `.../guard/bin` from their own child PATH.
+// Safe invocations resolve and exec the real binary by absolute path. Note: Git prepends its own
+// `git --exec-path` (which contains a `git` binary) ahead of PATH for child processes such as
+// pre-configured shell aliases or filters, so this shim guards direct `git`/`gh` invocations from
+// harnesses, shell scripts, and inline interpreters rather than pre-configured `.git/config` aliases.
+// Verified cleanup scripts (merge-pr.js, agent-env.js, artifact-sync.js) strip `.../guard/bin` from
+// their own child PATH.
 
 const fs = require('node:fs');
 const path = require('node:path');

@@ -17,8 +17,10 @@ const CLAUDE_GUARD_COMMAND = 'node "$CLAUDE_PROJECT_DIR/.agent-brain/guard/claud
 const PI_GUARD_EXTENSION = '../.agent-brain/guard/pi.cjs';
 const AGY_HOOK_NAME = 'agent-brain-branch-guard';
 const AGY_GUARD_MATCHER = 'run_command';
-// Antigravity runs commands in .agents/hooks.json with cwd set to .agents/.
-const AGY_GUARD_COMMAND = 'node ../.agent-brain/guard/agy-hook.cjs';
+// Antigravity runs commands in .agents/hooks.json with cwd set to .agents/. Workspace PreToolUse hooks fail open on
+// non-zero exit, so a missing or crashing hook emits a valid deny JSON payload and exits 0.
+const AGY_GUARD_FALLBACK = `printf '{"decision":"deny","reason":"Blocked by the branch guard (FAC-47): guard hook failed to run."}\\n'`;
+const AGY_GUARD_COMMAND = `node ../.agent-brain/guard/agy-hook.cjs || ${AGY_GUARD_FALLBACK}`;
 // An earlier registration is only what this installer writes: exactly its command, and exactly its extension path.
 // Anything else, even a command that also runs the guard or a file with the same name elsewhere, is the project's.
 const isGuardHook = hook => hook && hook.command === CLAUDE_GUARD_COMMAND;

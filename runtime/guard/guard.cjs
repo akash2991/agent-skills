@@ -194,7 +194,12 @@ class Parser {
         continue;
       }
       if (c === '$') {
-        if (this.dollar()) { if (!w.unknown) { w.unknown = true; w.firstUnknown = w.text.length; } continue; }
+        const kind = this.dollar();
+        if (kind) {
+          if (!w.unknown) { w.unknown = true; w.firstUnknown = w.text.length; }
+          if (kind === 'split') w.splits = true;
+          continue;
+        }
         w.text += '$';
         this.i++;
         continue;
@@ -205,7 +210,8 @@ class Parser {
     }
   }
 
-  // At a `$`: consume an expansion and return true, or return false for a literal `$`.
+  // At a `$`: consume an expansion and return 'split' (multiword even in double quotes: $@, ${@}, ${a[@]}),
+  // true (scalar expansion), or false (literal `$`).
   dollar() {
     const { src } = this;
     const n = src[this.i + 1];
@@ -234,8 +240,11 @@ class Parser {
         else if (src[j] === '}' && --depth === 0) break;
       }
       if (j >= src.length) throw new ParseError('unterminated parameter expansion');
-      new Parser(src.slice(this.i + 2, j), this.out).dquote({ text: '', unknown: false }, null);
+      const inner = src.slice(this.i + 2, j);
+      new Parser(inner, this.out).dquote({ text: '', unknown: false }, null);
       this.i = j + 1;
+      // Positional/array multiword expansions produce multiple argv words even inside double quotes.
+      if (/^@(?![A-Za-z0-9_])|\[@\]/.test(inner)) return 'split';
       return true;
     }
     if (n === '\'') {
@@ -250,7 +259,8 @@ class Parser {
       while (this.i < src.length && /[A-Za-z0-9_]/.test(src[this.i])) this.i++;
       return true;
     }
-    if (n !== undefined && /[0-9@*#?$!-]/.test(n)) { this.i += 2; return true; }
+    if (n === '@') { this.i += 2; return 'split'; }
+    if (n !== undefined && /[0-9*#?$!-]/.test(n)) { this.i += 2; return true; }
     return false;
   }
 
@@ -341,6 +351,14 @@ function pushDelete(t) {
 function ghDelete(t) {
   if (t === '-d' || t === '--delete-branch') return true;
   if (t.startsWith('--delete-branch=')) return t !== '--delete-branch=false';
+  // Short boolean flag assignment (`-d=true`, `-sd=true`, `-d=1`) via pflag/cobra.
+  if (t.startsWith('-') && !t.startsWith('--') && t.includes('=')) {
+    const eq = t.indexOf('=');
+    const left = t.slice(0, eq);
+    const val = t.slice(eq + 1);
+    if (cluster(left, 'd', 'tbFAR')) return left.endsWith('d') ? val !== 'false' : true;
+    return false;
+  }
   return cluster(t, 'd', 'tbFAR');
 }
 
@@ -618,8 +636,8 @@ function checkArgv(program, argv, env = {}) {
   if (program === 'git') {
     for (const [key, val] of Object.entries(env || {})) {
       if (!val || !/^GIT_CONFIG_(?:PARAMETERS|KEY_\d+|VALUE_\d+)$/.test(key)) continue;
-      if (/alias\./i.test(val) || mentions(val)) {
-        return reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias that hides a branch delete');
+      if (/(?:^|['"\s])(?:alias|include|includeif)\./i.test(val) || mentions(val)) {
+        return reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias or include that hides a branch delete');
       }
     }
     return gitRule(words, true);
