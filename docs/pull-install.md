@@ -3,7 +3,7 @@
 From the **consuming repository's root**, run:
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain pull
+npx --yes --package=github:akash2991/brainfab#main agent-brain pull
 ```
 
 Requires Node.js 22+, npm/npx, and Git. Review the package source before running it. Replace `main` with a version tag (`#brain-v1.0.0`) or a reviewed commit SHA to pin a version. Rerun the command to update; the brain itself is never pushed or updated in the background. The one background job it installs is the artifact sync (`documentation` W12): when an agent finishes, it may open a PR with updated artifacts into the branch the agent pushed.
@@ -11,7 +11,7 @@ Requires Node.js 22+, npm/npx, and Git. Review the package source before running
 Preview without changing files:
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain pull --dry-run
+npx --yes --package=github:akash2991/brainfab#main agent-brain pull --dry-run
 ```
 
 ## Versions, drift, and the changelog
@@ -21,7 +21,7 @@ The brain has a semver version. Major means the project must act after pulling; 
 See how far the project is from the latest brain, without changing anything:
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain status
+npx --yes --package=github:akash2991/brainfab#main agent-brain status
 ```
 
 ```text
@@ -43,7 +43,7 @@ changes since 1.2.0:
 ## Optional automatic Langfuse tracing (Pi and Claude Code)
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain pull --langfuse
+npx --yes --package=github:akash2991/brainfab#main agent-brain pull --langfuse
 ```
 
 In a reviewed revision containing the first-party runtime, explicitly opts this repository into metadata-only Pi/Claude development-session tracing. Older published revisions still install the leaking official plugins; do not mistake those for the remediation. Requires Node 22+, npm, Pi 1.3.0+, Claude 2.1.304+ and native project approval. Installs managed runtime resources, prepares a private pinned SDK cache, registers a native Pi extension file and Claude hooks, and disables known legacy exporters while preserving unrelated settings. Configure one shared private credential tuple per developer, outside Git; see [setup, privacy, current verification and remaining gates](langfuse-setup.md). Content, reasoning and media are not export fields; labels must be non-secret identifiers. Other harnesses and application runtimes are not instrumented.

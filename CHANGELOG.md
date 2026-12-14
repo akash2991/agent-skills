@@ -2,6 +2,11 @@
 
 Every version of the brain a project can install, newest first. The version is `version` in `package.json` and follows semver: major when a project must act, minor when something is added, patch for fixes and rewording. The rules are in the brain repository's `AGENTS.md`, under "Versioning and changelog".
 
+## 1.1.1 - 2026-12-14
+
+### Fixed
+- FAC-61 — Updated repository install URLs to `akash2991/brainfab` (including the generated bundle README in `scripts/lib/build-brain.js`).
+
 ## 1.1.0 - 2026-12-14
 
 ### Added

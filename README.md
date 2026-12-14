@@ -29,7 +29,7 @@ you ──▶ /orchestrator [request]         optional: one agent that never wor
 Run this **inside the repository that wants the brain** (Node.js 22+, npm, and Git):
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain pull
+npx --yes --package=github:akash2991/brainfab#main agent-brain pull
 ```
 
 Run it again to pull updates; add `--dry-run` to preview them. The command installs the selected skills, personas, references, templates, project instructions, and `/brain` commands. Brain-owned files are replaced from this repo. Only the `## This project` section of an existing `AGENTS.md` is preserved; the shared instructions are updated. Use Git for history and rollback—no backups are created. Nothing is pushed into consuming repos or written to global tool configuration.
