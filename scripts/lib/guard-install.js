@@ -16,7 +16,7 @@ const CLAUDE_GUARD_MATCHER = '^(?:Bash|Monitor)$';
 const CLAUDE_GUARD_COMMAND = 'node "$CLAUDE_PROJECT_DIR/.agent-brain/guard/claude-hook.cjs" || exit 2';
 const PI_GUARD_EXTENSION = '../.agent-brain/guard/pi.cjs';
 const AGY_HOOK_NAME = 'agent-brain-branch-guard';
-const AGY_GUARD_MATCHER = 'run_command';
+const AGY_GUARD_MATCHER = 'run_command|manage_task';
 // Antigravity runs commands in .agents/hooks.json with cwd set to .agents/. Workspace PreToolUse hooks fail open on
 // non-zero exit, so a missing or crashing hook emits a valid deny JSON payload and exits 0.
 const AGY_GUARD_FALLBACK = `printf '{"decision":"deny","reason":"Blocked by the branch guard (FAC-47): guard hook failed to run."}\\n'`;

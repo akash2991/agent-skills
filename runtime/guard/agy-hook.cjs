@@ -2,11 +2,12 @@
 'use strict';
 
 // Antigravity (agy) PreToolUse hook for the branch guard (guard.cjs).
-// Configured in .agents/hooks.json under "agent-brain-branch-guard" (matcher: "run_command").
+// Configured in .agents/hooks.json under "agent-brain-branch-guard" (matcher: "run_command|manage_task").
 // Workspace PreToolUse hooks in Antigravity fail open on non-zero exit or malformed JSON, so
 // every refusal — including unreadable input, missing guard module, missing command on a
-// matched run_command call, or an internal check failure — emits a valid protojson deny
-// response and exits 0.
+// matched run_command/send_input call, or an internal check failure — emits a valid protojson
+// deny response and exits 0. Allowed calls emit an explicit {"decision":"allow"} for compatibility
+// across Antigravity CLI versions (including releases prior to 1.5.30 that denied missing decisions).
 
 function respond(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
@@ -37,10 +38,24 @@ process.stdin.on('end', () => {
   }
   const toolCall = event && typeof event === 'object' ? event.toolCall : null;
   const toolName = toolCall && typeof toolCall.name === 'string' ? toolCall.name : null;
-  // Explicitly unrelated tool calls without a shell command pass through; missing/malformed
-  // tool calls or `run_command` calls without a string command are denied fail-closed.
-  if (toolName && toolName !== 'run_command') respond({});
   const args = toolCall && toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : null;
+  if (toolName === 'manage_task') {
+    const action = args && typeof args.Action === 'string' ? args.Action : null;
+    if (action !== 'send_input') respond({ decision: 'allow' });
+    const text = args && typeof args.Input === 'string' ? args.Input : undefined;
+    if (typeof text !== 'string') {
+      deny('Blocked by the branch guard (FAC-47): manage_task send_input is missing a readable Input string.');
+    }
+    let refusal;
+    try { refusal = checkCommand(text); } catch (error) {
+      deny(`Blocked by the branch guard (FAC-47): it failed while checking terminal input (${error.message}).`);
+    }
+    if (refusal) deny(refusal);
+    respond({ decision: 'allow' });
+  }
+  // Explicitly unrelated tool calls pass through; missing/malformed tool calls or `run_command`
+  // calls without a string command are denied fail-closed.
+  if (toolName && toolName !== 'run_command') respond({ decision: 'allow' });
   const command = args
     ? (args.CommandLine !== undefined ? args.CommandLine
       : (args.commandLine !== undefined ? args.commandLine : args.command))
@@ -53,5 +68,5 @@ process.stdin.on('end', () => {
     deny(`Blocked by the branch guard (FAC-47): it failed while checking this command (${error.message}).`);
   }
   if (refusal) deny(refusal);
-  respond({});
+  respond({ decision: 'allow' });
 });

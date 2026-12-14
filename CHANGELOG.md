@@ -5,12 +5,12 @@ Every version of the brain a project can install, newest first. The version is `
 ## 1.1.0 - 2026-12-14
 
 ### Added
-- FAC-47 — Antigravity (`agy`) branch guard support: `runtime/guard/agy-hook.cjs` is installed under `.agent-brain/guard/` and registered automatically on `agent-brain pull` in `.agents/hooks.json` (`agent-brain-branch-guard` `PreToolUse` on `run_command`).
+- FAC-47 — Antigravity (`agy`) branch guard support: `runtime/guard/agy-hook.cjs` is installed under `.agent-brain/guard/` and registered automatically on `agent-brain pull` in `.agents/hooks.json` (`agent-brain-branch-guard` `PreToolUse` on `run_command|manage_task`).
 - FAC-49 — Harness-agnostic `git` and `gh` PATH shims (`runtime/guard/exec-guard.cjs` and `.agent-brain/guard/bin/{git,gh}`) enforcing the same branch-guard rules for any agent or shell when prepended to `PATH`, while verified `merge-pr.js`, `agent-env.js`, and `artifact-sync.js` cleanup calls bypass the shim cleanly.
 - FAC-39 — Antigravity (`agy`) artifact sync (`documentation` W12) support: `agent-brain pull` registers the `Stop` hook in `.agents/hooks.json` (`agent-brain-artifact-sync`), and `artifact-sync.js` + `validate-models.js` now support running `artifact-sync` on `agy` alongside `claude` and `pi`.
 
 ### Fixed
-- FAC-47 — `runtime/guard/guard.cjs` now allows inline `git -c <key>=<value>` options whose key is literal and not `alias.*` / `include.*` / `includeIf.*` (such as `git -c credential.helper="...$(gh auth token)..."` and `git -c http.extraHeader="Authorization: Bearer $TOKEN"`) while continuing to block unknown keys, splitting unquoted values, inline aliases/includes, and guarded commands inside substitutions or values.
+- FAC-47 — `runtime/guard/guard.cjs` now allows inline `git -c <key>=<value>` options with quoted dynamic values only for known data-valued keys (such as `http.extraHeader`, `user.name`) and safe `echo`/`printf` `credential.helper` forms, while continuing to block unknown keys, splitting/multiword expansions, execution-bearing keys (`core.fsmonitor`, `core.pager`, arbitrary `credential.helper=!$CMD`), inline aliases/includes, and short boolean `gh pr merge -d=true` flags.
 
 ## 1.0.0 - 2026-11-28
 

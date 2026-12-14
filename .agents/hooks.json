@@ -2,7 +2,7 @@
   "agent-brain-branch-guard": {
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "run_command|manage_task",
         "hooks": [
           {
             "type": "command",

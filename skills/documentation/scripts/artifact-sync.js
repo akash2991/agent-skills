@@ -30,6 +30,12 @@ const SUFFIX = '-artifacts';
 const AGENT_TIMEOUT_MS = 30 * 60 * 1000;
 const STALE_START_MS = 60 * 1000;
 const RENDER_TIMEOUT_MS = 10 * 60 * 1000;
+const AGY_SYNC_SETTINGS = JSON.stringify({
+  permissions: {
+    allow: ['read_file(*)', 'edit_file(*)', 'write_file(*)'],
+    deny: ['command(*)'],
+  },
+});
 const HARNESSES = {
   claude: (entry, prompt) => ['claude', ['-p', prompt, '--model', entry.model, '--effort', entry.effort,
     '--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*)']],
@@ -38,17 +44,28 @@ const HARNESSES = {
     return ['pi', ['-p', '--provider', entry.model.slice(0, slash), '--model', entry.model.slice(slash + 1),
       '--thinking', entry.effort, '--tools', 'read,grep,find,ls,edit,write', prompt]];
   },
-  agy: (entry, prompt) => ['agy', ['-p', prompt, '--model', entry.model, '--effort', entry.effort, '--mode', 'accept-edits']],
+  agy: (entry, prompt) => ['agy', ['-p', prompt, '--model', entry.model, '--effort', entry.effort, '--mode', 'accept-edits', '--settings', AGY_SYNC_SETTINGS]],
 };
 
-// Strip the branch-guard PATH shim (FAC-49) for git calls this script runs on its own temporary worktree.
+// Strip any PATH directory holding the brain's branch-guard shim (FAC-49), identified by its marker rather than
+// directory name, so linked shim directories are skipped while unrelated `guard/bin` directories stay intact.
+const SHIM_MARKER = '# agent-brain-guard-shim';
+function isGuardShimDir(dir) {
+  for (const name of ['git', 'gh']) {
+    try {
+      const fd = fs.openSync(path.join(dir, name), 'r');
+      try {
+        const buf = Buffer.alloc(256);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        if (buf.subarray(0, n).toString('utf8').includes(SHIM_MARKER)) return true;
+      } finally { fs.closeSync(fd); }
+    } catch { /* absent or unreadable */ }
+  }
+  return false;
+}
 function unwrappedEnv(env = process.env) {
   if (!env.PATH) return env;
-  const kept = env.PATH.split(path.delimiter).filter(dir => {
-    if (!dir) return true;
-    const resolved = path.resolve(dir);
-    return !(path.basename(resolved) === 'bin' && path.basename(path.dirname(resolved)) === 'guard');
-  });
+  const kept = env.PATH.split(path.delimiter).filter(dir => !dir || !isGuardShimDir(dir));
   return { ...env, PATH: kept.join(path.delimiter) };
 }
 

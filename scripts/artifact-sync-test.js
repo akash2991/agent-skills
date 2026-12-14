@@ -507,7 +507,9 @@ test('the brain repository maps its artifacts, and the hook is wired for Claude,
   // Antigravity runner builds the expected CLI invocation and `hook --json` emits valid JSON on stdout.
   const [cmd, args] = sync.HARNESSES.agy({ model: 'gemini-4-hydrogen-high', effort: 'high' }, 'update docs');
   assert.equal(cmd, 'agy');
-  assert.deepEqual(args, ['-p', 'update docs', '--model', 'gemini-4-hydrogen-high', '--effort', 'high', '--mode', 'accept-edits']);
+  assert.deepEqual(args.slice(0, 8), ['-p', 'update docs', '--model', 'gemini-4-hydrogen-high', '--effort', 'high', '--mode', 'accept-edits']);
+  assert.equal(args[8], '--settings');
+  assert.deepEqual(JSON.parse(args[9]), { permissions: { allow: ['read_file(*)', 'edit_file(*)', 'write_file(*)'], deny: ['command(*)'] } });
   const out = spawnSync(process.execPath, [path.join(ROOT, 'skills/documentation/scripts/artifact-sync.js'), 'hook', '--json'],
     { input: JSON.stringify({ cwd: os.tmpdir() }), encoding: 'utf8', env: { ...process.env, BRAIN_ARTIFACT_SYNC: '1' } });
   assert.equal(out.status, 0, out.stderr);

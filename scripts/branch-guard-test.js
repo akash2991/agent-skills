@@ -122,6 +122,8 @@ const BLOCKED = [
   'gh pr merge 46 --merge "$(printf \'a -d b\')"', // a substituted value that is not an option's value could be -d
   // inline aliases, and text that cannot be parsed but names the commands
   'git -c alias.nuke="branch -D" nuke x', 'git -c "$ALIAS" nuke x', 'git -c "${P}credential.helper=x" push origin feat', 'git -c credential.helper=$VAL push origin feat', 'git -c include.path="$CFG" status', 'git -c"$ALIAS" nuke x', 'git -c credential.helper="!f() { echo $(git branch -D x); }; f" push origin feat', 'X="git branch -D x"; git -c credential.helper="!$X" push origin feat',
+  'git -c credential.helper="!$CMD" push origin feat', 'git -c credential.helper="!f() { $CMD; }; f" push origin feat', 'git -c credential.helper="$HELPER" push origin feat',
+  'git -c core.fsmonitor="$CMD" status', 'git -c core.pager="$CMD" log', 'git -c core.sshCommand="$CMD" fetch', 'git -c core.editor="$CMD" commit', 'git -c diff.external="$CMD" diff',
   'set -- user worktree prune; git -c user.name="$@"', 'git -c user.name="${@}" status', 'git -c user.name="${arr[@]}" status', 'gh pr merge 5 --squash -t"$@"',
   'gh pr merge 52 -d=true', 'gh pr merge 52 -sd=true', 'gh pr merge 52 -d=1', 'gh pr merge 52 -ds=false',
   'git branch -D "unterminated', 'gh pr merge 1 -d "unterminated',
@@ -308,7 +310,7 @@ test('registration keeps every other setting, replaces an old guard entry in pla
   });
 });
 
-test('Antigravity hook denies guarded commands, denies malformed/missing-command run_command and startup errors, and allows safe calls with {}', () => {
+test('Antigravity hook denies guarded commands, denies malformed/missing-command run_command and startup errors, and explicitly allows safe calls', () => {
   const hook = path.join(ROOT, 'runtime/guard/agy-hook.cjs');
   const run = input => spawnSync(process.execPath, [hook], { input, encoding: 'utf8' });
   const denied = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git branch -D feat' } } }));
@@ -316,18 +318,29 @@ test('Antigravity hook denies guarded commands, denies malformed/missing-command
   const body = JSON.parse(denied.stdout);
   assert.equal(body.decision, 'deny');
   assert.match(body.reason, /branch guard/);
+  // Terminal input channel (`manage_task` send_input) is also guarded; non-input actions pass through.
+  const deniedInput = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input', Input: 'git branch -D feat\n' } } }));
+  assert.equal(deniedInput.status, 0, deniedInput.stderr);
+  assert.equal(JSON.parse(deniedInput.stdout).decision, 'deny');
+  const okInput = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input', Input: 'git status\n' } } }));
+  assert.equal(okInput.status, 0, okInput.stderr);
+  assert.deepEqual(JSON.parse(okInput.stdout), { decision: 'allow' });
+  const okStatus = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'status', TaskId: 't1' } } }));
+  assert.equal(okStatus.status, 0, okStatus.stderr);
+  assert.deepEqual(JSON.parse(okStatus.stdout), { decision: 'allow' });
   const ok = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }));
   assert.equal(ok.status, 0, ok.stderr);
-  assert.deepEqual(JSON.parse(ok.stdout), {});
+  assert.deepEqual(JSON.parse(ok.stdout), { decision: 'allow' });
   const nonCmd = run(JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/tmp/x' } } }));
   assert.equal(nonCmd.status, 0, nonCmd.stderr);
-  assert.deepEqual(JSON.parse(nonCmd.stdout), {});
-  // Missing or mistyped command on run_command, or missing toolCall, must fail closed with deny + exit 0.
+  assert.deepEqual(JSON.parse(nonCmd.stdout), { decision: 'allow' });
+  // Missing or mistyped command on run_command, missing Input on send_input, or missing toolCall must fail closed.
   for (const payload of [
     '{not json',
     JSON.stringify({}),
     JSON.stringify({ toolCall: { name: 'run_command', args: {} } }),
     JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 123 } } }),
+    JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input' } } }),
   ]) {
     const res = run(payload);
     assert.equal(res.status, 0, payload);
@@ -348,18 +361,49 @@ test('Antigravity hook denies guarded commands, denies malformed/missing-command
   assert.equal(JSON.parse(missingHook.stdout).decision, 'deny');
 });
 
-test('PATH shims (FAC-49) block guarded git/gh invocations and pass safe commands in a real repo', () => {
+test('PATH shims (FAC-49) resolve across multiple installs without recursion, enforce env config, and unwrap by marker', () => {
   assert.match(checkArgv('git', ['branch', '-D', 'feat']), /branch guard/);
   assert.match(checkArgv('git', ['worktree', 'remove', 'wt']), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'alias.nuke=branch -D'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'core.fsmonitor=/tmp/evil'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'credential.helper=!sh /tmp/evil'" }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
   assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'includeIf.gitdir:/tmp/.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!sh /tmp/evil' }), /branch guard/);
   assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui=auto'" }), null);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'Authorization: Bearer x' }), null);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!gh auth git-credential' }), null);
   assert.match(checkArgv('gh', ['pr', 'merge', '1', '--delete-branch']), /branch guard/);
   assert.match(checkArgv('gh', ['pr', 'merge', '1', '-d=true']), /branch guard/);
   assert.match(checkArgv('gh', ['pr', 'merge', '1', '-sd=true']), /branch guard/);
   assert.equal(checkArgv('gh', ['pr', 'merge', '1', '-d=false']), null);
   assert.equal(checkArgv('gh', ['pr', 'merge', '1', '--merge']), null);
+
+  // Two distinct shim installations ahead of a harmless stand-in: stand-in runs exactly once (no recursion).
+  const installA = tmpDir('shim-a');
+  const installB = tmpDir('shim-b');
+  for (const dst of [installA, installB]) {
+    fs.cpSync(path.join(ROOT, 'runtime/guard'), path.join(dst, 'guard'), { recursive: true });
+    fs.chmodSync(path.join(dst, 'guard/bin/git'), 0o755);
+  }
+  const fakeBin = tmpDir('fake-real');
+  const countFile = path.join(fakeBin, 'calls.log');
+  fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh\necho called >> ${JSON.stringify(countFile)}\n`, { mode: 0o755 });
+  const twoShimsPath = [path.join(installA, 'guard/bin'), path.join(installB, 'guard/bin'), fakeBin, process.env.PATH].join(path.delimiter);
+  const twoRes = spawnSync(path.join(installA, 'guard/bin/git'), ['status'], { encoding: 'utf8', env: { ...process.env, PATH: twoShimsPath } });
+  assert.equal(twoRes.status, 0, twoRes.stderr);
+  assert.deepEqual(fs.readFileSync(countFile, 'utf8').trim().split('\n'), ['called'], 'real stand-in runs exactly once across two shim installs');
+
+  // Cleanup unwrappedEnv strips a differently named symlink to a shim dir, but keeps an unrelated `guard/bin`.
+  const { unwrappedEnv } = require('../skills/git-workflow-and-versioning/scripts/merge-pr');
+  const linkedShim = path.join(tmpDir('linked-shim'), 'custom-shims');
+  fs.symlinkSync(path.join(installA, 'guard/bin'), linkedShim);
+  const unrelatedGuardBin = path.join(tmpDir('unrelated'), 'guard', 'bin');
+  fs.mkdirSync(unrelatedGuardBin, { recursive: true });
+  fs.writeFileSync(path.join(unrelatedGuardBin, 'git'), '#!/bin/sh\necho custom\n', { mode: 0o755 });
+  const stripped = unwrappedEnv({ PATH: [linkedShim, unrelatedGuardBin, '/usr/bin'].join(path.delimiter) }).PATH.split(path.delimiter);
+  assert.deepEqual(stripped, [unrelatedGuardBin, '/usr/bin']);
 
   const binDir = path.join(ROOT, 'runtime/guard/bin');
   const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` };

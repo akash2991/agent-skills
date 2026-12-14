@@ -19,6 +19,7 @@ const { spawnSync } = require('node:child_process');
 const { checkArgv } = require('./guard.cjs');
 
 const SHIM_DIR = path.join(__dirname, 'bin');
+const SHIM_MARKER = '# agent-brain-guard-shim';
 
 function realOrNull(target) {
   try { return fs.realpathSync(target); } catch { return null; }
@@ -30,6 +31,18 @@ function isExecutableFile(file) {
     if (!stat.isFile()) return false;
     fs.accessSync(file, fs.constants.X_OK);
     return true;
+  } catch { return false; }
+}
+
+// Identifies any installation (or symlink) of the brain's PATH shim, across worktrees and clones.
+function isGuardShim(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(256);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return buf.subarray(0, n).toString('utf8').includes(SHIM_MARKER);
+    } finally { fs.closeSync(fd); }
   } catch { return false; }
 }
 
@@ -45,6 +58,7 @@ function findRealBinary(program, pathEnv = process.env.PATH || '', shimDir = SHI
     if (!isExecutableFile(candidate)) continue;
     const candReal = realOrNull(candidate);
     if (shimBinReal && candReal === shimBinReal) continue;
+    if (isGuardShim(candidate)) continue;
     return candidate;
   }
   return null;
@@ -84,4 +98,4 @@ function main(argv) {
 
 if (require.main === module) process.exit(main(process.argv.slice(2)));
 
-module.exports = { findRealBinary, main };
+module.exports = { SHIM_MARKER, isGuardShim, findRealBinary, main };
