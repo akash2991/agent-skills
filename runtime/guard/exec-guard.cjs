@@ -126,7 +126,7 @@ function createdPRHook(repo, head) {
   const published = git('rev-parse', '--verify', `refs/remotes/origin/${head}^{commit}`);
   if (!published || published !== git('rev-parse', '--verify', 'HEAD^{commit}')) return;
   if (git('symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${head}`) return;
-  return { root, hook };
+  return { root, hook, published };
 }
 
 function main(argv) {
@@ -173,7 +173,7 @@ if (require.main === module) {
     try {
       const target = createdPRHook(...args);
       // W12 owns planning, published-tip checks, the lock, and once-per-head state (including Stop hooks).
-      if (target) detach([target.hook, 'hook', '--cwd', target.root], { cwd: target.root });
+      if (target) detach([target.hook, 'hook', '--cwd', target.root, '--expect-branch', args[1], '--expect-head', target.published], { cwd: target.root });
     } catch { /* Best effort, like W12's native hooks. */ }
   } else {
     process.exitCode = main([program, ...args]);

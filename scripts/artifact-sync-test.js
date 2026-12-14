@@ -121,6 +121,8 @@ test('an artifact is due only for a changed source that is not itself or its out
 test('the hook starts one background sync per pushed head, and never for the sync agent, main, or an -artifacts branch', () => {
   const r = repo();
   const calls = [];
+  assert.match(sync.hook(r.root, {}, fakeLaunch(calls), { branch: 'other' }), /checkout moved/);
+  assert.match(sync.hook(r.root, {}, fakeLaunch(calls), { head: r.base }), /checkout moved/);
   assert.match(sync.hook(r.root, { BRAIN_ARTIFACT_SYNC: '1' }, fakeLaunch(calls)), /sync agent/);
   assert.match(sync.hook(r.root, {}, fakeLaunch(calls)), /started the artifact sync for docs\/map\.md/);
   assert.equal(calls.length, 1);

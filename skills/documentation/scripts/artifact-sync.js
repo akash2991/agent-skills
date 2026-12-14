@@ -268,9 +268,10 @@ function plan(cwd, env = process.env) {
   return { root, branch, base, head, dir, due, config };
 }
 
-function hook(cwd, env = process.env, launch = spawn) {
+function hook(cwd, env = process.env, launch = spawn, expected = {}) {
   const first = plan(cwd, env);
   if (first.skip) return first.skip;
+  if ((expected.branch && expected.branch !== first.branch) || (expected.head && expected.head !== first.head)) return 'the checkout moved since PR creation';
   const lock = path.join(first.dir, `${safeName(first.branch)}.lock`);
   const token = crypto.randomBytes(8).toString('hex');
   const got = acquireLock(lock, token);
@@ -281,6 +282,7 @@ function hook(cwd, env = process.env, launch = spawn) {
     // Plan again under the lock: a sync that just finished may have moved the state.
     const p = plan(cwd, env);
     if (p.skip) return p.skip;
+    if (p.branch !== first.branch || p.head !== first.head) return 'the checkout moved during hook planning';
     if (!p.due.length) {
       const state = readState(p.dir, p.branch);
       writeState(p.dir, p.branch, { synced: p.head, ...(settled(p.root, state, p.head) ? { baseline: p.head } : {}) });
@@ -645,7 +647,7 @@ async function main(argv) {
     try {
       let cwd = option(args, '--cwd');
       if (!cwd) { try { cwd = JSON.parse(await readStdin() || '{}').cwd; } catch { /* no payload */ } }
-      console.error(`artifact-sync: ${hook(cwd || process.cwd())}`);
+      console.error(`artifact-sync: ${hook(cwd || process.cwd(), process.env, spawn, { branch: option(args, '--expect-branch'), head: option(args, '--expect-head') })}`);
     } catch (err) { console.error(`artifact-sync: ${err.message}`); }
     if (jsonOut) process.stdout.write('{}\n');
     return 0;

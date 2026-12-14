@@ -514,7 +514,7 @@ test('W12 dispatch binds the hook to the shim checkout, origin, and published cu
   assert.equal(scope(), null, 'symlinked hook');
   fs.unlinkSync(hook);
   fs.writeFileSync(hook, '// fixture');
-  assert.deepEqual(scope('owner/repo', 'topic', path.dirname(hook)), { root, hook }, 'subdirectory in the same checkout');
+  assert.deepEqual(scope('owner/repo', 'topic', path.dirname(hook)), { root, hook, published: git('rev-parse', 'HEAD') }, 'subdirectory in the same checkout');
   assert.equal(scope('other/repo'), null, 'other repository');
   assert.equal(scope('owner/repo', 'main'), null, 'other branch');
   assert.equal(scope('owner/repo', 'topic', ROOT), null, 'different checkout');
@@ -529,7 +529,7 @@ test('W12 dispatch binds the hook to the shim checkout, origin, and published cu
 });
 
 test('W12 fires after successful gh create without waiting, preserves gh status/stdio, and reuses W12 deduplication', async () => {
-  const { root, env, run, hook, state } = prFixture();
+  const { root, env, run, hook, state, git } = prFixture();
   const started = path.join(root, 'hook-started');
   const release = path.join(root, 'release-hook');
   const finished = path.join(root, 'hook-finished');
@@ -537,7 +537,7 @@ test('W12 fires after successful gh create without waiting, preserves gh status/
   fs.writeFileSync(hook, `
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-assert.deepEqual(process.argv.slice(2), ['hook', '--cwd', ${JSON.stringify(root)}]);
+assert.deepEqual(process.argv.slice(2), ['hook', '--cwd', ${JSON.stringify(root)}, '--expect-branch', 'topic', '--expect-head', ${JSON.stringify(git('rev-parse', 'HEAD'))}]);
 fs.appendFileSync(${JSON.stringify(started)}, 'started\\n');
 const fallback = setTimeout(() => process.exit(99), 10000);
 const timer = setInterval(() => {
