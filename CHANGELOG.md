@@ -2,6 +2,11 @@
 
 Every version of the brain a project can install, newest first. The version is `version` in `package.json` and follows semver: major when a project must act, minor when something is added, patch for fixes and rewording. The rules are in the brain repository's `AGENTS.md`, under "Versioning and changelog".
 
+## 1.1.2 - 2026-12-14
+
+### Fixed
+- PR-55 — `/orchestrator` releases a finished worker’s pane after explicit resolution and settlement; a sibling pane keeps its tab.
+
 ## 1.1.1 - 2026-12-14
 
 ### Fixed

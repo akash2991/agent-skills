@@ -26,7 +26,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const store = require('./store.js');
 
 const CLI = __filename;
@@ -402,7 +402,8 @@ function brief(row, request, { context } = {}) {
     'Keep its record current: run `node "$ORCHESTRATOR_CLI" report --summary "<what this session is for, what is done, what remains>"` ' +
       'when that changes and before you stop for the user. Add `--ticket <id>` once the work has a ticket, ' +
       '`--worktree <path>` once you have created your worktree (or when it changes), and `--resolved` when ' +
-      'its ticket is Done or its PR is merged. Never close this tab yourself.',
+      'its ticket is Done, its PR is merged, or a ticketless assignment is fully answered with no follow-up pending. ' +
+      'Idle, blocked, or waiting for review is not finished. Never close this tab yourself.',
   ];
   // Only a hint: the record cannot know whether that worktree still exists or
   // whether another session uses it now.
@@ -533,6 +534,7 @@ function launch(db, dbFile, row, { resume, prompts, commitEvent }) {
         pending: JSON.stringify(prompts.map(text => ({ text, state: 'pending' }))), last_active_at: store.now(),
       });
       store.addEvent(db, row.id, 'tab-created', `${pane} launch ${generation}`);
+      store.addEvent(db, row.id, 'owned-placement', JSON.stringify([token, tabId, pane, row.native_session_id]));
       if (commitEvent) store.addEvent(db, row.id, commitEvent.kind, commitEvent.detail);
       // A parent another new session already superseded records this one
       // too, so a rollback of either leaves the parent with the other.
@@ -738,6 +740,40 @@ function logEvent(db, id, kind, detail) {
 // The record is the truth about intent; Herdr is the truth about what is
 // running. Clear tabs that are gone, and adopt a tab where the user resumed a
 // recorded session by hand.
+// Resolution may be reported mid-turn. Wait in a disposable process, outside
+// the database lock and worker hook, then re-check placement and live identity.
+function waitForSettlement(file, row) {
+  if (process.env.HERDR_ENV !== '1' || !row.pane_id || !row.launch_token) return;
+  const child = spawn(process.execPath, [__filename, 'cleanup-settled', String(row.id), row.launch_token, row.pane_id], {
+    env: { ...process.env, ORCHESTRATOR_DB: file }, detached: true, stdio: 'ignore',
+  });
+  child.on('error', () => {}); // reconciliation can retry
+  child.unref();
+}
+
+function cleanupResolved(db, id, token) {
+  if (process.env.HERDR_ENV !== '1') return false;
+  return store.transaction(db, () => {
+    const r = store.getSession(db, id);
+    if (!r || r.status !== 'resolved' || !r.native_session_id || !r.tab_id || !r.pane_id ||
+        !r.agent_name || !r.launch_token || (token !== undefined && token !== r.launch_token) || store.pendingOf(r).length) return false;
+    const proof = JSON.stringify([r.launch_token, r.tab_id, r.pane_id, r.native_session_id]);
+    if (!db.prepare("SELECT 1 FROM events WHERE session_id=? AND kind='owned-placement' AND detail=?").get(id, proof)) return false;
+    const p = paneInfo(r.pane_id);
+    if (p) {
+      const native = p.agent_session;
+      if (p.pane_id !== r.pane_id || p.tab_id !== r.tab_id || p.agent !== r.harness ||
+          !['done', 'idle'].includes(p.agent_status) || !native || !(native.kind === 'id' && native.value === r.native_session_id ||
+          native.kind === 'path' && native.value === r.transcript_path && path.basename(native.value || '').endsWith(`_${r.native_session_id}.jsonl`))) return false;
+      // Closing the last pane removes its tab. A user-added sibling must survive.
+      try { herdr(['pane', 'close', r.pane_id]); } catch (err) { if (err.herdrCode !== 'pane_not_found') throw err; }
+    }
+    clearPlacement(db, id);
+    store.addEvent(db, id, 'auto-stopped', proof);
+    return true;
+  });
+}
+
 function reconcile(db) {
   const agents = liveAgents();
   if (agents === null) return { skipped: 'herdr agent list failed', closed: [], adopted: [] };
@@ -745,6 +781,7 @@ function reconcile(db) {
   const closed = [];
   const adopted = [];
   for (let row of store.listSessions(db)) {
+    if (row.status === 'resolved' && cleanupResolved(db, row.id)) { closed.push(`S${row.id}`); continue; }
     if (row.pane_id && !isLive(row, byPane.get(row.pane_id))) {
       const pane = paneInfo(row.pane_id);
       if (!pane || pane.agent) {
@@ -785,6 +822,12 @@ function requireOpen(row, verb) {
 }
 
 const commands = {
+  'cleanup-settled'([id, token, pane]) {
+    if (!token || !pane || !process.env.ORCHESTRATOR_DB) return;
+    herdr(['agent', 'wait', pane, '--until', 'idle', '--until', 'done', '--timeout', '120000']);
+    const db = store.open(process.env.ORCHESTRATOR_DB, { create: false });
+    if (db) try { cleanupResolved(db, id, token); } finally { db.close(); }
+  },
   start(argv) {
     const opts = parseArgs(argv, ['json']);
     return withDb(opts, (db, file) => {
@@ -1142,6 +1185,7 @@ const commands = {
       getRow(db, id);
       store.updateSession(db, id, { status: 'resolved', resolved_at: store.now() });
       logEvent(db, id, 'resolved', opts.reason || 'orchestrator');
+      if (!cleanupResolved(db, id)) waitForSettlement(dbPath(opts), store.getSession(db, id));
       print({ session: `S${id}`, status: 'resolved' }, opts);
     });
   },
@@ -1189,6 +1233,7 @@ const commands = {
       store.updateSession(db, id, { ...fields, last_active_at: store.now() });
       logEvent(db, id, 'report', Object.keys(fields).filter(k => k !== 'summary_at').join(','));
       const updated = store.getSession(db, id);
+      if (opts.resolved) waitForSettlement(dbPath(opts), updated);
       if ((fields.ticket || fields.title || fields.worktree) && updated.tab_id && process.env.HERDR_ENV === '1') {
         try { herdr(['tab', 'rename', updated.tab_id, tabLabel(updated)]); } catch { /* the label is cosmetic */ }
       }
@@ -1234,7 +1279,11 @@ const commands = {
     try {
       const db = store.open(file, { create: false, busyTimeout: HOOK_BUSY_MS[harness] });
       if (!db) return;
-      try { store.recordHookEvent(db, sessionId, event); } finally { db.close(); }
+      try {
+        store.recordHookEvent(db, sessionId, event);
+        if (event.kind === 'stop' && event.launch && event.launch === process.env.ORCHESTRATOR_LAUNCH &&
+            store.getSession(db, sessionId)?.status === 'resolved') cleanupResolved(db, sessionId, event.launch);
+      } finally { db.close(); }
     } catch (err) {
       try {
         if (fs.statSync(path.dirname(file)).isDirectory()) {

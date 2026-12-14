@@ -32,6 +32,9 @@ if (group === 'pane' && verb === 'get') {
   if (s.failPaneGet && args[2] !== 'w1:p0') { process.stdout.write(JSON.stringify({ id: 'fake', error: { code: 'failed', message: 'socket error' } })); process.exit(1); }
   const pane = s.panes[args[2]];
   pane ? okRead({ pane }) : (process.stdout.write(JSON.stringify({ id: 'fake', error: { code: 'pane_not_found', message: 'pane ' + args[2] + ' not found' } })), process.exit(1));
+} else if (group === 'agent' && verb === 'wait') {
+  if (!s.allowWait) process.exit(1);
+  okRead({ status: 'done' });
 } else if (group === 'agent' && verb === 'list') {
   if (s.failAgentList) { process.stdout.write(JSON.stringify({ id: 'fake', error: { code: 'failed', message: 'socket error' } })); process.exit(1); }
   okRead({ agents: agents() });
@@ -96,6 +99,10 @@ if (group === 'pane' && verb === 'get') {
   if (step === 'timeout') fail('timeout', 'timed out');
   if (wait && s.onPromptWait) { save(); execSync(s.onPromptWait, { stdio: 'ignore' }); return process.stdout.write(JSON.stringify({ id: 'fake', result: { status: 'idle' } })); }
   ok({ submitted: true });
+} else if (group === 'pane' && verb === 'close') {
+  if (!s.panes[args[2]]) fail('pane_not_found', 'already closed');
+  delete s.panes[args[2]];
+  ok({ closed: true });
 } else if (group === 'tab' && verb === 'close') {
   if (s.failClose) fail('failed', 'socket closed');
   for (const [id, p] of Object.entries(s.panes)) if (p.tab_id === args[2]) delete s.panes[id];
@@ -1274,6 +1281,52 @@ test('reconcile adopts a conversation resumed in another tab in the same pass; r
     assert.match(t.run(['relaunch', 'S1', '--request', 'more', '--reason', 'r']).stderr, /cannot check whether S1 is already running/);
     assert.strictEqual(t.herdrState().seq, tabsBefore, 'no second worker, and no replacement identity');
     assert.strictEqual(t.row(1).native_session_id, id);
+  } finally { t.cleanup(); }
+});
+
+test('automatic cleanup needs explicit completion, owned placement, exact identity and a settled worker', () => {
+  const t = setup();
+  try {
+    ok(t.run(['start']));
+    ok(t.run(['new', '--harness', 'pi', '--title', 'Compatibility', '--request', 'investigate', '--reason', 'r']));
+    const { pane_id: pane, tab_id: tab, launch_token: launch } = t.row(1);
+    const stop = (token = launch) => ok(t.run(['hook', 'pi'], { ORCHESTRATOR_SESSION: '1', ORCHESTRATOR_LAUNCH: token }, JSON.stringify({ kind: 'stop', launch: token })));
+    const native = t.herdrState().panes[pane].agent_session;
+    stop();
+    assert.ok(t.herdrState().panes[pane], 'idle assignment stays open');
+    ok(t.run(['report', '--resolved'], { ORCHESTRATOR_SESSION: '1' }));
+    for (const status of ['blocked', 'working']) {
+      t.patchHerdr(s => { s.panes[pane].agent_status = status; });
+      stop();
+      assert.ok(t.herdrState().panes[pane]);
+    }
+    t.patchHerdr(s => { Object.assign(s.panes[pane], { agent_status: 'done', agent_session: { kind: 'id', value: 'other' } }); });
+    stop();
+    assert.ok(t.herdrState().panes[pane], 'reused pane survives');
+    t.patchHerdr(s => { s.panes[pane].agent_session = native; s.panes.sibling = { pane_id: 'sibling', tab_id: tab }; });
+    stop('previous-launch');
+    assert.ok(t.herdrState().panes[pane], 'stale settlement ignored');
+    stop(); stop();
+    assert.ok(!t.herdrState().panes[pane]);
+    assert.ok(t.herdrState().panes.sibling && t.herdrState().panes['w1:p0']);
+    assert.equal(t.row(1).pane_id, null);
+  } finally { t.cleanup(); }
+});
+
+test('settlement waiter repeats safely, including when the pane has already closed', () => {
+  const t = setup();
+  try {
+    ok(t.run(['start']));
+    for (const gone of [false, true]) {
+      ok(t.run(['new', '--title', 'Review', '--request', 'inspect', '--reason', 'r']));
+      const r = t.row(gone ? 2 : 1);
+      t.patchRow(r.id, { status: 'resolved' });
+      t.patchHerdr(s => { s.allowWait = true; if (gone) delete s.panes[r.pane_id]; });
+      const wait = () => ok(t.run(['cleanup-settled', String(r.id), r.launch_token, r.pane_id]));
+      wait(); wait();
+      assert.equal(t.row(r.id).pane_id, null);
+      assert.ok(!t.herdrState().panes[r.pane_id] && t.herdrState().panes['w1:p0']);
+    }
   } finally { t.cleanup(); }
 });
 
