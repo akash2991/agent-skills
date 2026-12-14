@@ -10,14 +10,26 @@
 // A human approval the ticket asks for is not checked here: it is recorded on the ticket before anyone runs this.
 
 const { execFileSync } = require('child_process');
+const path = require('path');
 const { ticketSource, parseBlastRadius, headerFields } = require('./brain-git-check');
 
+// Strip the branch-guard PATH shim (FAC-49) for git calls this verified script runs itself.
+function unwrappedEnv(env = process.env) {
+  if (!env.PATH) return env;
+  const kept = env.PATH.split(path.delimiter).filter(dir => {
+    if (!dir) return true;
+    const resolved = path.resolve(dir);
+    return !(path.basename(resolved) === 'bin' && path.basename(path.dirname(resolved)) === 'guard');
+  });
+  return { ...env, PATH: kept.join(path.delimiter) };
+}
+
 function gh(args) {
-  return execFileSync('gh', args, { encoding: 'utf8' });
+  return execFileSync('gh', args, { encoding: 'utf8', env: unwrappedEnv() });
 }
 
 function git(args) {
-  return execFileSync('git', args, { encoding: 'utf8' });
+  return execFileSync('git', args, { encoding: 'utf8', env: unwrappedEnv() });
 }
 
 // owner/name of the GitHub repository behind origin. Works for SSH host aliases (git@github-work:org/app.git) and
@@ -267,7 +279,7 @@ function remoteFor(repo) {
 // re-listed: gone (removed by GitHub meanwhile) counts as done; at another commit it is kept; otherwise it throws.
 // Any other failure is thrown with git's own message. The pre-push hook is skipped: a deletion has nothing for it to check.
 function deleteRemoteBranch(branch, mergedSha, remote = 'origin') {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const env = { ...unwrappedEnv(), GIT_TERMINAL_PROMPT: '0' };
   const ref = `refs/heads/${branch}`;
   const listedSha = () => {
     const out = execFileSync('git', ['ls-remote', '--heads', remote, ref], { encoding: 'utf8', env }).trim();

@@ -123,6 +123,10 @@ class Parser {
   word(stop) {
     const { src } = this;
     const w = { text: '', unknown: false, quoted: false, at: this.i };
+    const markUnknown = (splits = false) => {
+      if (!w.unknown) { w.unknown = true; w.firstUnknown = w.text.length; }
+      if (splits) w.splits = true;
+    };
     let brace = false;
     for (;;) {
       if (this.i >= src.length) break;
@@ -132,8 +136,7 @@ class Parser {
         if (stop === '`') break;
         this.i++;
         this.list('`');
-        w.unknown = true;
-        w.splits = true;
+        markUnknown(true);
         continue;
       }
       if (c === '\\') {
@@ -154,17 +157,20 @@ class Parser {
       if (c === '"') { this.i++; this.dquote(w, '"'); w.quoted = true; continue; }
       if (c === '$') {
         if (src[this.i + 1] === '"') { this.i += 2; this.dquote(w, '"'); w.quoted = true; continue; }
-        if (this.dollar()) { w.unknown = true; w.splits = true; continue; }
+        if (this.dollar()) { markUnknown(true); continue; }
         w.text += '$';
         this.i++;
         continue;
       }
-      if (!w.quoted && w.text === '' && '*?['.includes(c)) { w.unknown = true; w.splits = true; }
+      if (!w.quoted && w.text === '' && '*?['.includes(c)) markUnknown(true);
       if (c === '{') brace = true;
       w.text += c;
       this.i++;
     }
-    if (brace && w.text.length > 1 && /,|\.\./.test(w.text)) { w.unknown = true; w.splits = true; }
+    if (brace && w.text.length > 1 && /,|\.\./.test(w.text)) {
+      if (!w.unknown) { w.unknown = true; w.firstUnknown = w.text.indexOf('{'); }
+      w.splits = true;
+    }
     w.to = this.i;
     return w;
   }
@@ -188,12 +194,12 @@ class Parser {
         continue;
       }
       if (c === '$') {
-        if (this.dollar()) { w.unknown = true; continue; }
+        if (this.dollar()) { if (!w.unknown) { w.unknown = true; w.firstUnknown = w.text.length; } continue; }
         w.text += '$';
         this.i++;
         continue;
       }
-      if (c === '`') { this.i++; this.list('`'); w.unknown = true; continue; }
+      if (c === '`') { this.i++; this.list('`'); if (!w.unknown) { w.unknown = true; w.firstUnknown = w.text.length; } continue; }
       w.text += c;
       this.i++;
     }
@@ -338,19 +344,48 @@ function ghDelete(t) {
   return cluster(t, 'd', 'tbFAR');
 }
 
+// Inline `-c` / `--config-env` entry check: allow a literal, non-splitting, non-alias/non-include key (such as
+// `credential.helper=...` or `http.extraHeader=...`) even when its value holds a quoted `$VAR` or `$(...)`
+// (command substitutions are parsed and checked on their own). Still refuse unknown keys, unquoted/splitting
+// values, `alias.*` / `include.*` / `includeIf.*`, mentions of guarded commands, or unknown values alongside hidden
+// mentions of guarded commands.
+function inlineConfigUnsafe(w, prefixLen, hidden) {
+  if (!w) return false;
+  const body = w.text.slice(prefixLen);
+  if (mentions(body)) return true;
+  if (w.splits) return true;
+  const eq = body.indexOf('=');
+  const keyKnown = !w.unknown || (eq > 0 && w.firstUnknown > prefixLen + eq);
+  if (!keyKnown) return true;
+  const key = eq > 0 ? body.slice(0, eq) : body;
+  if (/^(?:alias|include|includeif)\./i.test(key)) return true;
+  if (w.unknown && hidden && hidden()) return true;
+  return false;
+}
+
 // `git <global options> <subcommand> <args>`; `args` starts after `git`.
-function gitRule(args, literalGit) {
+function gitRule(args, literalGit, hidden) {
   let j = 0;
   while (j < args.length) {
     const a = args[j];
     if (!a.text.startsWith('-') || a.splits) break;
     if (a.text === '-c' || a.text === '--config-env') {
+      if (a.unknown) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
       const v = args[j + 1];
-      if (v && (v.unknown || /^alias\./i.test(v.text) || mentions(v.text))) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
+      if (v && inlineConfigUnsafe(v, 0, hidden)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
       j += 2;
       continue;
     }
-    if (/^-c.|^--config-env=/i.test(a.text) && (/alias\./i.test(a.text) || mentions(a.text))) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
+    if (/^-c./.test(a.text)) {
+      if (inlineConfigUnsafe(a, 2, hidden)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
+      j++;
+      continue;
+    }
+    if (/^--config-env=/.test(a.text)) {
+      if (inlineConfigUnsafe(a, '--config-env='.length, hidden)) return reason('an inline git alias or command (`-c alias.*`, or a `-c` value that names one of these commands) can hide a branch delete');
+      j++;
+      continue;
+    }
     j += GIT_VALUE_OPTIONS.has(a.text) ? 2 : 1;
   }
   const sub = args[j];
@@ -547,11 +582,11 @@ function checkWords(words, src, depth, hidden) {
     // xargs appends words read from stdin, which the guard cannot see.
     if (xargs) tail.push({ text: '', unknown: true, quoted: false });
     const position = programs.has(k);
-    if (w.unknown || name === 'git') { const r = gitRule(tail, name === 'git' && position); if (r) return r; }
+    if (w.unknown || name === 'git') { const r = gitRule(tail, name === 'git' && position, hidden); if (r) return r; }
     if (w.unknown || name === 'gh') { const r = ghRule(tail, name === 'gh' && position); if (r) return r; }
     // git's own programs: `git-branch -D x`, `"$(git --exec-path)/git-branch" -D x`.
     const dashed = /(?:^|\/)git-([a-z][a-z-]*)$/.exec(w.text);
-    if (dashed) { const r = gitRule([{ text: dashed[1], unknown: false, quoted: false }, ...tail], true); if (r) return r; }
+    if (dashed) { const r = gitRule([{ text: dashed[1], unknown: false, quoted: false }, ...tail], true, hidden); if (r) return r; }
   }
   return null;
 }
@@ -574,6 +609,25 @@ function analyze(src, depth = 0) {
   return null;
 }
 
+// Direct argv check for the PATH shims (exec-guard.cjs, FAC-49): exact words from execve, no shell parsing needed.
+// Environment git-config overrides are checked for aliases or mentions of guarded commands, allowing harmless flags
+// like `-c color.ui=auto` that git itself forwards in GIT_CONFIG_PARAMETERS.
+function checkArgv(program, argv, env = {}) {
+  if (!Array.isArray(argv)) return null;
+  const words = argv.map(text => ({ text: String(text), unknown: false, quoted: true }));
+  if (program === 'git') {
+    for (const [key, val] of Object.entries(env || {})) {
+      if (!val || !/^GIT_CONFIG_(?:PARAMETERS|KEY_\d+|VALUE_\d+)$/.test(key)) continue;
+      if (/alias\./i.test(val) || mentions(val)) {
+        return reason('git config set through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) can define an alias that hides a branch delete');
+      }
+    }
+    return gitRule(words, true);
+  }
+  if (program === 'gh') return ghRule(words, true);
+  return null;
+}
+
 // Returns null when the command may run, or the reason it is refused.
 function checkCommand(command) {
   if (typeof command !== 'string') return null;
@@ -582,4 +636,4 @@ function checkCommand(command) {
   return analyze(command);
 }
 
-module.exports = { checkCommand };
+module.exports = { checkCommand, checkArgv };

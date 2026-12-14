@@ -38,10 +38,22 @@ const HARNESSES = {
     return ['pi', ['-p', '--provider', entry.model.slice(0, slash), '--model', entry.model.slice(slash + 1),
       '--thinking', entry.effort, '--tools', 'read,grep,find,ls,edit,write', prompt]];
   },
+  agy: (entry, prompt) => ['agy', ['-p', prompt, '--model', entry.model, '--effort', entry.effort, '--mode', 'accept-edits']],
 };
 
+// Strip the branch-guard PATH shim (FAC-49) for git calls this script runs on its own temporary worktree.
+function unwrappedEnv(env = process.env) {
+  if (!env.PATH) return env;
+  const kept = env.PATH.split(path.delimiter).filter(dir => {
+    if (!dir) return true;
+    const resolved = path.resolve(dir);
+    return !(path.basename(resolved) === 'bin' && path.basename(path.dirname(resolved)) === 'guard');
+  });
+  return { ...env, PATH: kept.join(path.delimiter) };
+}
+
 function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: unwrappedEnv(), stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
 function tryGit(args, cwd) {
@@ -531,12 +543,15 @@ function option(args, name) {
 async function main(argv) {
   const [cmd, ...args] = argv;
   if (cmd === 'hook') {
-    // A hook never fails the agent: whatever happens, exit 0. Claude passes its cwd on stdin, Pi with --cwd.
+    // A hook never fails the agent: whatever happens, exit 0. Claude and Antigravity pass cwd on stdin, Pi with --cwd.
+    // Antigravity expects a JSON object on stdout (--json).
+    const jsonOut = args.includes('--json');
     try {
       let cwd = option(args, '--cwd');
       if (!cwd) { try { cwd = JSON.parse(await readStdin() || '{}').cwd; } catch { /* no payload */ } }
       console.error(`artifact-sync: ${hook(cwd || process.cwd())}`);
     } catch (err) { console.error(`artifact-sync: ${err.message}`); }
+    if (jsonOut) process.stdout.write('{}\n');
     return 0;
   }
   if (cmd === 'due') {

@@ -135,16 +135,19 @@ test('Gemini models are declared through agy (Antigravity)', () => {
   assert.deepEqual(validate(sandbox({ gate: { ...GATE, synthesis: hydrogen } })), []);
 });
 
-test('the artifact sync runs only on a harness its runner can start', () => {
+test('the artifact sync runs on every harness its runner can start (claude, pi, agy)', () => {
   const hydrogen = { label: 'Gemini 4 Hydrogen', harness: 'agy', model: 'gemini-4-hydrogen-high', effort: 'high' };
-  assert.deepEqual(validate(sandbox({ gate: { ...GATE, 'artifact-sync': hydrogen } })),
-    ['models.json.artifact-sync.harness: "agy" cannot run the artifact sync; its runner starts claude, pi']);
-  assert.deepEqual(validate(sandbox({ project: { ...PROJECT, 'artifact-sync': hydrogen } })),
-    ['project/models.json.artifact-sync.harness: "agy" cannot run the artifact sync; its runner starts claude, pi']);
+  assert.deepEqual(validate(sandbox({ gate: { ...GATE, 'artifact-sync': hydrogen } })), []);
+  assert.deepEqual(validate(sandbox({ project: { ...PROJECT, 'artifact-sync': hydrogen } })), []);
   // Every harness the runner starts is one the config accepts.
-  const sync = harness => ({ ...GATE.independent.find(e => e.harness === harness), effort: 'medium' });
+  const entries = {
+    claude: { ...GATE.independent.find(e => e.harness === 'claude'), effort: 'medium' },
+    pi: { ...GATE.independent.find(e => e.harness === 'pi'), effort: 'medium' },
+    agy: hydrogen,
+  };
   for (const h of Object.keys(require('../skills/documentation/scripts/artifact-sync').HARNESSES)) {
-    assert.deepEqual(validate(sandbox({ gate: { ...GATE, 'artifact-sync': sync(h) } })), [], h);
+    assert.ok(entries[h], `missing test fixture for sync harness ${h}`);
+    assert.deepEqual(validate(sandbox({ gate: { ...GATE, 'artifact-sync': entries[h] } })), [], h);
   }
 });
 

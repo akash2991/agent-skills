@@ -1,0 +1,25 @@
+{
+  "agent-brain-branch-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ../runtime/guard/agy-hook.cjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "agent-brain-artifact-sync": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ../skills/documentation/scripts/artifact-sync.js hook --json",
+        "timeout": 10
+      }
+    ]
+  }
+}

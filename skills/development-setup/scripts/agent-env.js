@@ -91,8 +91,19 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
+// Strip the branch-guard PATH shim (FAC-49) for git calls this verified script runs itself.
+function unwrappedEnv(env = process.env) {
+  if (!env.PATH) return env;
+  const kept = env.PATH.split(path.delimiter).filter(dir => {
+    if (!dir) return true;
+    const resolved = path.resolve(dir);
+    return !(path.basename(resolved) === 'bin' && path.basename(path.dirname(resolved)) === 'guard');
+  });
+  return { ...env, PATH: kept.join(path.delimiter) };
+}
+
 function git(args, cwd) {
-  return execFileSync('git', args, { encoding: 'utf8', cwd }).trim();
+  return execFileSync('git', args, { encoding: 'utf8', cwd, env: unwrappedEnv() }).trim();
 }
 
 // The first entry of `git worktree list` is the main checkout, also for separate-git-dir repos and submodules.

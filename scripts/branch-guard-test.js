@@ -10,9 +10,9 @@ const path = require('node:path');
 const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
-const { checkCommand } = require('../runtime/guard/guard.cjs');
+const { checkCommand, checkArgv } = require('../runtime/guard/guard.cjs');
 const piExtension = require('../runtime/guard/pi.cjs');
-const { CLAUDE_GUARD_COMMAND, CLAUDE_GUARD_MATCHER, PI_GUARD_EXTENSION, checkGuardSettings, withGuard, installGuard } = require('./lib/guard-install');
+const { CLAUDE_GUARD_COMMAND, CLAUDE_GUARD_MATCHER, PI_GUARD_EXTENSION, AGY_HOOK_NAME, AGY_GUARD_MATCHER, AGY_GUARD_COMMAND, checkGuardSettings, withGuard, installGuard } = require('./lib/guard-install');
 
 const dirs = [];
 test.after(() => { for (const dir of dirs.reverse()) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -121,7 +121,7 @@ const BLOCKED = [
   'GH_TOKEN=x gh pr merge 1 -d', 'gh pr merge 1 -m && git branch -d x',
   'gh pr merge 46 --merge "$(printf \'a -d b\')"', // a substituted value that is not an option's value could be -d
   // inline aliases, and text that cannot be parsed but names the commands
-  'git -c alias.nuke="branch -D" nuke x', 'git -c "$ALIAS" nuke x', 'git branch -D "unterminated', 'gh pr merge 1 -d "unterminated',
+  'git -c alias.nuke="branch -D" nuke x', 'git -c "$ALIAS" nuke x', 'git -c "${P}credential.helper=x" push origin feat', 'git -c credential.helper=$VAL push origin feat', 'git -c include.path="$CFG" status', 'git -c"$ALIAS" nuke x', 'git -c credential.helper="!f() { echo $(git branch -D x); }; f" push origin feat', 'X="git branch -D x"; git -c credential.helper="!$X" push origin feat', 'git branch -D "unterminated', 'gh pr merge 1 -d "unterminated',
 ];
 
 // Every one must run.
@@ -169,6 +169,12 @@ const ALLOWED = [
   "git worktree list | xargs echo",
   "find . -name \"*.js\" | xargs git add",
   "git -c user.name=x commit -m \"about git branch\"",
+  'git -c credential.helper="!f() { echo username=x-access-token; echo password=$(gh auth token); }; f" push origin feat',
+  'git -c credential.helper="!f() { echo password=$TOKEN; }; f" push origin feat',
+  'git -ccredential.helper="!f() { echo password=$(gh auth token); }; f" push origin feat',
+  'git -c http.extraHeader="Authorization: Bearer $TOKEN" push origin feat',
+  'git -c user.name="$NAME" commit -m "chore: update"',
+  'git -C"$DIR" status',
   `echo ${LONG}`,
   // A script file is not read, even when the line names a guarded command elsewhere.
   'echo "see the git branch docs" && bash scripts/setup.sh',
@@ -295,7 +301,49 @@ test('registration keeps every other setting, replaces an old guard entry in pla
   assert.deepEqual(withGuard({ claude: {}, pi: {} }), {
     claude: { hooks: { PreToolUse: [{ matcher: CLAUDE_GUARD_MATCHER, hooks: [{ type: 'command', command: CLAUDE_GUARD_COMMAND, timeout: 10 }] }] } },
     pi: { extensions: [PI_GUARD_EXTENSION] },
+    agy: { [AGY_HOOK_NAME]: { PreToolUse: [{ matcher: AGY_GUARD_MATCHER, hooks: [{ type: 'command', command: AGY_GUARD_COMMAND, timeout: 10 }] }] } },
   });
+});
+
+test('Antigravity hook denies guarded commands, denies malformed input, and allows safe calls with {}', () => {
+  const hook = path.join(ROOT, 'runtime/guard/agy-hook.cjs');
+  const run = input => spawnSync(process.execPath, [hook], { input, encoding: 'utf8' });
+  const denied = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git branch -D feat' } } }));
+  assert.equal(denied.status, 0, denied.stderr);
+  const body = JSON.parse(denied.stdout);
+  assert.equal(body.decision, 'deny');
+  assert.match(body.reason, /branch guard/);
+  const ok = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }));
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout), {});
+  const nonCmd = run(JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/tmp/x' } } }));
+  assert.equal(nonCmd.status, 0, nonCmd.stderr);
+  assert.deepEqual(JSON.parse(nonCmd.stdout), {});
+  const bad = run('{not json');
+  assert.equal(bad.status, 0, bad.stderr);
+  assert.equal(JSON.parse(bad.stdout).decision, 'deny');
+});
+
+test('PATH shims (FAC-49) block guarded git/gh invocations and pass safe commands to the real binary', () => {
+  assert.match(checkArgv('git', ['branch', '-D', 'feat']), /branch guard/);
+  assert.match(checkArgv('git', ['worktree', 'remove', 'wt']), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'alias.nuke=branch -D'" }), /branch guard/);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui=auto'" }), null);
+  assert.match(checkArgv('gh', ['pr', 'merge', '1', '--delete-branch']), /branch guard/);
+  assert.equal(checkArgv('gh', ['pr', 'merge', '1', '--merge']), null);
+
+  const binDir = path.join(ROOT, 'runtime/guard/bin');
+  const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` };
+  const blocked = spawnSync('git', ['branch', '-D', 'does-not-exist'], { encoding: 'utf8', env });
+  assert.equal(blocked.status, 126);
+  assert.match(blocked.stderr, /branch guard/);
+  const blockedGh = spawnSync('gh', ['pr', 'merge', '999', '-d'], { encoding: 'utf8', env });
+  assert.equal(blockedGh.status, 126);
+  assert.match(blockedGh.stderr, /branch guard/);
+  // A safe git command resolves the real binary and succeeds without recursion.
+  const ok = spawnSync('git', ['--version'], { encoding: 'utf8', env });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /git version/);
 });
 
 test('unsafe or invalid settings are refused', () => {
@@ -340,7 +388,19 @@ test('agent-brain pull ships the guard and registers it in both harnesses, keepi
   for (const rel of ['.claude/settings.json', '.pi/settings.json']) assert.equal(fs.statSync(path.join(target, rel)).mode & 0o777, 0o664, rel);
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /Branch guard: registered/);
-  for (const f of ['guard.cjs', 'claude-hook.cjs', 'pi.cjs']) assert.deepEqual(fs.readFileSync(path.join(target, '.agent-brain/guard', f)), fs.readFileSync(path.join(ROOT, 'runtime/guard', f)));
+  for (const f of ['guard.cjs', 'claude-hook.cjs', 'pi.cjs', 'agy-hook.cjs', 'exec-guard.cjs', 'bin/git', 'bin/gh']) assert.deepEqual(fs.readFileSync(path.join(target, '.agent-brain/guard', f)), fs.readFileSync(path.join(ROOT, 'runtime/guard', f)));
+  // The Antigravity hook command, run from .agents/ the way Antigravity runs it, refuses from the installed copy.
+  const agyHooks = readJson(path.join(target, '.agents/hooks.json'));
+  assert.equal(agyHooks[AGY_HOOK_NAME].PreToolUse[0].matcher, AGY_GUARD_MATCHER);
+  assert.equal(agyHooks[AGY_HOOK_NAME].PreToolUse[0].hooks[0].command, AGY_GUARD_COMMAND);
+  assert.ok(agyHooks['agent-brain-artifact-sync'].Stop.length === 1, 'artifact sync Stop hook coexists in .agents/hooks.json');
+  const agyRun = spawnSync('sh', ['-c', AGY_GUARD_COMMAND], { cwd: path.join(target, '.agents'), input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git branch -D x' } } }), encoding: 'utf8' });
+  assert.equal(agyRun.status, 0, agyRun.stderr);
+  assert.equal(JSON.parse(agyRun.stdout).decision, 'deny');
+  // The installed PATH shim is executable and blocks guarded git commands.
+  const shimRun = spawnSync(path.join(target, '.agent-brain/guard/bin/git'), ['worktree', 'prune'], { encoding: 'utf8' });
+  assert.equal(shimRun.status, 126);
+  assert.match(shimRun.stderr, /branch guard/);
   const claude = readJson(path.join(target, '.claude/settings.json'));
   assert.deepEqual(claude.permissions, { allow: ['Bash(ls:*)'] });
   assert.deepEqual(claude.hooks.PreToolUse.map(e => e.matcher), ['Edit', CLAUDE_GUARD_MATCHER]);
@@ -394,4 +454,11 @@ test('this repository registers the guard from its source', () => {
   const pi = readJson(path.join(ROOT, '.pi/settings.json'));
   assert.ok(pi.extensions.includes('../runtime/guard/pi.cjs'));
   assert.ok(fs.existsSync(path.resolve(ROOT, '.pi', '../runtime/guard/pi.cjs')));
+  const agy = readJson(path.join(ROOT, '.agents/hooks.json'));
+  const agyEntry = agy[AGY_HOOK_NAME].PreToolUse.find(e => e.matcher === AGY_GUARD_MATCHER);
+  assert.ok(agyEntry, 'Antigravity PreToolUse guard entry');
+  assert.deepEqual(agyEntry.hooks, [{ type: 'command', command: 'node ../runtime/guard/agy-hook.cjs', timeout: 10 }]);
+  const agyRun = spawnSync('sh', ['-c', agyEntry.hooks[0].command], { cwd: path.join(ROOT, '.agents'), input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git worktree prune' } } }), encoding: 'utf8' });
+  assert.equal(agyRun.status, 0, agyRun.stderr);
+  assert.equal(JSON.parse(agyRun.stdout).decision, 'deny');
 });

@@ -297,7 +297,7 @@
       "summary": "P12, P15, P17: a merge commit with the ticket id, when green and, for a high blast radius, approved; the author or the reviewer merges.",
       "steps": [
         [
-          "A raw `gh pr merge --delete-branch` from an agent's shell is refused by the branch guard (Claude PreToolUse hook, Pi extension); the merge goes through merge-pr.js",
+          "A raw `gh pr merge --delete-branch` from an agent's shell is refused by the branch guard (Claude PreToolUse hook, Pi extension, Antigravity PreToolUse hook, and `.agent-brain/guard/bin/` PATH shims); the merge goes through merge-pr.js",
           "det",
           "runtime/guard/guard.cjs",
           "P7"
@@ -1043,7 +1043,7 @@
           ""
         ],
         [
-          "Pull the brain into a repository, recording the version and printing the changes, and register the branch guard in .claude/settings.json and .pi/settings.json",
+          "Pull the brain into a repository, recording the version and printing the changes, and register the branch guard and artifact sync in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (plus `.agent-brain/guard/bin/` PATH shims)",
           "det",
           "scripts/agent-brain.js",
           ""
@@ -1101,7 +1101,7 @@
           ""
         ],
         [
-          "Refuse a raw branch delete, worktree removal or `gh pr merge --delete-branch` before it runs (Claude PreToolUse on Bash and Monitor, Pi tool_call on bash)",
+          "Refuse a raw branch delete, worktree removal or `gh pr merge --delete-branch` before it runs (Claude PreToolUse on Bash and Monitor, Pi tool_call on bash, Antigravity PreToolUse on run_command, and `.agent-brain/guard/bin/` PATH shims)",
           "det",
           "runtime/guard/guard.cjs",
           "P7"
