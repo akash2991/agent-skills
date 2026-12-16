@@ -75,11 +75,36 @@ function shellCommands(command) {
 const act = body => new RegExp(`^(?:${body})(?: |$)`);
 const ACTS = [
   ['test', act(String.raw`(?:npm|pnpm|yarn|bun) (?:run )?test|node --test|(?:npx )?(?:jest|vitest|playwright test|mocha)|pytest|python3? -m (?:pytest|unittest)|go test|cargo test|(?:bundle exec )?rspec|mvn (?:\S+ )*test|(?:\.\/)?gradlew? (?:\S+ )*test|swift test|make (?:test|check)`)],
-  ['commit', act(String.raw`git (?:-\S+ (?:[^-\s]\S* )?)*commit`)],
-  ['push', act(String.raw`git (?:-\S+ (?:[^-\s]\S* )?)*push`)],
   ['pr.create', act(String.raw`gh pr create`)],
   ['pr.merge', act(String.raw`gh pr merge|node \S*merge-pr\.js`)],
 ];
+// Git handles global options before dispatching its first non-option token (git.c handle_options).
+// Query flags and unknown forms are not evidence of a subcommand. Only long options below accept '='.
+const GIT_SWITCHES = new Set(['-p', '-P', '--paginate', '--no-pager', '--bare', '--no-replace-objects', '--no-lazy-fetch',
+  '--no-optional-locks', '--no-advice', '--literal-pathspecs', '--no-literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs']);
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source']);
+
+function gitAct(args) {
+  for (let i = 0; i < args.length; i++) {
+    const { value, dynamic, split } = args[i];
+    if (dynamic || split) return undefined;
+    if (!value.startsWith('-')) return value === 'commit' || value === 'push' ? value : undefined;
+    if (GIT_SWITCHES.has(value)) continue;
+    if (GIT_VALUE_OPTIONS.has(value)) {
+      const argument = args[++i];
+      if (!argument || argument.dynamic || argument.split) return undefined;
+      continue;
+    }
+    const equals = value.indexOf('=');
+    if (equals !== -1 && value.startsWith('--')) {
+      const option = value.slice(0, equals);
+      if (GIT_VALUE_OPTIONS.has(option) || option === '--exec-path') continue;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
 const WRAPPERS = new Set(['sudo', 'time', 'exec', 'command', 'env', 'nice']);
 const HERDR_KINDS = new Map([['pi', 'pi'], ['claude', 'claude'], ['codex', 'codex'], ['agy', 'antigravity']]);
 const START_OPTIONS = new Set(['--pane', '--kind', '--timeout']);
@@ -146,6 +171,10 @@ function classify(command) {
     const shape = argv.map(arg => arg.value.replace(/\s/g, '\0')).join(' ');
     for (const [kind, pattern] of ACTS) if (pattern.test(shape)) acts.add(kind);
     const [cmd, sub, verb, ...rest] = argv;
+    if (cmd.value === 'git') {
+      const kind = gitAct(argv.slice(1));
+      if (kind) acts.add(kind);
+    }
     // Only a standalone invocation supplies a tentative launch target. Prompt commands are counted
     // as attempts only; neither their arguments nor a generic tool outcome confirm a dispatch.
     const standalone = shell.direct && start === 0;
@@ -159,7 +188,7 @@ function classify(command) {
       if (standalone) launch = launchTarget(rest, true);
     }
   }
-  const ordered = [...ACTS.map(([kind]) => kind), 'spawn', 'dispatch'].filter(kind => acts.has(kind));
+  const ordered = ['test', 'commit', 'push', 'pr.create', 'pr.merge', 'spawn', 'dispatch'].filter(kind => acts.has(kind));
   return {
     ...(ordered.length ? { acts: ordered } : {}),
     ...(launch ? { targets: [launch.pane], launchHarness: launch.harness } : {}),
@@ -365,7 +394,8 @@ function storeFile(now, env = process.env) {
 
 // Darwin ACLs can grant access even with private POSIX mode bits. Use the native filesec APIs via
 // the system JXA bridge: unlike parsing `ls -le`, this distinguishes an absent ACL from a failed
-// query. Do not interpret ACEs or change them. The shard check queries the opened descriptor.
+// query. Only deny ACEs can be accepted: they grant no rights beyond the POSIX modes we check.
+// Never change the ACL. The shard check queries the opened descriptor.
 const DARWIN_ACL_CHECK = `
 ObjC.import('Foundation');
 ObjC.bindFunction('filesec_init', ['void *', []]);
@@ -374,6 +404,32 @@ ObjC.bindFunction('lstatx_np', ['int', ['char *', 'void *', 'void *']]);
 ObjC.bindFunction('fstatx_np', ['int', ['int', 'void *', 'void *']]);
 ObjC.bindFunction('filesec_query_property', ['int', ['void *', 'int', 'int *']]);
 ObjC.bindFunction('filesec_get_property', ['int', ['void *', 'int', 'int *']]);
+const getInteger = $.filesec_get_property;
+ObjC.bindFunction('filesec_get_property', ['int', ['void *', 'int', 'void **']]);
+const getPointer = $.filesec_get_property;
+ObjC.bindFunction('acl_get_entry', ['int', ['void *', 'int', 'void **']]);
+ObjC.bindFunction('acl_get_tag_type', ['int', ['void *', 'int *']]);
+ObjC.bindFunction('acl_free', ['int', ['void *']]);
+ObjC.bindFunction('memcmp', ['int', ['void **', 'void **', 'unsigned long']]);
+
+function denyOnly(sec) {
+  const acl = Ref();
+  if (getPointer(sec, 5, acl) !== 0 || !acl[0]) return false;
+  try {
+    const last = Ref(), entry = Ref(), tag = Ref();
+    // <sys/acl.h>: ACL_LAST_ENTRY=-2, ACL_FIRST_ENTRY=0, ACL_NEXT_ENTRY=-1,
+    // ACL_EXTENDED_DENY=2, ACL_MAX_ENTRIES=128. A failed NEXT is not evidence of the end.
+    if ($.acl_get_entry(acl[0], -2, last) !== 0) return false;
+    for (let i = 0; i < 128; i++) {
+      if ($.acl_get_entry(acl[0], i === 0 ? 0 : -1, entry) !== 0 ||
+          $.acl_get_tag_type(entry[0], tag) !== 0 || tag[0] !== 2) return false;
+      // Compare the two pointer slots, not the ACE bytes: different entries may have identical contents.
+      if ($.memcmp(entry, last, 8) === 0) return true; // Both supported Darwin architectures use 64-bit pointers.
+    }
+    return false;
+  } finally { $.acl_free(acl[0]); }
+}
+
 function run(args) {
   const scope = args.shift();
   const uid = Number(args.shift());
@@ -389,8 +445,8 @@ function run(args) {
       const owner = Ref(), mode = Ref(), acl = Ref();
       // <sys/fcntl.h>: FILESEC_OWNER=1, FILESEC_MODE=4, FILESEC_ACL=5. Check POSIX permissions
       // from this same stat, so a path cannot change between a mode check and an ACL check.
-      if ($.filesec_get_property(sec, 1, owner) !== 0 || $.filesec_get_property(sec, 4, mode) !== 0 ||
-          $.filesec_query_property(sec, 5, acl) !== 0 || acl[0] !== 0) return false;
+      if (getInteger(sec, 1, owner) !== 0 || getInteger(sec, 4, mode) !== 0 ||
+          $.filesec_query_property(sec, 5, acl) !== 0 || (acl[0] !== 0 && !denyOnly(sec))) return false;
       // Darwin mode_t is 16 bits on both supported architectures; the bridge supplies room for an int.
       const bits = mode[0] & 0xffff;
       const type = bits & 0o170000;
@@ -401,7 +457,7 @@ function run(args) {
       return (ownedByUser || owner[0] === 0) && (!(bits & 0o022) || (bits & 0o1000) !== 0);
     } finally { $.filesec_free(sec); }
   };
-  return (descriptor ? verify() : args.length && args.every(verify)) ? 'verified-no-acl' : 'unverified';
+  return (descriptor ? verify() : args.length && args.every(verify)) ? 'verified-private' : 'unverified';
 }`;
 
 function verifyDarwinPermissions(scope, uid, paths, fd) {
@@ -411,7 +467,7 @@ function verifyDarwinPermissions(scope, uid, paths, fd) {
   const result = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-', scope, String(uid), ...paths], {
     input: DARWIN_ACL_CHECK, stdio: io, encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 1500, maxBuffer: 4096,
   });
-  return !result.error && result.status === 0 && !result.stderr && result.stdout === 'verified-no-acl\n';
+  return !result.error && result.status === 0 && !result.stderr && result.stdout === 'verified-private\n';
 }
 
 function safeParent(dir, uid, create, verifyACL = true) {

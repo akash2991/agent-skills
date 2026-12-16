@@ -75,6 +75,32 @@ test('a shell command is reduced to act kinds and a standalone launch target', (
   for (const quiet of ['ls -la', 'echo git commit', 'cat testing.md', 'git log --oneline', '', undefined, 42]) assert.deepEqual(core.classify(quiet), {}, String(quiet));
 });
 
+test('Git act counters use the subcommand slot after supported global options', () => {
+  const summary = commands => summarize(commands.map((command, i) => {
+    const event = core.normalize('claude', {
+      hook_event_name: 'PostToolUse', session_id: 'git-acts', tool_name: 'Bash', tool_input: { command },
+    });
+    assert.equal(event.ok, true);
+    assert.doesNotMatch(JSON.stringify(event), /PRIVATE_GIT/);
+    return { ...event, t: new Date(i * 1000).toISOString() };
+  }))[0];
+  // These are synthetic hook inputs. None of the Git commands is run by the test.
+  const negative = summary([
+    'git -C commit status --short', 'git -C push diff', 'git -C commit', 'git -c push status', 'git --work-tree commit status',
+    'git --git-dir=commit diff', 'git --namespace push status', 'git --unknown commit', 'git --exec-path push',
+    'git --version commit', 'git -- push', 'git -C "$PRIVATE_GIT_DIR" commit', 'git $PRIVATE_GIT_OPTIONS push', 'git "$PRIVATE_GIT_ACT"',
+  ]);
+  assert.deepEqual(negative.acts, {});
+  assert.equal(negative.tools, 14);
+  const positive = summary([
+    'git -C commit --no-pager -c "user.name=PRIVATE_GIT_NAME" commit -m "push"',
+    'git --git-dir=PRIVATE_GIT_PATH --work-tree push --namespace=fixture --config-env=user.name=FIXTURE_NAME push',
+    'git --exec-path=/PRIVATE_GIT_BIN -C "" -P push',
+  ]);
+  assert.deepEqual(positive.acts, { commit: 1, push: 2 });
+  assert.deepEqual([positive.tools, positive.toolFails], [3, 0]);
+});
+
 test('shell arguments never turn prompts, comments, or unrelated options into acts or targets', () => {
   const cases = [
     ['herdr agent prompt w1:p2 "please document --pane PRIVATE_MARKER; git push | npm test"', { acts: ['dispatch'] }],
@@ -611,7 +637,7 @@ test('record and load refuse permissive paths, links, and nonregular day files w
   assert.equal(fs.existsSync(path.join(shared, 'store')), false);
 });
 
-test('Darwin refuses unsafe ACLs on ancestors, stores and opened shards without changing them', { skip: process.platform !== 'darwin' }, () => {
+test('Darwin accepts deny-only ACLs but refuses unsafe or indeterminate permissions without changing them', { skip: process.platform !== 'darwin' }, () => {
   const parent = tmpDir('darwin-store-metadata');
   const now = Date.parse('2026-12-06T10:00:00Z');
   const payload = { hook_event_name: 'Stop', session_id: 'synthetic' };
@@ -645,6 +671,44 @@ test('Darwin refuses unsafe ACLs on ancestors, stores and opened shards without 
   const privateBytes = core.readDay(now, env(control));
   assert.match(privateBytes, /"session":"synthetic"/);
   for (const path of [control, shard(control)]) assert.equal(acl(path).trim(), '');
+
+  // Use the actual default path under a disposable HOME. Denying delete grants no additional access.
+  const home = directory(path.join(parent, 'synthetic-home'));
+  const homeEnv = { HOME: home, HERDR_ENV: '0', AGENT_BRAIN_TELEMETRY: 'on' };
+  const denyDelete = 'everyone deny delete';
+  const homeShard = core.storeFile(now, homeEnv);
+  const removeFixtureDeny = file => {
+    // This only removes the ACE the test installed on its own disposable path, so cleanup can unlink it.
+    const result = spawnSync('/bin/chmod', ['-a', denyDelete, file], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  grant(home, denyDelete);
+  try {
+    const original = acl(home);
+    assert.match(original, /everyone deny delete/);
+    assert.equal(homeShard, path.join(home, '.local/state/agent-brain/telemetry/events-2026-12-06.jsonl'));
+    const pi = { event: 'agent_end', sessionId: 'synthetic-home' };
+    assert.ok(core.record('pi', pi, { env: homeEnv, now }));
+    grant(homeShard, denyDelete);
+    try {
+      const shardDeny = acl(homeShard);
+      assert.ok(core.record('pi', pi, { env: homeEnv, now }));
+      const prior = core.readDay(now, homeEnv);
+      assert.equal(prior.trim().split('\n').length, 2);
+      assert.equal(acl(home), original);
+      assert.equal(acl(homeShard), shardDeny);
+
+      // A subsequent grant on the same file must be detected despite the earlier safe checks and deny ACE.
+      grant(homeShard, 'everyone allow read');
+      const mixed = acl(homeShard);
+      assert.match(mixed, /deny delete/);
+      assert.match(mixed, /allow read/);
+      assert.equal(core.record('pi', pi, { env: homeEnv, now }), null);
+      assert.equal(core.readDay(now, homeEnv), null);
+      assert.equal(fs.readFileSync(homeShard, 'utf8'), prior);
+      assert.equal(acl(homeShard), mixed);
+    } finally { removeFixtureDeny(homeShard); }
+  } finally { removeFixtureDeny(home); }
 
   const explicitStore = seeded(path.join(parent, 'explicit-store'));
   grant(explicitStore, 'everyone allow list,search');

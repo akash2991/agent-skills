@@ -1293,7 +1293,7 @@
           ""
         ],
         [
-          "Normalize native events to metadata; count dispatch attempts without retaining prompt arguments, and record Pi's final reported tool status",
+          "Normalize native events to metadata; classify Git from a verified subcommand slot, count dispatch attempts only, and keep Pi's final reported tool status",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1305,7 +1305,7 @@
           ""
         ],
         [
-          "Verify store ownership, type and permissions before reading or appending, including Darwin ACLs; command launchers emit only a no-op response",
+          "Verify ownership, modes and current Darwin ACLs on the directory chain and opened shard; allow verified deny-only ACLs and refuse grants or inconclusive checks",
           "det",
           "runtime/telemetry/collect.cjs",
           ""
