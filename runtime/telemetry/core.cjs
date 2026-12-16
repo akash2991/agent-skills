@@ -21,20 +21,113 @@ const TICKET = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,9}-[1-9]\d{0,5})(?![A-Z
 const PANE = /^[A-Za-z0-9_.:-]{1,120}$/;
 const MAX_LINE = 3500;
 
-// The kinds of act a shell command contains. Only the kind is kept, never the command. An act counts where a command
-// starts (the line's start, or after `;`, `&`, `|`, `(`), allowing variable assignments and a wrapper before it, so
-// the same words inside an argument or a message do not count.
-const START = String.raw`(?:^|[;&|(\n])\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|sudo|time|exec|command|env|nice)\s+)*`;
-const act = body => new RegExp(`${START}(?:${body})`);
+// A conservative lexer for simple shell commands. Never execute or expand anything. Unsupported shell structure
+// (including substitutions and redirections/heredocs) discards classification rather than searching its contents.
+function shellCommands(command) {
+  const commands = [];
+  let args = [], value = '', quote = '', started = false, dynamic = false, split = false;
+  const word = () => {
+    if (started) args.push({ value, dynamic, split });
+    value = ''; started = false; dynamic = false; split = false;
+  };
+  const end = () => { word(); if (args.length) commands.push(args); args = []; };
+  for (let i = 0; i < command.length; i += 1) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (c === quote) quote = ''; else value += c;
+    } else if (c === '\\' && (!quote || ['$', '`', '"', '\\', '\n'].includes(next))) {
+      if (next === undefined) return [];
+      i += 1;
+      if (next !== '\n') { value += next; started = true; }
+    } else if (c === quote) quote = '';
+    else if (!quote && (c === '"' || c === "'")) { quote = c; started = true; }
+    else if (c === '$') {
+      if (['(', '"', "'", '['].includes(next)) return [];
+      if (next === '{') {
+        const variable = /^\{[A-Za-z_]\w*\}/.exec(command.slice(i + 1));
+        if (!variable) return [];
+        value += variable[0];
+        i += variable[0].length;
+      }
+      value += '$'; started = true; dynamic = true; split ||= !quote;
+    } else if (c === '`' || (!quote && '<>(){}'.includes(c))) return [];
+    else if (!quote && c === '#' && !started) {
+      end();
+      i = command.indexOf('\n', i);
+      if (i === -1) break;
+    } else if (!quote && ';|&\n'.includes(c)) end();
+    else if (!quote && (c === ' ' || c === '\t')) word();
+    else {
+      value += c; started = true;
+      if (!quote && '*?[~!'.includes(c)) { dynamic = true; split = true; }
+    }
+  }
+  if (quote) return [];
+  end();
+  return commands;
+}
+
+const act = body => new RegExp(`^(?:${body})(?: |$)`);
 const ACTS = [
-  ['test', act(String.raw`(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|node\s+--test\b|(?:npx\s+)?(?:jest|vitest|playwright\s+test|mocha)\b|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|go\s+test\b|cargo\s+test\b|(?:bundle\s+exec\s+)?rspec\b|mvn\s+(?:\S+\s+)*test\b|(?:\.\/)?gradlew?\s+(?:\S+\s+)*test\b|swift\s+test\b|make\s+(?:test|check)\b`)],
-  ['commit', act(String.raw`git\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*commit\b`)],
-  ['push', act(String.raw`git\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*push\b`)],
-  ['pr.create', act(String.raw`gh\s+pr\s+create\b`)],
-  ['pr.merge', act(String.raw`gh\s+pr\s+merge\b|node\s+\S*merge-pr\.js\b`)],
-  ['spawn', act(String.raw`herdr\s+agent\s+start\b|herdr\s+pane\s+run\b|node\s+\S*brain-trace\.cjs["']?\s+(?:launch|spawn)\b`)],
-  ['dispatch', act(String.raw`herdr\s+agent\s+prompt\b`)],
+  ['test', act(String.raw`(?:npm|pnpm|yarn|bun) (?:run )?test|node --test|(?:npx )?(?:jest|vitest|playwright test|mocha)|pytest|python3? -m (?:pytest|unittest)|go test|cargo test|(?:bundle exec )?rspec|mvn (?:\S+ )*test|(?:\.\/)?gradlew? (?:\S+ )*test|swift test|make (?:test|check)`)],
+  ['commit', act(String.raw`git (?:-\S+ (?:[^-\s]\S* )?)*commit`)],
+  ['push', act(String.raw`git (?:-\S+ (?:[^-\s]\S* )?)*push`)],
+  ['pr.create', act(String.raw`gh pr create`)],
+  ['pr.merge', act(String.raw`gh pr merge|node \S*merge-pr\.js`)],
 ];
+const WRAPPERS = new Set(['sudo', 'time', 'exec', 'command', 'env', 'nice']);
+const START_OPTIONS = new Set(['--pane', '--kind', '--timeout']);
+const TRACE_OPTIONS = new Set(['--pane', '--actor', '--harness', '--name', '--cwd', '--model', '--effort', '--persona', '--ticket', '--timeout']);
+const PROMPT_OPTIONS = new Set(['--timeout', '--until']);
+
+function destination(arg) {
+  return arg && !arg.dynamic && !arg.value.startsWith('-') && PANE.test(arg.value) ? arg.value : undefined;
+}
+
+// Read only the option or positional slots owned by each matched command. Unknown options, argv expansion
+// that may change slot boundaries, duplicate panes, and a missing prompt/command all leave the target unknown.
+function paneOption(args, options, positionals, passthrough) {
+  let pane, seen = false, count = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg.dynamic && arg.value === '--' && passthrough) break;
+    if (arg.split || (arg.dynamic && arg.value.startsWith('-'))) return undefined;
+    if (!arg.value.startsWith('-')) { count += 1; continue; }
+    const eq = arg.value.indexOf('=');
+    const flag = eq < 0 ? arg.value : arg.value.slice(0, eq);
+    if (!options.has(flag)) return undefined;
+    const slot = eq < 0 ? args[++i] : { value: arg.value.slice(eq + 1), dynamic: arg.dynamic };
+    if (!slot || slot.split || slot.value.startsWith('-')) return undefined;
+    if (flag === '--pane') {
+      if (seen) return undefined;
+      seen = true;
+      pane = destination(slot);
+    }
+  }
+  return count === positionals ? pane : undefined;
+}
+
+function promptTarget(args) {
+  const positional = [];
+  let literal = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg.split) return undefined;
+    if (literal || !arg.value.startsWith('-')) positional.push(arg);
+    else if (!arg.dynamic && arg.value === '--') literal = true;
+    else if (!arg.dynamic && arg.value === '--wait') continue;
+    else {
+      const flag = arg.value.split('=', 1)[0];
+      if (arg.dynamic || !PROMPT_OPTIONS.has(flag)) return undefined;
+      if (!arg.value.includes('=')) {
+        const slot = args[++i];
+        if (!slot || slot.split || slot.value.startsWith('-')) return undefined;
+      }
+    }
+  }
+  return positional.length === 2 ? destination(positional[0]) : undefined;
+}
 
 function pick(object, keys) {
   for (const key of keys) {
@@ -49,16 +142,34 @@ const text = (value, pattern) => (typeof value === 'string' && pattern.test(valu
 
 function classify(command) {
   if (typeof command !== 'string' || !command) return {};
-  const acts = ACTS.filter(([, pattern]) => pattern.test(command)).map(([kind]) => kind);
-  const targets = [];
-  if (acts.includes('spawn') || acts.includes('dispatch')) {
-    const found = [
-      ...command.matchAll(/--pane[=\s]+["']?([A-Za-z0-9_.:-]+)/g),
-      ...command.matchAll(/herdr\s+(?:agent\s+prompt|pane\s+run)\s+["']?([A-Za-z0-9_.:-]+)/g),
-    ];
-    for (const match of found) if (PANE.test(match[1]) && !match[1].startsWith('-') && !targets.includes(match[1])) targets.push(match[1]);
+  const acts = new Set();
+  const targets = new Set();
+  for (const words of shellCommands(command)) {
+    let start = 0;
+    while (start < words.length && ((!words[start].dynamic && WRAPPERS.has(words[start].value)) || /^[A-Za-z_]\w*=/.test(words[start].value))) start += 1;
+    const argv = words.slice(start);
+    if (!argv.length || argv[0].dynamic) continue;
+    // Static act patterns see spaces between argv slots only, never whitespace embedded inside one.
+    const shape = argv.map(arg => arg.value.replace(/\s/g, '\0')).join(' ');
+    for (const [kind, pattern] of ACTS) if (pattern.test(shape)) acts.add(kind);
+    const [cmd, sub, verb, ...rest] = argv;
+    let kind, target;
+    if (cmd.value === 'herdr' && !sub?.dynamic && !verb?.dynamic) {
+      if (sub?.value === 'agent' && verb?.value === 'start') { kind = 'spawn'; target = paneOption(rest, START_OPTIONS, 1, true); }
+      if (sub?.value === 'pane' && verb?.value === 'run') { kind = 'spawn'; target = rest.length > 1 ? destination(rest[0]) : undefined; }
+      if (sub?.value === 'agent' && verb?.value === 'prompt') { kind = 'dispatch'; target = promptTarget(rest); }
+    } else if (cmd.value === 'node' && /(?:^|\/)brain-trace\.cjs$/.test(sub?.value || '') && !sub.split && !verb?.dynamic && verb?.value === 'launch') {
+      kind = 'spawn'; target = paneOption(rest, TRACE_OPTIONS, 0, false);
+    }
+    if (kind) acts.add(kind);
+    if (target) targets.add(target);
   }
-  return { ...(acts.length ? { acts } : {}), ...(targets.length ? { targets: targets.slice(0, 8) } : {}) };
+  const ordered = [...ACTS.map(([kind]) => kind), 'spawn', 'dispatch'].filter(kind => acts.has(kind));
+  return {
+    ...(ordered.length ? { acts: ordered } : {}),
+    // The event has one target list, so do not attach it to two different kinds of act.
+    ...(targets.size && !(acts.has('spawn') && acts.has('dispatch')) ? { targets: [...targets].slice(0, 8) } : {}),
+  };
 }
 
 // The checkout a directory belongs to, read from the files git keeps, without starting git.
@@ -152,7 +263,7 @@ function derive(event, { env = process.env, run } = {}) {
 function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
   if (!entry || !payload || typeof payload !== 'object') return null;
   const native = pick(payload, ['hook_event_name', 'hookEventName', 'event']);
-  const kind = typeof native === 'string' ? entry.events[native] : undefined;
+  const kind = typeof native === 'string' && Object.hasOwn(entry.events, native) ? entry.events[native] : undefined;
   if (!kind) return null;
   const event = { v: SCHEMA, event: kind, harness };
   const set = (key, value, pattern) => { const clean = text(value, pattern); if (clean) event[key] = clean; };
@@ -179,9 +290,11 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
       set('subagent', pick(input, ['subagent_type', 'agent_type']), NAME);
     }
     if (kind !== 'permission') {
-      const failed = kind === 'tool.fail' || payload.isError === true || payload.is_error === true || (typeof payload.error === 'string' && payload.error !== '');
       event.event = 'tool';
-      event.ok = !failed;
+      // Claude distinguishes the two native events; Pi supplies a boolean tool result. In other formats a
+      // post-tool notification alone does not say whether the tool succeeded. Never inspect output text.
+      if (entry.toolOutcome === 'event') event.ok = kind !== 'tool.fail';
+      if (entry.toolOutcome === 'isError' && typeof payload.isError === 'boolean') event.ok = !payload.isError;
     }
   }
   return event;
@@ -195,15 +308,58 @@ function storeFile(now, env = process.env) {
   return path.join(storeDir(env), `events-${new Date(now).toISOString().slice(0, 10)}.jsonl`);
 }
 
+function safeParent(dir, uid, create) {
+  // Resolve system aliases such as macOS /var, then check the canonical chain top-down. Other users must not be
+  // able to swap a component before open; a root/user-owned sticky directory (such as /tmp) protects its children.
+  let real;
+  try { real = fs.realpathSync(dir); } catch (error) {
+    if (!create || error.code !== 'ENOENT') throw error;
+    real = path.join(safeParent(path.dirname(dir), uid, create), path.basename(dir));
+    try { fs.mkdirSync(real, { mode: 0o700 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+  }
+  const { root } = path.parse(real);
+  let current = root;
+  for (const part of ['', ...real.slice(root.length).split('/').filter(Boolean)]) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current);
+    if (!stat.isDirectory() || (stat.uid !== uid && stat.uid !== 0) || ((stat.mode & 0o022) && !(stat.mode & 0o1000))) throw new Error('Unsafe telemetry ancestor');
+  }
+  return real;
+}
+
+function withStoreFile(now, env, write, use) {
+  const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_WRONLY, O_APPEND, O_CREAT } = fs.constants;
+  if (!O_NOFOLLOW || !O_NONBLOCK || !process.geteuid) return null;
+  const uid = process.geteuid();
+  const file = path.resolve(storeFile(now, env));
+  const requestedDir = path.dirname(file);
+  const dir = path.join(safeParent(path.dirname(requestedDir), uid, write), path.basename(requestedDir));
+  if (write) {
+    try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+  }
+  const ds = fs.lstatSync(dir);
+  if (!ds.isDirectory() || ds.uid !== uid || (ds.mode & 0o7077)) return null;
+  const fd = fs.openSync(path.join(dir, path.basename(file)), O_NOFOLLOW | O_NONBLOCK | (write ? O_WRONLY | O_APPEND | O_CREAT : O_RDONLY), 0o600);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o7177)) return null;
+    return use(fd);
+  } finally { fs.closeSync(fd); }
+}
+
 // One append per event. A line is short enough to land whole, so there is no lock, queue or background process.
 function append(event, { env = process.env, now = Date.now() } = {}) {
-  const line = `${JSON.stringify({ t: new Date(now).toISOString(), ...event })}\n`;
-  if (Buffer.byteLength(line) > MAX_LINE) return false;
-  const dir = storeDir(env);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fd = fs.openSync(storeFile(now, env), fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT, 0o600);
-  try { fs.writeSync(fd, line); } finally { fs.closeSync(fd); }
-  return true;
+  try {
+    const line = `${JSON.stringify({ t: new Date(now).toISOString(), ...event })}\n`;
+    const size = Buffer.byteLength(line);
+    if (size > MAX_LINE) return false;
+    return withStoreFile(now, env, true, fd => fs.writeSync(fd, line) === size) === true;
+  } catch { return false; }
+}
+
+function readDay(now, env) {
+  try { return withStoreFile(now, env, false, fd => fs.readFileSync(fd, 'utf8')); }
+  catch { return null; }
 }
 
 // Normalize, derive and append. Never throws: telemetry must not be able to fail a hook.
@@ -218,4 +374,4 @@ function record(harness, payload, options = {}) {
   } catch { return null; }
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, record };
+module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record };

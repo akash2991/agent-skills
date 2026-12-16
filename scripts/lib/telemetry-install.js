@@ -24,26 +24,30 @@ const ANTIGRAVITY_TOOL_EVENTS = ['PreToolUse', 'PostToolUse'];
 // Ours is a command of exactly this shape; anything else, even one that also runs the collector, is the project's.
 const OURS = /^f=.+\/telemetry\/collect\.cjs; if \[ -f "\$f" \]; then node "\$f" [a-z][a-z0-9-]{0,31}; else printf '%s' '[{}]*'; fi$/;
 const isOurs = hook => !!hook && typeof hook.command === 'string' && OURS.test(hook.command);
-const isOurExtension = value => typeof value === 'string' && /(?:^|\/)telemetry\/pi\.cjs$/.test(value) && /^\.\.\//.test(value);
+const OWNED_EXTENSIONS = new Set([`../${SOURCE_PATH}/pi.cjs`, `../${TELEMETRY_PATH}/pi.cjs`]);
+const configPath = value => typeof value === 'string' && value.endsWith('.json') && value.split('/').every(part => /^[A-Za-z0-9_.-]+$/.test(part) && part !== '.' && part !== '..');
 
-function readRegistry(sourceRoot) {
-  const file = path.join(sourceRoot, SOURCE_PATH, 'harnesses.json');
+function readRegistry(root, dir = SOURCE_PATH) {
+  const file = path.join(root, dir, 'harnesses.json');
   const registry = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const configs = new Set();
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (!HARNESS_NAME.test(name)) throw new Error(`Invalid harness name in the registry: ${name}`);
     if (!Object.hasOwn(registry.formats, entry.format)) throw new Error(`Harness ${name} names an unknown hook format: ${entry.format}`);
-    if (typeof entry.config !== 'string' || path.isAbsolute(entry.config) || entry.config.split('/').includes('..')) throw new Error(`Harness ${name} needs a config path inside the project`);
+    if (!configPath(entry.config)) throw new Error(`Harness ${name} needs a config path inside the project`);
+    const config = entry.config.toLowerCase();
+    if (configs.has(config)) throw new Error(`Multiple harnesses use ${entry.config}`);
+    configs.add(config);
     if (!entry.events || typeof entry.events !== 'object' || !Object.keys(entry.events).length) throw new Error(`Harness ${name} maps no events`);
   }
   return { file, registry };
 }
 
-// Where the collector lives, as seen from a target: the installed copy in a project, the source in the brain itself.
-function telemetryDir(target) {
-  const exists = dir => { try { return fs.statSync(path.join(target, dir, 'collect.cjs')).isFile(); } catch { return false; } };
-  if (exists(TELEMETRY_PATH)) return TELEMETRY_PATH;
-  if (exists(SOURCE_PATH)) return SOURCE_PATH;
-  return null;
+// A project uses its installed registry, not an unrelated source checkout's newer definitions.
+function telemetryDir(target, { source = false } = {}) {
+  const dir = source ? SOURCE_PATH : TELEMETRY_PATH;
+  try { return fs.statSync(path.join(target, dir, 'collect.cjs')).isFile() ? dir : null; }
+  catch { return null; }
 }
 
 function hookCommand(name, entry, dir) {
@@ -73,6 +77,7 @@ function mergeClaudeHooks(settings, name, entry, dir) {
 }
 
 function mergeAntigravityHooks(settings, name, entry, dir) {
+  assertObject(settings[ANTIGRAVITY_NAME], `${entry.config} ${ANTIGRAVITY_NAME}`);
   const handler = { type: 'command', command: hookCommand(name, entry, dir), timeout: HOOK_TIMEOUT };
   const ours = {};
   for (const event of Object.keys(entry.events)) ours[event] = ANTIGRAVITY_TOOL_EVENTS.includes(event) ? [{ matcher: '*', hooks: [handler] }] : [handler];
@@ -82,7 +87,7 @@ function mergeAntigravityHooks(settings, name, entry, dir) {
 function mergePiExtension(settings, name, entry, dir) {
   if (settings.extensions !== undefined && !Array.isArray(settings.extensions)) throw new Error(`${entry.config} extensions must be an array`);
   const extension = `../${dir}/pi.cjs`;
-  const extensions = (settings.extensions || []).filter(value => !isOurExtension(value));
+  const extensions = (settings.extensions || []).filter(value => !OWNED_EXTENSIONS.has(value));
   extensions.push(extension);
   return { ...settings, extensions };
 }
@@ -90,8 +95,7 @@ function mergePiExtension(settings, name, entry, dir) {
 const MERGE = { 'claude-hooks': mergeClaudeHooks, 'antigravity-hooks': mergeAntigravityHooks, 'pi-extension': mergePiExtension };
 
 // Reads and merges without writing, so a pull can refuse before it changes anything.
-function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only } = {}) {
-  const { registry } = readRegistry(sourceRoot);
+function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registry = readRegistry(sourceRoot).registry } = {}) {
   const plan = [];
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (only && name !== only) continue;
@@ -117,7 +121,7 @@ function applyTelemetry(plan) {
 }
 
 // A sample payload in a harness's own spelling, for a probe.
-function samplePayload(name, entry, cwd) {
+function samplePayload(entry, cwd) {
   const native = Object.keys(entry.events).find(event => entry.events[event] === 'tool');
   if (entry.format === 'antigravity-hooks') return { hookEventName: native, conversationId: 'onboard-probe-0001', cwd, toolCall: { id: 'probe-1', name: 'run_command', args: { CommandLine: 'npm test' } } };
   return { hook_event_name: native, session_id: 'onboard-probe-0001', cwd, tool_name: 'Bash', tool_use_id: 'probe-1', tool_input: { command: 'npm test' } };
@@ -125,8 +129,8 @@ function samplePayload(name, entry, cwd) {
 
 // Runs the registered command (or loads the registered extension) once with a sample payload and a private store,
 // and reports what reached the store and what reached the agent-visible channel.
-function probe(target, name, { sourceRoot, dir, run = spawnSync } = {}) {
-  const { registry } = readRegistry(sourceRoot);
+function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
+  const { registry } = readRegistry(target, dir);
   const entry = registry.harnesses[name];
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-brain-telemetry-probe-'));
   const env = { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', CLAUDE_PROJECT_DIR: target, HERDR_ENV: '0' };
@@ -150,7 +154,7 @@ function probe(target, name, { sourceRoot, dir, run = spawnSync } = {}) {
     } else {
       const cwd = entry.format === 'antigravity-hooks' ? path.dirname(path.join(target, entry.config)) : target;
       fs.mkdirSync(cwd, { recursive: true });
-      const result = run('sh', ['-c', hookCommand(name, entry, dir)], { cwd, env, input: JSON.stringify(samplePayload(name, entry, target)), encoding: 'utf8', timeout: 10_000 });
+      const result = run('sh', ['-c', hookCommand(name, entry, dir)], { cwd, env, input: JSON.stringify(samplePayload(entry, target)), encoding: 'utf8', timeout: 10_000 });
       if (result.status !== 0) return { ok: false, reason: `the hook command exited ${result.status === null ? 'on a signal or timeout' : result.status}` };
       stdout = result.stdout || '';
     }
@@ -167,26 +171,25 @@ function probe(target, name, { sourceRoot, dir, run = spawnSync } = {}) {
   }
 }
 
-// A harness whose hooks have the shape of one already known: its registry entry is that one's, with its own config
-// path. Written to the brain's registry, the one place a harness is defined.
-function defineHarness(sourceRoot, name, { like, config, label }) {
+// Stage a definition in the source registry in memory. The caller commits it only after settings preflight.
+function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
   if (!HARNESS_NAME.test(name || '')) throw new Error('A harness name is lowercase letters, digits and hyphens, starting with a letter');
   const { file, registry } = readRegistry(sourceRoot);
-  if (registry.harnesses[name]) throw new Error(`Harness ${name} is already in the registry`);
+  if (Object.hasOwn(registry.harnesses, name)) throw new Error(`Harness ${name} is already in the registry`);
+  if (!Object.hasOwn(registry.harnesses, like)) throw new Error(`--like must name a known harness: ${Object.keys(registry.harnesses).join(', ')}`);
   const base = registry.harnesses[like];
-  if (!base) throw new Error(`--like must name a known harness: ${Object.keys(registry.harnesses).join(', ')}`);
   if (base.format === 'pi-extension') throw new Error('A Pi-style harness needs its own extension; add it to runtime/telemetry by hand');
-  if (typeof config !== 'string' || !config || path.isAbsolute(config) || config.split('/').includes('..') || !config.endsWith('.json')) throw new Error('--config must be a JSON file path inside the project, such as .foo/hooks.json');
-  if (Object.values(registry.harnesses).some(entry => entry.config === config)) throw new Error(`${config} already belongs to another harness`);
+  if (!configPath(config)) throw new Error('--config must be a JSON file path inside the project, such as .foo/hooks.json');
+  if ([SOURCE_PATH, TELEMETRY_PATH].some(dir => config.toLowerCase().startsWith(`${dir}/`))) throw new Error('--config cannot be inside the telemetry runtime');
+  if (Object.values(registry.harnesses).some(entry => entry.config.toLowerCase() === config.toLowerCase())) throw new Error(`${config} already belongs to another harness`);
   const root = base.format === 'antigravity-hooks' ? path.posix.relative(path.posix.dirname(config), '.') || '.' : '"$(git rev-parse --show-toplevel 2>/dev/null)"';
   registry.harnesses[name] = { ...structuredClone(base), label: label || name, config, root,
     notes: [`Defined from ${like}'s hook format and not yet seen running: confirm with a real session and \`agent-brain onboard ${name} --check\`.`] };
-  fs.writeFileSync(file, `${JSON.stringify(registry, null, 2)}\n`);
-  return registry.harnesses[name];
+  return { file, registry };
 }
 
 const CANONICAL = {
-  'session.start': 'session start', prompt: 'each prompt', tool: 'each tool call and whether it failed', permission: 'permission prompts',
+  'session.start': 'session start', prompt: 'each prompt', tool: 'tool calls', toolOutcome: 'tool outcomes (including failed test runs)', permission: 'permission prompts',
   'subagent.start': 'subagents', 'turn.end': 'turn end (time waiting on a person)', 'turn.fail': 'failed turns', compact: 'compactions', 'session.end': 'session end',
 };
 
@@ -194,10 +197,11 @@ function coverage(entry) {
   const kinds = new Set(Object.values(entry.events));
   if (kinds.has('invoke')) kinds.add('prompt');
   if (kinds.has('tool.fail')) kinds.add('tool');
+  if (kinds.has('tool') && ['event', 'isError'].includes(entry.toolOutcome)) kinds.add('toolOutcome');
   return {
     reports: Object.keys(CANONICAL).filter(kind => kinds.has(kind)).map(kind => CANONICAL[kind]),
     missing: Object.keys(CANONICAL).filter(kind => !kinds.has(kind)).map(kind => CANONICAL[kind]),
   };
 }
 
-module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, defineHarness, coverage, isOurs };
+module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, planHarnessDefinition, coverage, isOurs };

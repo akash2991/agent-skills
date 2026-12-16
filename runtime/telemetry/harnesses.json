@@ -11,6 +11,7 @@
       "config": ".claude/settings.json",
       "root": "\"$CLAUDE_PROJECT_DIR\"",
       "stdout": "",
+      "toolOutcome": "event",
       "events": {
         "SessionStart": "session.start",
         "UserPromptSubmit": "prompt",
@@ -33,6 +34,7 @@
       "config": ".codex/hooks.json",
       "root": "\"$(git rev-parse --show-toplevel 2>/dev/null)\"",
       "stdout": "{}",
+      "toolOutcome": "unknown",
       "events": {
         "SessionStart": "session.start",
         "UserPromptSubmit": "prompt",
@@ -51,6 +53,7 @@
       "config": ".agents/hooks.json",
       "root": "..",
       "stdout": "{}",
+      "toolOutcome": "unknown",
       "events": {
         "SessionStart": "session.start",
         "PreInvocation": "invoke",
@@ -66,6 +69,7 @@
       "label": "Pi",
       "format": "pi-extension",
       "config": ".pi/settings.json",
+      "toolOutcome": "isError",
       "events": {
         "session_start": "session.start",
         "input": "prompt",
@@ -75,7 +79,7 @@
         "session_shutdown": "session.end"
       },
       "notes": [
-        "No permission event."
+        "No permission, subagent or failed-turn event."
       ]
     }
   }

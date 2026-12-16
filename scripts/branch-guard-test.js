@@ -10,9 +10,9 @@ const path = require('node:path');
 const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
-const { checkCommand } = require('../runtime/guard/guard.cjs');
+const { checkCommand, checkArgv } = require('../runtime/guard/guard.cjs');
 const piExtension = require('../runtime/guard/pi.cjs');
-const { CLAUDE_GUARD_COMMAND, CLAUDE_GUARD_MATCHER, PI_GUARD_EXTENSION, checkGuardSettings, withGuard, installGuard } = require('./lib/guard-install');
+const { CLAUDE_GUARD_COMMAND, CLAUDE_GUARD_MATCHER, PI_GUARD_EXTENSION, AGY_HOOK_NAME, AGY_GUARD_MATCHER, AGY_GUARD_COMMAND, checkGuardSettings, withGuard, installGuard } = require('./lib/guard-install');
 
 const dirs = [];
 test.after(() => { for (const dir of dirs.reverse()) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -121,7 +121,14 @@ const BLOCKED = [
   'GH_TOKEN=x gh pr merge 1 -d', 'gh pr merge 1 -m && git branch -d x',
   'gh pr merge 46 --merge "$(printf \'a -d b\')"', // a substituted value that is not an option's value could be -d
   // inline aliases, and text that cannot be parsed but names the commands
-  'git -c alias.nuke="branch -D" nuke x', 'git -c "$ALIAS" nuke x', 'git branch -D "unterminated', 'gh pr merge 1 -d "unterminated',
+  'git -c alias.nuke="branch -D" nuke x', 'git -c "$ALIAS" nuke x', 'git -c "${P}credential.helper=x" push origin feat', 'git -c credential.helper=$VAL push origin feat', 'git -c include.path="$CFG" status', 'git -c"$ALIAS" nuke x', 'git -c credential.helper="!f() { echo $(git branch -D x); }; f" push origin feat', 'X="git branch -D x"; git -c credential.helper="!$X" push origin feat',
+  'git -c credential.helper="!f() { echo username=x-access-token; echo password=$(gh auth token); }; f" push origin feat', 'git -c credential.helper="!$CMD" push origin feat', 'git -c credential.helper="!f() { $CMD; }; f" push origin feat', 'git -c credential.helper="$HELPER" push origin feat',
+  'git --config-env=credential.helper=HELPER push origin feat', 'git --config-env=core.fsmonitor=EVIL status', 'git -c filter.x.process=/tmp/evil status',
+  'git -c core.fsmonitor=/tmp/evil status', 'git -c core.fsmonitor="$CMD" status', 'git -c core.pager="$CMD" log', 'git -c core.sshCommand="$CMD" fetch', 'git -c core.editor="$CMD" commit', 'git -c diff.external="$CMD" diff',
+  'git -c credential.helper=mycustomhelper push origin feat',
+  'set -- user worktree prune; git -c user.name="$@"', 'set -- user worktree prune; git -c user.name="${unsetvar:-$@}"', 'git -c user.name="${@}" status', 'git -c user.name="${arr[@]}" status', 'git -c user.name="${unsetvar:-${arr[@]}}" status', 'gh pr merge 5 --squash -t"$@"',
+  'gh pr merge 52 -d=true', 'gh pr merge 52 -sd=true', 'gh pr merge 52 -d=1', 'gh pr merge 52 -ds=false',
+  'git branch -D "unterminated', 'gh pr merge 1 -d "unterminated',
 ];
 
 // Every one must run.
@@ -169,6 +176,12 @@ const ALLOWED = [
   "git worktree list | xargs echo",
   "find . -name \"*.js\" | xargs git add",
   "git -c user.name=x commit -m \"about git branch\"",
+  "git -c credential.helper='!gh auth git-credential' push origin feat",
+  'git -c credential.helper="" -c credential.helper=store push origin feat',
+  'git -c http.extraHeader="Authorization: Bearer $TOKEN" push origin feat',
+  'git --config-env=http.extraHeader=AUTH_HDR push origin feat',
+  'git -c user.name="$NAME" commit -m "chore: update"',
+  'git -C"$DIR" status',
   `echo ${LONG}`,
   // A script file is not read, even when the line names a guarded command elsewhere.
   'echo "see the git branch docs" && bash scripts/setup.sh',
@@ -180,7 +193,7 @@ const ALLOWED = [
   'git worktree add -b "$B" "../$B" origin/main', 'git worktree list', 'git worktree list --porcelain', 'git worktree lock ../x',
   'git update-ref refs/heads/x abc', 'git log --oneline -5', 'git commit -m "fix: drop the git branch -D fallback"',
   'git commit -m "$(cat <<\'EOF\'\nfix: never git branch -D\n\nCo-Authored-By: x\nEOF\n)"',
-  'gh pr merge 46 --merge --match-head-commit 88d332b', 'gh pr merge 46 -m', 'gh pr merge 46 --merge --delete-branch=false',
+  'gh pr merge 46 --merge --match-head-commit 88d332b', 'gh pr merge 46 -m', 'gh pr merge 46 --merge --delete-branch=false', 'gh pr merge 46 -d=false', 'gh pr merge 46 -sd=false', 'gh pr merge 46 -t=delete', 'git -c user.name="${arr[0]}" status',
   'gh pr view 46 --json state', 'gh pr create -d --title t --body b', 'gh pr create --title "x" --body "$(cat <<\'EOF\'\nRun git branch -D x, gh pr merge --delete-branch\nEOF\n)"',
   'gh pr create --body-file body.md', 'gh pr list', 'gh api repos/o/r/pulls/1',
   'echo "git branch -D x"', 'echo git branch', 'printf "%s\\n" "gh pr merge 1 -d"', 'grep -rn "worktree remove" docs', 'rg "update-ref -d"',
@@ -295,7 +308,138 @@ test('registration keeps every other setting, replaces an old guard entry in pla
   assert.deepEqual(withGuard({ claude: {}, pi: {} }), {
     claude: { hooks: { PreToolUse: [{ matcher: CLAUDE_GUARD_MATCHER, hooks: [{ type: 'command', command: CLAUDE_GUARD_COMMAND, timeout: 10 }] }] } },
     pi: { extensions: [PI_GUARD_EXTENSION] },
+    agy: { [AGY_HOOK_NAME]: { PreToolUse: [{ matcher: AGY_GUARD_MATCHER, hooks: [{ type: 'command', command: AGY_GUARD_COMMAND, timeout: 10 }] }] } },
   });
+});
+
+test('Antigravity hook denies guarded commands, denies malformed/missing-command run_command and startup errors, and explicitly allows safe calls', () => {
+  const hook = path.join(ROOT, 'runtime/guard/agy-hook.cjs');
+  const run = input => spawnSync(process.execPath, [hook], { input, encoding: 'utf8' });
+  const denied = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git branch -D feat' } } }));
+  assert.equal(denied.status, 0, denied.stderr);
+  const body = JSON.parse(denied.stdout);
+  assert.equal(body.decision, 'deny');
+  assert.match(body.reason, /branch guard/);
+  // Nested multiword expansion inside quoted config value must also be denied at the hook boundary.
+  const deniedNested = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'set -- user worktree prune; git -c user.name="${unsetvar:-$@}"' } } }));
+  assert.equal(deniedNested.status, 0, deniedNested.stderr);
+  assert.equal(JSON.parse(deniedNested.stdout).decision, 'deny');
+  // Terminal input channel (`manage_task` send_input) is denied fail-closed because chunks can be split; non-input actions pass through.
+  const deniedInput = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input', Input: 'git status\n' } } }));
+  assert.equal(deniedInput.status, 0, deniedInput.stderr);
+  assert.equal(JSON.parse(deniedInput.stdout).decision, 'deny');
+  const okStatus = run(JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'status', TaskId: 't1' } } }));
+  assert.equal(okStatus.status, 0, okStatus.stderr);
+  assert.deepEqual(JSON.parse(okStatus.stdout), { decision: 'allow' });
+  const ok = run(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }));
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout), { decision: 'allow' });
+  const nonCmd = run(JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/tmp/x' } } }));
+  assert.equal(nonCmd.status, 0, nonCmd.stderr);
+  assert.deepEqual(JSON.parse(nonCmd.stdout), { decision: 'allow' });
+  // Missing or mistyped command on run_command, missing Input on send_input, or missing toolCall must fail closed.
+  for (const payload of [
+    '{not json',
+    JSON.stringify({}),
+    JSON.stringify({ toolCall: { name: 'run_command', args: {} } }),
+    JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 123 } } }),
+    JSON.stringify({ toolCall: { name: 'manage_task', args: { Action: 'send_input' } } }),
+  ]) {
+    const res = run(payload);
+    assert.equal(res.status, 0, payload);
+    assert.equal(JSON.parse(res.stdout).decision, 'deny', payload);
+  }
+  // A broken guard.cjs or missing agy-hook.cjs fails closed with a valid deny JSON at exit 0 via AGY_GUARD_COMMAND.
+  const project = tmpDir('agy-failclosed');
+  fs.mkdirSync(path.join(project, '.agents'), { recursive: true });
+  fs.mkdirSync(path.join(project, '.agent-brain/guard'), { recursive: true });
+  fs.copyFileSync(hook, path.join(project, '.agent-brain/guard/agy-hook.cjs'));
+  fs.writeFileSync(path.join(project, '.agent-brain/guard/guard.cjs'), 'throw new Error("broken")');
+  const brokenMod = spawnSync('sh', ['-c', AGY_GUARD_COMMAND], { cwd: path.join(project, '.agents'), input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }), encoding: 'utf8' });
+  assert.equal(brokenMod.status, 0);
+  assert.equal(JSON.parse(brokenMod.stdout).decision, 'deny');
+  fs.unlinkSync(path.join(project, '.agent-brain/guard/agy-hook.cjs'));
+  const missingHook = spawnSync('sh', ['-c', AGY_GUARD_COMMAND], { cwd: path.join(project, '.agents'), input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }), encoding: 'utf8' });
+  assert.equal(missingHook.status, 0);
+  assert.equal(JSON.parse(missingHook.stdout).decision, 'deny');
+});
+
+test('PATH shims (FAC-49) resolve across multiple installs without recursion, enforce env config, and unwrap by marker', () => {
+  assert.match(checkArgv('git', ['branch', '-D', 'feat']), /branch guard/);
+  assert.match(checkArgv('git', ['worktree', 'remove', 'wt']), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'alias.nuke=branch -D'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'core.fsmonitor=/tmp/evil'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'filter.x.process=/tmp/evil'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "unquoted=bad" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui=auto" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'credential.helper=mycustomhelper'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'credential.helper=!sh /tmp/evil'" }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'includeIf.gitdir:/tmp/.path', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'filter.x.process', GIT_CONFIG_VALUE_0: '/tmp/evil' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: 'mycustomhelper' }), /branch guard/);
+  assert.match(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!sh /tmp/evil' }), /branch guard/);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui=auto'" }), null);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_PARAMETERS: "'color.ui'='auto'" }), null);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'Authorization: Bearer x' }), null);
+  assert.equal(checkArgv('git', ['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!gh auth git-credential' }), null);
+  assert.match(checkArgv('gh', ['pr', 'merge', '1', '--delete-branch']), /branch guard/);
+  assert.match(checkArgv('gh', ['pr', 'merge', '1', '-d=true']), /branch guard/);
+  assert.match(checkArgv('gh', ['pr', 'merge', '1', '-sd=true']), /branch guard/);
+  assert.equal(checkArgv('gh', ['pr', 'merge', '1', '-d=false']), null);
+  assert.equal(checkArgv('gh', ['pr', 'merge', '1', '--merge']), null);
+
+  // Two distinct shim installations ahead of a harmless stand-in: stand-in runs exactly once (no recursion).
+  const installA = tmpDir('shim-a');
+  const installB = tmpDir('shim-b');
+  for (const dst of [installA, installB]) {
+    fs.cpSync(path.join(ROOT, 'runtime/guard'), path.join(dst, 'guard'), { recursive: true });
+    fs.chmodSync(path.join(dst, 'guard/bin/git'), 0o755);
+  }
+  const fakeBin = tmpDir('fake-real');
+  const countFile = path.join(fakeBin, 'calls.log');
+  fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh\necho called >> ${JSON.stringify(countFile)}\n`, { mode: 0o755 });
+  const twoShimsPath = [path.join(installA, 'guard/bin'), path.join(installB, 'guard/bin'), fakeBin, process.env.PATH].join(path.delimiter);
+  const twoRes = spawnSync(path.join(installA, 'guard/bin/git'), ['status'], { encoding: 'utf8', env: { ...process.env, PATH: twoShimsPath } });
+  assert.equal(twoRes.status, 0, twoRes.stderr);
+  assert.deepEqual(fs.readFileSync(countFile, 'utf8').trim().split('\n'), ['called'], 'real stand-in runs exactly once across two shim installs');
+
+  // Cleanup unwrappedEnv strips a differently named symlink to a shim dir, keeps an unrelated `guard/bin`, and never blocks on a FIFO.
+  const { unwrappedEnv } = require('../skills/git-workflow-and-versioning/scripts/merge-pr');
+  const linkedShim = path.join(tmpDir('linked-shim'), 'custom-shims');
+  fs.symlinkSync(path.join(installA, 'guard/bin'), linkedShim);
+  const unrelatedGuardBin = path.join(tmpDir('unrelated'), 'guard', 'bin');
+  fs.mkdirSync(unrelatedGuardBin, { recursive: true });
+  fs.writeFileSync(path.join(unrelatedGuardBin, 'git'), '#!/bin/sh\necho custom\n', { mode: 0o755 });
+  const fifoDir = tmpDir('fifo-dir');
+  assert.equal(spawnSync('mkfifo', [path.join(fifoDir, 'git')]).status, 0);
+  const stripped = unwrappedEnv({ PATH: [linkedShim, fifoDir, unrelatedGuardBin, '/usr/bin'].join(path.delimiter) }).PATH.split(path.delimiter);
+  assert.deepEqual(stripped, [fifoDir, unrelatedGuardBin, '/usr/bin']);
+
+  const binDir = path.join(ROOT, 'runtime/guard/bin');
+  const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` };
+  // Real git repo: blocked delete leaves the branch intact; safe commands resolve the real git binary cleanly.
+  const repo = tmpDir('shim-repo');
+  const runGit = (args, extraEnv = {}) => spawnSync('git', args, { cwd: repo, encoding: 'utf8', env: { ...env, ...extraEnv } });
+  assert.equal(runGit(['init', '-b', 'main']).status, 0);
+  assert.equal(runGit(['config', 'user.email', 'test@example.com']).status, 0);
+  assert.equal(runGit(['config', 'user.name', 'Test']).status, 0);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'hi\n');
+  assert.equal(runGit(['add', 'a.txt']).status, 0);
+  assert.equal(runGit(['commit', '-m', 'init']).status, 0);
+  assert.equal(runGit(['checkout', '-b', 'feat-keep']).status, 0);
+  assert.equal(runGit(['checkout', 'main']).status, 0);
+  const blocked = runGit(['branch', '-D', 'feat-keep']);
+  assert.equal(blocked.status, 126);
+  assert.match(blocked.stderr, /branch guard/);
+  assert.equal(runGit(['rev-parse', '--verify', 'refs/heads/feat-keep']).status, 0, 'blocked delete must keep the branch');
+  const blockedInclude = runGit(['status'], { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/tmp/evil' });
+  assert.equal(blockedInclude.status, 126);
+  const blockedGh = spawnSync('gh', ['pr', 'merge', '999', '-d=true'], { encoding: 'utf8', env });
+  assert.equal(blockedGh.status, 126);
+  assert.match(blockedGh.stderr, /branch guard/);
+  assert.equal(runGit(['status', '--short']).status, 0);
 });
 
 test('unsafe or invalid settings are refused', () => {
@@ -340,7 +484,19 @@ test('agent-brain pull ships the guard and registers it in both harnesses, keepi
   for (const rel of ['.claude/settings.json', '.pi/settings.json']) assert.equal(fs.statSync(path.join(target, rel)).mode & 0o777, 0o664, rel);
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /Branch guard: registered/);
-  for (const f of ['guard.cjs', 'claude-hook.cjs', 'pi.cjs']) assert.deepEqual(fs.readFileSync(path.join(target, '.agent-brain/guard', f)), fs.readFileSync(path.join(ROOT, 'runtime/guard', f)));
+  for (const f of ['guard.cjs', 'claude-hook.cjs', 'pi.cjs', 'agy-hook.cjs', 'exec-guard.cjs', 'bin/git', 'bin/gh']) assert.deepEqual(fs.readFileSync(path.join(target, '.agent-brain/guard', f)), fs.readFileSync(path.join(ROOT, 'runtime/guard', f)));
+  // The Antigravity hook command, run from .agents/ the way Antigravity runs it, refuses from the installed copy.
+  const agyHooks = readJson(path.join(target, '.agents/hooks.json'));
+  assert.equal(agyHooks[AGY_HOOK_NAME].PreToolUse[0].matcher, AGY_GUARD_MATCHER);
+  assert.equal(agyHooks[AGY_HOOK_NAME].PreToolUse[0].hooks[0].command, AGY_GUARD_COMMAND);
+  assert.ok(agyHooks['agent-brain-artifact-sync'].Stop.length === 1, 'artifact sync Stop hook coexists in .agents/hooks.json');
+  const agyRun = spawnSync('sh', ['-c', AGY_GUARD_COMMAND], { cwd: path.join(target, '.agents'), input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git branch -D x' } } }), encoding: 'utf8' });
+  assert.equal(agyRun.status, 0, agyRun.stderr);
+  assert.equal(JSON.parse(agyRun.stdout).decision, 'deny');
+  // The installed PATH shim is executable and blocks guarded git commands.
+  const shimRun = spawnSync(path.join(target, '.agent-brain/guard/bin/git'), ['worktree', 'prune'], { encoding: 'utf8' });
+  assert.equal(shimRun.status, 126);
+  assert.match(shimRun.stderr, /branch guard/);
   const claude = readJson(path.join(target, '.claude/settings.json'));
   assert.deepEqual(claude.permissions, { allow: ['Bash(ls:*)'] });
   assert.deepEqual(claude.hooks.PreToolUse.map(e => e.matcher), ['Edit', CLAUDE_GUARD_MATCHER]);
@@ -394,4 +550,15 @@ test('this repository registers the guard from its source', () => {
   const pi = readJson(path.join(ROOT, '.pi/settings.json'));
   assert.ok(pi.extensions.includes('../runtime/guard/pi.cjs'));
   assert.ok(fs.existsSync(path.resolve(ROOT, '.pi', '../runtime/guard/pi.cjs')));
+  const agy = readJson(path.join(ROOT, '.agents/hooks.json'));
+  const agyEntry = agy[AGY_HOOK_NAME].PreToolUse.find(e => e.matcher === AGY_GUARD_MATCHER);
+  assert.ok(agyEntry, 'Antigravity PreToolUse guard entry');
+  assert.equal(agyEntry.hooks.length, 1);
+  assert.match(agyEntry.hooks[0].command, /^node \.\.\/runtime\/guard\/agy-hook\.cjs \|\| printf /);
+  const agyRun = spawnSync('sh', ['-c', agyEntry.hooks[0].command], { cwd: path.join(ROOT, '.agents'), input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git worktree prune' } } }), encoding: 'utf8' });
+  assert.equal(agyRun.status, 0, agyRun.stderr);
+  assert.equal(JSON.parse(agyRun.stdout).decision, 'deny');
+  const agyMissingCmd = spawnSync('sh', ['-c', agyEntry.hooks[0].command], { cwd: path.join(ROOT, '.agents'), input: JSON.stringify({ toolCall: { name: 'run_command', args: {} } }), encoding: 'utf8' });
+  assert.equal(agyMissingCmd.status, 0, agyMissingCmd.stderr);
+  assert.equal(JSON.parse(agyMissingCmd.stdout).decision, 'deny');
 });

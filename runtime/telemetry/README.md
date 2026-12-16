@@ -6,9 +6,9 @@ It records what no other source holds: how long an agent waited on a person, how
 
 ## What is stored
 
-One line per event in `~/.local/state/agent-brain/telemetry/events-YYYY-MM-DD.jsonl` (set `AGENT_BRAIN_TELEMETRY_DIR` to move it). The folder is private to the user (`0700`, files `0600`). There is no queue, lock or background process: each event is one short append.
+One line per event in `~/.local/state/agent-brain/telemetry/events-YYYY-MM-DD.jsonl` (set `AGENT_BRAIN_TELEMETRY_DIR` to move it). The recorder creates the directory and files with modes `0700` and `0600` and verifies ownership, type and permissions before using them. It skips unsafe paths, including a symlink at the store directory or day file, without changing them or failing the hook. Use a directory you own on a filesystem with POSIX permissions. There is no queue, lock or background process: each event is one short append.
 
-Metadata only. An event holds the event kind, harness, session id, model, tool name, skill name, whether a tool call failed, and where it happened: checkout, project, branch, Herdr pane, tab and workspace. It never holds a prompt, a command, a tool's input or output, or a file's content. A prompt is stored as its length. A shell command is reduced to the kinds of act that start a command in it (`test`, `commit`, `push`, `pr.create`, `pr.merge`, `spawn`, `dispatch`) and the Herdr panes a `spawn` or `dispatch` addresses.
+Metadata only. An event holds the event kind, harness, session id, model, tool name, skill name, tool outcome (when known), and where it happened: checkout, project, branch, Herdr pane, tab and workspace. It never holds a prompt, a command, a tool's input or output, or a file's content. A prompt is stored as its length. Simple shell commands are reduced to act kinds (`test`, `commit`, `push`, `pr.create`, `pr.merge`, `spawn`, `dispatch`). Only an unambiguous literal destination argument to a recognized launch or dispatch is kept. The classifier skips complex shell structure it cannot interpret safely; these acts are not an exhaustive command history.
 
 Set `AGENT_BRAIN_TELEMETRY=off` in the environment to record nothing.
 
@@ -24,13 +24,13 @@ Set `AGENT_BRAIN_TELEMETRY=off` in the environment to record nothing.
 
 ## Harnesses
 
-`harnesses.json` is the one place a harness is defined: its settings file, its hook format, and which of its native events map to which event kind. An event the entry does not map is dropped.
+`harnesses.json` defines each harness's settings file, hook format, native event mapping and tool-outcome signal. An event the entry does not map is dropped. Claude Code reports success and failure with separate native hooks, and Pi supplies an `isError` boolean. Codex 0.172.0's Bash hook exposes [output text, not a structured outcome](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/tools/context.rs#L506-L513). There is no verified outcome signal for the Antigravity adapter. Codex and Antigravity record tool calls without `ok`; neither the absence of an error nor words in tool output count as success or failure.
 
 | Harness | Registered in | Cannot report |
 |---|---|---|
 | Claude Code | `.claude/settings.json` (command hooks) | — |
-| Codex CLI | `.codex/hooks.json` (command hooks) | subagents, failed turns, compactions, session end. Hooks run only after a person trusts them in Codex. |
-| Antigravity CLI | `.agents/hooks.json` (named hooks) | permission prompts, subagents, failed turns, compactions, session end. It has no prompt event: the first model call after a turn ends counts as the prompt. |
+| Codex CLI | `.codex/hooks.json` (command hooks) | tool outcomes, subagents, failed turns, compactions, session end. Hooks run only after a person trusts them in Codex. |
+| Antigravity CLI | `.agents/hooks.json` (named hooks) | tool outcomes, permission prompts, subagents, failed turns, compactions, session end. It has no prompt event: the first model call after a turn ends counts as the prompt. |
 | Pi | `.pi/settings.json` (extension `pi.cjs`) | permission prompts, subagents, failed turns |
 
 A reader gets no zero for what a harness cannot report: the field is absent.
@@ -43,12 +43,13 @@ A reader gets no zero for what a harness cannot report: the field is absent.
 agent-brain onboard                      # every known harness
 agent-brain onboard codex                # one
 agent-brain onboard codex --check        # events real Codex sessions sent from this project in the last 7 days
+# Run this from the brain source checkout, not from a project:
 agent-brain onboard newcli --like codex --config .newcli/hooks.json --label "New CLI"
 ```
 
 The probe runs the registered hook once by hand with a sample tool call and a throwaway store, and passes only if one normalized event arrives, the command text is not in it, and the hook printed exactly what the harness expects. `--check` is the proof that a real session reaches the store.
 
-`--like` adds a harness whose hooks have the shape of a known one (Claude Code's and Codex's `hooks.<Event>` groups, or Antigravity's named hooks). It writes the new entry to this registry in the brain; commit it there. A harness with a different hook mechanism needs its own adapter here, as Pi has.
+Onboarding preflights all selected settings files before changing any. `--like` only runs in the brain source checkout and adds a harness that uses a known hook shape (Claude Code's and Codex's `hooks.<Event>` groups, or Antigravity's named hooks). It validates the new settings file before writing either it or the registry. Commit the source definition and distribute it with `agent-brain pull`, which installs the registry and registers its hooks together. A project's ordinary `onboard` uses the registry from its last pull; it never edits that registry. A harness with a different hook mechanism needs its own adapter here, as Pi has.
 
 ## Reading
 
@@ -57,7 +58,7 @@ const { load, summarize } = require('./read.cjs');
 const sessions = summarize(load({ days: 7 }));
 ```
 
-Each summary has the session's harness, project, ticket, persona, pane and parent; counts of prompts, turns, tool calls and failures, acts, failed test runs, skills and subagents; `waitMs`, the time between a turn ending and the next prompt; and `blockedMs`, the time between a permission prompt and the next event.
+Summaries include attribution where known and counts for the events the harness can observe. `waitMs` sums observed turn-end-to-prompt gaps; `blockedMs` sums gaps from permission requests to the next non-permission, non-notification event. Neither includes an open interval. `toolFails` counts failed tool calls; `testFails` counts those classified as test runs, not individual test cases or shell exit statuses. Each failure total is absent when the harness lacks outcome coverage or a relevant tool event has no outcome. Subagent, permission, compaction and failed-turn counts, `blockedMs`, and `ended` are also absent when the source events aren't available; a supported count with no matching event is zero.
 
 ## Files
 

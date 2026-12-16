@@ -2,11 +2,26 @@
 
 Every version of the brain a project can install, newest first. The version is `version` in `package.json` and follows semver: major when a project must act, minor when something is added, patch for fixes and rewording. The rules are in the brain repository's `AGENTS.md`, under "Versioning and changelog".
 
-## 1.1.0 - 2026-12-06
+## 1.2.0 - 2026-12-16
 
 ### Added
-- FAC-57 — Factory telemetry. `agent-brain pull` installs `.agent-brain/telemetry/` and registers its hooks for Claude Code (`.claude/settings.json`), Codex (`.codex/hooks.json`), Antigravity (`.agents/hooks.json`) and Pi (`.pi/settings.json`), keeping every other setting. Each session's events (prompts, tool calls and failures, permission prompts, turn ends, commits, pushes, pull requests, test runs, agent launches) are written as metadata-only lines under `~/.local/state/agent-brain/telemetry/`; no prompt, command or tool content is kept, and nothing is shown to the agent. Ticket, persona and project come from the branch, the checkout and the Herdr tab label. Set `AGENT_BRAIN_TELEMETRY=off` to record nothing. In Codex, a person must trust the project's hooks before its events arrive.
-- FAC-57 — `agent-brain onboard [<harness>]` registers the telemetry hooks for one harness or all, proves that an event arrives and that nothing reaches the agent, and lists what that harness cannot report. `--check` reports the events real sessions sent from the project; `--like <harness> --config <path>` adds a harness that uses a known hook format.
+- FAC-57 — `agent-brain pull` installs factory telemetry for Claude Code, Codex, Antigravity and Pi without replacing project-owned settings. Hooks record session activity as metadata in a private local store without keeping prompts, commands or tool output. Failure counts are only available when the harness reports outcomes. Set `AGENT_BRAIN_TELEMETRY=off` to disable recording; Codex requires a person to trust its hooks.
+- FAC-57 — `agent-brain onboard [<harness>]` preflights and registers hooks, probes delivery, and lists what each harness can report. Use `--check` to check real-session delivery and `--like <harness> --config <path>` in the brain source to define a harness that future pulls will distribute.
+
+## 1.1.1 - 2026-12-14
+
+### Fixed
+- FAC-61 — Updated repository install URLs to `akash2991/brainfab` (including the generated bundle README in `scripts/lib/build-brain.js`).
+
+## 1.1.0 - 2026-12-14
+
+### Added
+- FAC-47 — Antigravity (`agy`) branch guard support: `runtime/guard/agy-hook.cjs` is installed under `.agent-brain/guard/` and registered automatically on `agent-brain pull` in `.agents/hooks.json` (`agent-brain-branch-guard` `PreToolUse` on `run_command|manage_task`).
+- FAC-49 — Harness-agnostic `git` and `gh` PATH shims (`runtime/guard/exec-guard.cjs` and `.agent-brain/guard/bin/{git,gh}`) enforcing the same branch-guard rules for any agent or shell when prepended to `PATH`, while verified `merge-pr.js`, `agent-env.js`, and `artifact-sync.js` cleanup calls bypass the shim cleanly.
+- FAC-39 — Antigravity (`agy`) artifact sync (`documentation` W12) support: `agent-brain pull` registers the `Stop` hook in `.agents/hooks.json` (`agent-brain-artifact-sync`), and `artifact-sync.js` + `validate-models.js` now support running `artifact-sync` on `agy` alongside `claude` and `pi`.
+
+### Fixed
+- FAC-47 — `runtime/guard/guard.cjs` now applies one execution-aware allowlist across `-c`, `--config-env`, and `GIT_CONFIG_*` (allowing data-valued keys like `http.extraHeader`, `user.*`, `color.*` and explicitly trusted `credential.helper` forms such as `!gh auth git-credential`, `store`, or `""`, while failing closed on execution-bearing keys, aliases/includes, malformed encodings, splitting/multiword expansions, and short boolean `gh pr merge -d=true` flags).
 
 ## 1.0.0 - 2026-11-28
 

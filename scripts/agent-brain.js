@@ -5,12 +5,14 @@ const path = require('path');
 const { pullInstall, installStatus } = require('./lib/pull-install');
 const { RUNTIME_PATH, planLangfuseMarker, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
 const { GUARD_PATH, checkGuardSettings, installGuard } = require('./lib/guard-install');
+const { atomicJSON } = require('./lib/native-settings');
 const telemetry = require('./lib/telemetry-install');
 
 const SOURCE_ROOT = path.resolve(__dirname, '..');
 
 function help() {
-  console.log(`Usage: agent-brain pull [--target <existing-dir>] [--dry-run] [--langfuse [--capture-mode metadata-only|full-content]] [--worktree-bootstrap]\n       agent-brain status [--target <existing-dir>] [--check]\n       agent-brain onboard [<harness>] [--target <existing-dir>] [--check] [--like <harness> --config <path> [--label <text>]]\n\npull: pull the complete agent brain into a repository.\nReplaces brain-owned files; preserves only AGENTS.md's "## This project" section.\nAlways registers the branch guard in .claude/settings.json and .pi/settings.json (FAC-47).\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), prove that an event arrives\nand that nothing reaches the agent, and list what that harness can and cannot report. --check reports the events real\nsessions of that harness have sent from the target. --like adds a harness that uses a known harness's hook format, with\nits own --config file; the definition is written to the brain's registry (runtime/telemetry/harnesses.json).`);
+  console.log(`Usage: agent-brain pull [--target <existing-dir>] [--dry-run] [--langfuse [--capture-mode metadata-only|full-content]] [--worktree-bootstrap]\n       agent-brain status [--target <existing-dir>] [--check]\n       agent-brain onboard [<harness>] [--target <existing-dir>] [--check] [--like <harness> --config <path> [--label <text>]]\n\npull: pull the complete agent brain into a repository.\nReplaces brain-owned files; preserves only AGENTS.md's "## This project" section.\nAlways registers the branch guard in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (FAC-47),
+and installs harness-agnostic git/gh PATH shims under .agent-brain/guard/bin/ (FAC-49).\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite. With onboard:\n                           check for real-session events without changing files.\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), prove that an event arrives\nand that nothing reaches the agent, and list what that harness can and cannot report. --like is for the brain source\ncheckout only: it adds a harness to runtime/telemetry/harnesses.json for distribution by pull.`);
 }
 
 function parse(argv) {
@@ -44,6 +46,7 @@ function parse(argv) {
     }
     if ((opts.like === undefined) !== (opts.config === undefined)) return { error: '--like and --config go together' };
     if (opts.like && !opts.harness) return { error: '--like needs the new harness name' };
+    if (opts.like && opts.check) return { error: '--like cannot be combined with --check' };
     if (opts.label && !opts.like) return { error: '--label requires --like' };
     return opts;
   }
@@ -80,11 +83,12 @@ function parse(argv) {
 function onboard(opts) {
   const fs = require('fs');
   const target = fs.realpathSync(opts.target);
-  if (opts.like) {
-    telemetry.defineHarness(SOURCE_ROOT, opts.harness, { like: opts.like, config: opts.config, label: opts.label });
-    console.log(`defined ${opts.harness} from ${opts.like}'s hook format in ${path.join(telemetry.SOURCE_PATH, 'harnesses.json')}; commit that file in the brain`);
-  }
-  const { registry } = telemetry.readRegistry(SOURCE_ROOT);
+  const source = target === fs.realpathSync(SOURCE_ROOT);
+  if (opts.like && !source) throw new Error('--like is only supported in the brain source checkout; define the harness there, commit the registry, and distribute it with agent-brain pull');
+  const dir = telemetry.telemetryDir(target, { source });
+  if (!dir && !opts.check) throw new Error(`No telemetry runtime in ${target}: run \`agent-brain pull --target ${target}\` first`);
+  const definition = opts.like ? telemetry.planHarnessDefinition(SOURCE_ROOT, opts.harness, opts) : null;
+  const { registry } = definition || (dir ? telemetry.readRegistry(target, dir) : telemetry.readRegistry(SOURCE_ROOT));
   const names = opts.harness ? [opts.harness] : Object.keys(registry.harnesses);
   if (opts.check) {
     const { load } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'read.cjs'));
@@ -93,7 +97,7 @@ function onboard(opts) {
     const events = load({ days: 7 }).filter(event => event.project === project);
     let silent = 0;
     for (const name of names) {
-      if (!registry.harnesses[name]) throw new Error(`Unknown harness: ${name}. Known: ${Object.keys(registry.harnesses).join(', ')}`);
+      if (!Object.hasOwn(registry.harnesses, name)) throw new Error(`Unknown harness: ${name}. Known: ${Object.keys(registry.harnesses).join(', ')}`);
       const mine = events.filter(event => event.harness === name);
       const kinds = {};
       for (const event of mine) kinds[event.event] = (kinds[event.event] || 0) + 1;
@@ -104,24 +108,22 @@ function onboard(opts) {
     }
     return silent ? 1 : 0;
   }
-  const dir = telemetry.telemetryDir(target);
-  if (!dir) throw new Error(`No telemetry runtime in ${target}: run \`agent-brain pull --target ${target}\` first`);
-  // A harness defined a moment ago is unknown to a project's installed copy of the registry until its next pull;
-  // the registry file alone is brought up to date so the new harness's hook can record.
-  if (opts.like && dir === telemetry.TELEMETRY_PATH) {
-    fs.copyFileSync(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'harnesses.json'), path.join(target, dir, 'harnesses.json'));
-    console.log(`updated ${dir}/harnesses.json in the target; the next \`agent-brain pull\` records it`);
+  // Preflight every selected settings file against the staged registry before writing any of them (or the registry).
+  const plan = telemetry.planTelemetry(target, { dir, only: opts.harness, registry });
+  if (definition) {
+    atomicJSON(definition.file, registry);
+    console.log(`defined ${opts.harness} from ${opts.like}'s hook format in ${path.join(telemetry.SOURCE_PATH, 'harnesses.json')}; commit that file in the brain`);
   }
+  telemetry.applyTelemetry(plan);
   let failed = 0;
-  for (const name of names) {
-    const plan = telemetry.planTelemetry(target, { sourceRoot: SOURCE_ROOT, dir, only: name });
-    telemetry.applyTelemetry(plan);
+  for (const item of plan) {
+    const name = item.harness;
     const entry = registry.harnesses[name];
-    const result = telemetry.probe(target, name, { sourceRoot: SOURCE_ROOT, dir });
+    const result = telemetry.probe(target, name, { dir });
     const { reports, missing } = telemetry.coverage(entry);
     if (!result.ok) failed += 1;
     console.log(`${name} (${entry.label})`);
-    console.log(`  hooks: ${entry.config} ${plan[0].changed ? 'updated' : 'already registered'}`);
+    console.log(`  hooks: ${entry.config} ${item.changed ? 'updated' : 'already registered'}`);
     console.log(`  probe: ${result.ok ? 'one normalized event recorded, no command text kept, nothing sent to the agent' : `FAILED: ${result.reason}`}`);
     console.log(`  reports: ${reports.join('; ')}`);
     if (missing.length) console.log(`  cannot report: ${missing.join('; ')}`);
@@ -174,7 +176,7 @@ try {
   console.log(result.message);
   console.log(`target: ${result.targetRoot}`);
   console.log(parsed.dryRun
-    ? `would register the branch guard from ${GUARD_PATH} in .claude/settings.json and .pi/settings.json`
+    ? `would register the branch guard from ${GUARD_PATH} in .claude/settings.json, .pi/settings.json, and .agents/hooks.json`
     : installGuard(result.targetRoot));
   const telemetryPlan = telemetry.planTelemetry(result.targetRoot, { sourceRoot: SOURCE_ROOT });
   console.log(parsed.dryRun

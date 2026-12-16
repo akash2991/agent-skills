@@ -31,7 +31,7 @@ module.exports = function factoryTelemetry(pi) {
           toolName: event?.toolName,
           toolCallId: event?.toolCallId,
           input: native === 'tool_execution_end' ? inputs.get(event?.toolCallId) : undefined,
-          isError: event?.isError === true,
+          isError: event?.isError,
           reason: event?.reason,
         });
         if (native === 'tool_execution_end') inputs.delete(event?.toolCallId);

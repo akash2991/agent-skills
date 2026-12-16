@@ -3,20 +3,16 @@
 // Reading factory telemetry: the events of the last days, and one summary per agent session. Plain arithmetic over
 // the lines core.cjs wrote; anything a harness cannot report stays absent instead of becoming a zero.
 
-const fs = require('node:fs');
-const path = require('node:path');
-const { REGISTRY, storeDir } = require('./core.cjs');
+const { REGISTRY, readDay } = require('./core.cjs');
 
 const DAY = 24 * 3600 * 1000;
 const SPAWN_WINDOW_MS = 10 * 60 * 1000;
 
 function load({ days = 7, env = process.env, now = Date.now() } = {}) {
-  const dir = storeDir(env);
   const events = [];
   for (let back = days; back >= 0; back -= 1) {
-    const file = path.join(dir, `events-${new Date(now - back * DAY).toISOString().slice(0, 10)}.jsonl`);
-    let body;
-    try { body = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    const body = readDay(now - back * DAY, env);
+    if (!body) continue;
     for (const line of body.split('\n')) {
       if (!line) continue;
       try {
@@ -41,11 +37,20 @@ function summarize(events) {
     const at = Date.parse(event.t);
     let s = sessions.get(event.session);
     if (!s) {
-      s = { session: event.session, harness: event.harness, start: at, end: at, ended: false,
-        prompts: 0, turns: 0, tools: 0, toolFails: 0, acts: {}, testFails: 0, skills: [], subagents: 0,
-        waitMs: 0, blockedMs: 0, idleSince: null, blockedSince: null, awaitingPrompt: true };
       const known = reports(event.harness);
-      if (known.has('permission')) s.permissions = 0;
+      s = { session: event.session, harness: event.harness, start: at, end: at,
+        idleSince: null, blockedSince: null, awaitingPrompt: true };
+      if (known.has('session.end')) s.ended = false;
+      if (known.has('prompt') || known.has('invoke')) s.prompts = 0;
+      if (known.has('turn.end')) s.turns = 0;
+      if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.waitMs = 0;
+      if (known.has('tool') || known.has('tool.fail')) {
+        Object.assign(s, { tools: 0, acts: {}, skills: [] });
+        const outcome = REGISTRY.harnesses[event.harness].toolOutcome;
+        if (outcome === 'event' || outcome === 'isError') Object.assign(s, { toolFails: 0, testFails: 0 });
+      }
+      if (known.has('subagent.start')) s.subagents = 0;
+      if (known.has('permission')) Object.assign(s, { permissions: 0, blockedMs: 0 });
       if (known.has('compact')) s.compactions = 0;
       if (known.has('turn.fail')) s.failedTurns = 0;
       sessions.set(event.session, s);
@@ -56,23 +61,27 @@ function summarize(events) {
     if (event.persona && !event.agentId) { s.persona = event.persona; s.personaFrom = event.personaFrom; }
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
     const prompt = event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt);
-    if (prompt) {
+    if (prompt && s.prompts !== undefined) {
       s.prompts += 1;
-      if (s.idleSince !== null) { s.waitMs += at - s.idleSince; s.idleSince = null; }
+      if (s.idleSince !== null && s.waitMs !== undefined) { s.waitMs += at - s.idleSince; s.idleSince = null; }
       s.awaitingPrompt = false;
     }
-    if (event.event === 'turn.end' && !event.agentId) { s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; }
-    if (event.event === 'turn.fail') { s.failedTurns = (s.failedTurns || 0) + 1; s.idleSince = at; s.awaitingPrompt = true; }
-    if (event.event === 'permission') { s.permissions = (s.permissions || 0) + 1; if (s.blockedSince === null) s.blockedSince = at; }
-    if (event.event === 'compact') s.compactions = (s.compactions || 0) + 1;
-    if (event.event === 'subagent.start') s.subagents += 1;
-    if (event.event === 'session.end') { s.ended = true; s.idleSince = null; }
-    if (event.event === 'tool') {
+    if (event.event === 'turn.end' && !event.agentId && s.turns !== undefined) { s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; }
+    if (event.event === 'turn.fail' && s.failedTurns !== undefined) { s.failedTurns += 1; s.idleSince = at; s.awaitingPrompt = true; }
+    if (event.event === 'permission' && s.permissions !== undefined) { s.permissions += 1; if (s.blockedSince === null) s.blockedSince = at; }
+    if (event.event === 'compact' && s.compactions !== undefined) s.compactions += 1;
+    if (event.event === 'subagent.start' && s.subagents !== undefined) s.subagents += 1;
+    if (event.event === 'session.end' && s.ended !== undefined) { s.ended = true; s.idleSince = null; }
+    if (event.event === 'tool' && s.tools !== undefined) {
       s.tools += 1;
-      if (event.ok === false) s.toolFails += 1;
+      if (typeof event.ok !== 'boolean') delete s.toolFails;
+      else if (event.ok === false && s.toolFails !== undefined) s.toolFails += 1;
       for (const act of event.acts || []) {
         s.acts[act] = (s.acts[act] || 0) + 1;
-        if (act === 'test' && event.ok === false) s.testFails += 1;
+        if (act === 'test') {
+          if (typeof event.ok !== 'boolean') delete s.testFails;
+          else if (event.ok === false && s.testFails !== undefined) s.testFails += 1;
+        }
         if ((act === 'spawn' || act === 'dispatch') && event.ok !== false) for (const target of event.targets || []) spawns.push({ at, act, target, by: event.session });
       }
       if (event.skill && !s.skills.includes(event.skill) && s.skills.length < 64) s.skills.push(event.skill);

@@ -1,4 +1,27 @@
 {
+  "agent-brain-branch-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|manage_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ../runtime/guard/agy-hook.cjs || printf '{\"decision\":\"deny\",\"reason\":\"Blocked by the branch guard (FAC-47): guard hook failed to run.\"}\\n'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "agent-brain-artifact-sync": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ../skills/documentation/scripts/artifact-sync.js hook --json",
+        "timeout": 10
+      }
+    ]
+  },
   "agent-brain-telemetry": {
     "SessionStart": [
       {

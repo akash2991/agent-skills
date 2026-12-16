@@ -5,8 +5,9 @@ const path = require('path');
 const RUNTIME_FILES = new Set(['bootstrap-claude.cjs', 'bootstrap.js', 'brain-trace.cjs', 'claude-hook.cjs',
   'claude.cjs', 'context-cli.cjs', 'context.cjs', 'dependencies.cjs', 'exec.cjs', 'export.cjs', 'flow.cjs', 'launch.cjs', 'locks.cjs',
   'package-lock.json', 'package.json', 'pi.js', 'privacy.cjs', 'README.md']);
-// The branch guard (FAC-47): runtime/guard in the source, .agent-brain/guard in a project.
-const GUARD_FILES = new Set(['claude-hook.cjs', 'guard.cjs', 'pi.cjs']);
+// The branch guard (FAC-47 / FAC-49): runtime/guard in the source, .agent-brain/guard in a project.
+const GUARD_FILES = new Set(['agy-hook.cjs', 'claude-hook.cjs', 'exec-guard.cjs', 'guard.cjs', 'pi.cjs']);
+const GUARD_BIN_FILES = new Set(['git', 'gh']);
 // Factory telemetry (FAC-57): runtime/telemetry in the source, .agent-brain/telemetry in a project.
 const TELEMETRY_FILES = new Set(['collect.cjs', 'core.cjs', 'harnesses.json', 'pi.cjs', 'read.cjs', 'README.md']);
 
@@ -38,7 +39,8 @@ function validateManagedRelPath(rel, label = 'path') {
   const parts = rel.split('/');
   if (parts.some(p => p === '' || p === '.' || p === '..')) throw new Error(`invalid ${label}: unsafe relative path: ${rel}`);
   const runtimeName = parts.length === 3 && RUNTIME_FILES.has(parts[2]);
-  const guardName = parts.length === 3 && GUARD_FILES.has(parts[2]);
+  const guardName = (parts.length === 3 && GUARD_FILES.has(parts[2]))
+    || (parts.length === 4 && parts[2] === 'bin' && GUARD_BIN_FILES.has(parts[3]));
   const telemetryName = parts.length === 3 && TELEMETRY_FILES.has(parts[2]);
   const runtimeFile = (runtimeName && parts[0] === '.agent-brain' && parts[1] === 'observability')
     || (guardName && parts[0] === '.agent-brain' && parts[1] === 'guard')

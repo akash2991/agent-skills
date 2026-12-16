@@ -30,6 +30,12 @@ const SUFFIX = '-artifacts';
 const AGENT_TIMEOUT_MS = 30 * 60 * 1000;
 const STALE_START_MS = 60 * 1000;
 const RENDER_TIMEOUT_MS = 10 * 60 * 1000;
+const AGY_SYNC_SETTINGS = JSON.stringify({
+  permissions: {
+    allow: ['read_file(*)', 'edit_file(*)', 'write_file(*)'],
+    deny: ['command(*)'],
+  },
+});
 const HARNESSES = {
   claude: (entry, prompt) => ['claude', ['-p', prompt, '--model', entry.model, '--effort', entry.effort,
     '--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*)']],
@@ -38,10 +44,35 @@ const HARNESSES = {
     return ['pi', ['-p', '--provider', entry.model.slice(0, slash), '--model', entry.model.slice(slash + 1),
       '--thinking', entry.effort, '--tools', 'read,grep,find,ls,edit,write', prompt]];
   },
+  agy: (entry, prompt) => ['agy', ['-p', prompt, '--model', entry.model, '--effort', entry.effort, '--mode', 'accept-edits', '--settings', AGY_SYNC_SETTINGS]],
 };
 
+// Strip any PATH directory holding the brain's branch-guard shim (FAC-49), identified by its marker rather than
+// directory name, so linked shim directories are skipped while unrelated `guard/bin` directories stay intact.
+const SHIM_MARKER = '# agent-brain-guard-shim';
+function isGuardShimDir(dir) {
+  for (const name of ['git', 'gh']) {
+    try {
+      const target = path.join(dir, name);
+      if (!fs.statSync(target).isFile()) continue;
+      const fd = fs.openSync(target, 'r');
+      try {
+        const buf = Buffer.alloc(256);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        if (buf.subarray(0, n).toString('utf8').includes(SHIM_MARKER)) return true;
+      } finally { fs.closeSync(fd); }
+    } catch { /* absent or unreadable */ }
+  }
+  return false;
+}
+function unwrappedEnv(env = process.env) {
+  if (!env.PATH) return env;
+  const kept = env.PATH.split(path.delimiter).filter(dir => !dir || !isGuardShimDir(dir));
+  return { ...env, PATH: kept.join(path.delimiter) };
+}
+
 function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: unwrappedEnv(), stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
 function tryGit(args, cwd) {
@@ -531,12 +562,15 @@ function option(args, name) {
 async function main(argv) {
   const [cmd, ...args] = argv;
   if (cmd === 'hook') {
-    // A hook never fails the agent: whatever happens, exit 0. Claude passes its cwd on stdin, Pi with --cwd.
+    // A hook never fails the agent: whatever happens, exit 0. Claude and Antigravity pass cwd on stdin, Pi with --cwd.
+    // Antigravity expects a JSON object on stdout (--json).
+    const jsonOut = args.includes('--json');
     try {
       let cwd = option(args, '--cwd');
       if (!cwd) { try { cwd = JSON.parse(await readStdin() || '{}').cwd; } catch { /* no payload */ } }
       console.error(`artifact-sync: ${hook(cwd || process.cwd())}`);
     } catch (err) { console.error(`artifact-sync: ${err.message}`); }
+    if (jsonOut) process.stdout.write('{}\n');
     return 0;
   }
   if (cmd === 'due') {

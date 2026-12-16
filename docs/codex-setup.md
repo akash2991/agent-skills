@@ -41,7 +41,7 @@ Codex reads `AGENTS.md` from the project root, skills from `.agents/skills/`, an
 From the consuming project's root:
 
 ```bash
-npx --yes --package=github:akash2991/agent-skills#main agent-brain pull
+npx --yes --package=github:akash2991/brainfab#main agent-brain pull
 ```
 
 The pull installs full personas in `.agents/agents/`, full skills in `.agents/skills/`, and the complete brain and references. Rerun to update, or add `--dry-run` to preview. See [Pull installation](pull-install.md) for prerequisites, pinning, and update behavior.
