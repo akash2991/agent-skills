@@ -4,6 +4,7 @@
 
 const { spawn } = require('child_process');
 const os = require('os');
+const { fileURLToPath } = require('node:url');
 const path = require('path');
 const { freshnessNote } = require('./artifact-context.cjs');
 
@@ -14,6 +15,9 @@ module.exports = function artifactSync(pi) {
     if (event.toolName !== 'read' || event.isError || !Array.isArray(event.content) || typeof event.input?.path !== 'string') return undefined;
     // Pi's read accepts an @ prefix and home-relative paths as well as ordinary paths.
     let file = event.input.path.replace(/^@/, '');
+    if (file.startsWith('file://')) {
+      try { file = fileURLToPath(file); } catch { return undefined; }
+    }
     if (file.startsWith('~/') || file.startsWith(`~${path.sep}`)) file = path.join(os.homedir(), file.slice(2));
     const note = await freshnessNote(ctx?.cwd, file, ctx?.signal);
     if (!note) return undefined;

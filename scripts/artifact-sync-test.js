@@ -405,6 +405,43 @@ test('context CLI reads a landed per-artifact inspection in a fresh clone, not a
   assert.equal(git(['status', '--porcelain'], fresh), '');
 });
 
+test('release-only clone keeps a merged inspection after topic cleanup', () => {
+  const { r, published } = publishedFlow();
+  git(['merge', '--no-ff', '-qm', 'land artifact', published], r.root);
+  git(['checkout', '-qb', 'release/v1', r.base], r.root);
+  git(['merge', '--no-ff', '-qm', 'land topic', BRANCH], r.root);
+  git(['push', '-q', 'origin', 'release/v1'], r.root);
+  const fresh = path.join(r.top, 'release-reader');
+  git(['clone', '--single-branch', '-qb', 'release/v1', r.origin, fresh], r.top);
+  const report = context(fresh, 'docs/flow-map.html');
+  assert.equal(report.status, 'current');
+  assert.equal(report.inspectedSourceCommit, r.head);
+});
+
+test('submodule-ignore preferences cannot hide working, staged, or committed gitlink drift', () => {
+  const r = repo();
+  const sdk = path.join(r.top, 'sdk');
+  git(['init', '-q', sdk], r.top);
+  const commitSDK = title => git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-qm', title, '--allow-empty'], sdk);
+  commitSDK('first');
+  const sub = 'src/sdk.js'; // matches the fixture artifact source glob
+  git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sdk, sub], r.root);
+  git(['commit', '-qam', 'add mapped gitlink'], r.root);
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  runIt(r, { head: git(['rev-parse', 'HEAD'], r.root) });
+  git(['merge', '--ff-only', readState(r.root).published], r.root);
+  git(['config', 'diff.ignoreSubmodules', 'all'], r.root);
+  assert.equal(context(r.root).status, 'current');
+  commitSDK('second');
+  git(['pull', '--ff-only'], path.join(r.root, sub));
+  const stale = () => { const report = context(r.root); assert.equal(report.status, 'stale'); assert.deepEqual(report.changedSources, [sub]); };
+  stale();
+  git(['add', '--', sub], r.root);
+  stale();
+  git(['commit', '-qm', 'advance mapped gitlink'], r.root);
+  stale();
+});
+
 test('context reports committed, staged, unstaged, untracked and renamed sources; output drift is not source drift', () => {
   const r = repo();
   runIt(r);

@@ -385,7 +385,7 @@ function prBody({ branch, base, head, due, ticket }) {
 
 // NUL-delimited and with rename detection off, so every path arrives literally and both ends of a move are listed.
 function changedFiles(args, cwd) {
-  return execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', ...args], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+  return execFileSync('git', ['diff', '--name-only', '--no-renames', '--ignore-submodules=none', '-z', ...args], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
 }
 
 function untrackedFiles(cwd) {
@@ -396,8 +396,16 @@ function untrackedFiles(cwd) {
 // the open artifact PR as current. The default branch also witnesses landing after a topic branch is deleted.
 function landed(root, commit, branch) {
   if (typeof branch !== 'string' || branch.endsWith(SUFFIX) || tryGit(['check-ref-format', `refs/heads/${branch}`], root) === null) return false;
-  return [branch, defaultBranch(root)].some(b => ['refs/heads/', 'refs/remotes/origin/'].some(prefix =>
-    tryGit(['merge-base', '--is-ancestor', commit, `${prefix}${b}`], root) !== null));
+  if ([branch, defaultBranch(root)].some(b => ['refs/heads/', 'refs/remotes/origin/'].some(prefix =>
+    tryGit(['merge-base', '--is-ancestor', commit, `${prefix}${b}`], root) !== null))) return true;
+  // Topic refs may be pruned in release-only clones. A reachable merge that introduced the publication
+  // through a side parent is durable evidence; a checkout of the open publication itself has no such merge.
+  if ((tryGit(['branch', '--show-current'], root) || '').endsWith(SUFFIX)) return false;
+  for (const merge of lines(git(['rev-list', '--ancestry-path', '--merges', `${commit}..HEAD`], root))) {
+    const parentBase = tryGit(['merge-base', commit, `${merge}^1`], root);
+    if (parentBase && parentBase !== commit) return true;
+  }
+  return false;
 }
 
 function inspection(root, artifact) {

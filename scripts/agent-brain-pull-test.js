@@ -859,6 +859,10 @@ for (const layout of ['source', 'installed']) {
     assert.deepEqual(patch, { content: [...content, { type: 'text', text: note }], structuredContent });
     const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(JSON.parse);
     assert.deepEqual(calls, Array(2).fill({ args: ['context', '--path', 'docs/overview.md', '--cwd', target], cwd: target, offline: '' }));
+    const asURL = file => require('node:url').pathToFileURL(file).href;
+    assert.deepEqual(await pi(asURL(path.join(cwd, 'overview.md'))), patch);
+    assert.equal(await pi(asURL(outside)), undefined);
+    assert.equal(await pi(asURL(path.join(cwd, 'escape.md'))), undefined);
     const unknown = claude('rendered.html');
     assert.match(unknown, /unknown for "docs\/overview\.md"/);
     assert.match(unknown, /Reason: "no landed inspection"/);
