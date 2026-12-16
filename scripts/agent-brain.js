@@ -12,8 +12,8 @@ const telemetry = require('./lib/telemetry-install');
 const SOURCE_ROOT = path.resolve(__dirname, '..');
 
 function help() {
-  console.log(`Usage: agent-brain pull [--target <existing-dir>] [--dry-run] [--langfuse [--capture-mode metadata-only|full-content]] [--worktree-bootstrap]\n       agent-brain status [--target <existing-dir>] [--check]\n       agent-brain onboard [<harness>] [--target <existing-dir>] [--check] [--like <harness> --config <path> [--label <text>]]\n\npull: pull the complete agent brain into a repository.\nReplaces brain-owned files; preserves only AGENTS.md's "## This project" section.\nAlways registers the branch guard in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (FAC-47),
-and installs harness-agnostic git/gh PATH shims under .agent-brain/guard/bin/ (FAC-49).\nBy default, installs and registers local factory telemetry for Claude Code, Codex, Antigravity, and Pi.\nSet AGENT_BRAIN_TELEMETRY=off to disable recording.\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite. With onboard:\n                           check for real-session events without changing files.\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), probe enabled hooks\nwith sample input, and list what each harness can and cannot report. --like is for the brain source checkout only:\nit adds a harness to runtime/telemetry/harnesses.json for distribution by pull.`);
+  console.log(`Usage: agent-brain pull [--target <existing-dir>] [--dry-run] [--langfuse [--capture-mode metadata-only|full-content]] [--worktree-bootstrap]\n       agent-brain status [--target <existing-dir>] [--check]\n       agent-brain onboard [<harness>] [--target <existing-dir>] [--check | --allow-target-code] [--like <harness> --config <path> [--label <text>]]\n\npull: pull the complete agent brain into a repository.\nReplaces brain-owned files; preserves only AGENTS.md's "## This project" section.\nAlways registers the branch guard in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (FAC-47),
+and installs harness-agnostic git/gh PATH shims under .agent-brain/guard/bin/ (FAC-49).\nBy default, installs and registers local factory telemetry for Claude Code, Codex, Antigravity, and Pi.\nSet AGENT_BRAIN_TELEMETRY=off to disable recording.\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite. With onboard:\n                           read historical events without changing files or executing target code.\n  --allow-target-code      With onboard: only for a trusted target. Run unverified target\n                           collectors or load the target Pi extension in this process.\n                           The test store is not a code sandbox. Applies to all selected hooks.\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), and list what\neach can report. By default only release-verified launchers are probed; other probes are skipped without explicit consent. --like is for the brain source checkout only:\nit adds a harness to runtime/telemetry/harnesses.json for distribution by pull.`);
 }
 
 function parse(argv) {
@@ -40,6 +40,7 @@ function parse(argv) {
         const value = rest[++i];
         opts[arg.slice(2)] = arg === '--target' ? path.resolve(value) : value;
       } else if (arg === '--check') opts.check = true;
+      else if (arg === '--allow-target-code') opts.allowTargetCode = true;
       else if (arg === '--help' || arg === '-h') return { help: true };
       else if (arg.startsWith('-')) return { error: `unknown argument: ${arg}` };
       else if (opts.harness) return { error: 'name one harness' };
@@ -48,6 +49,7 @@ function parse(argv) {
     if ((opts.like === undefined) !== (opts.config === undefined)) return { error: '--like and --config go together' };
     if (opts.like && !opts.harness) return { error: '--like needs the new harness name' };
     if (opts.like && opts.check) return { error: '--like cannot be combined with --check' };
+    if (opts.allowTargetCode && opts.check) return { error: '--allow-target-code cannot be combined with --check' };
     if (opts.label && !opts.like) return { error: '--label requires --like' };
     return opts;
   }
@@ -80,7 +82,7 @@ function parse(argv) {
   return opts;
 }
 
-// Registers telemetry hooks for one harness (or all), probes each, and prints what it reports. Returns the exit code.
+// Registers telemetry hooks and probes only verified launchers or explicitly trusted targets.
 function onboard(opts) {
   const target = telemetry.resolveTargetDirectory(opts.target);
   const sourceRoot = telemetry.resolveTargetDirectory(SOURCE_ROOT);
@@ -118,8 +120,9 @@ function onboard(opts) {
     }
     return silent ? 1 : 0;
   }
-  // Preflight every selected settings file against the staged registry before writing any of them (or the registry).
+  // Preflight every selected settings file and pinned runtime before writing any settings or the registry.
   const plan = telemetry.planTelemetry(target, { dir, only: opts.harness, registry });
+  telemetry.preflightOnboardRuntime(target, dir, plan, registry);
   if (definition) {
     atomicJSON(definition.file, registry);
     console.log(`defined ${opts.harness} from ${opts.like}'s hook format in ${path.join(telemetry.SOURCE_PATH, 'harnesses.json')}; commit that file in the brain`);
@@ -130,9 +133,9 @@ function onboard(opts) {
   for (const item of plan) {
     const name = item.harness;
     const entry = registry.harnesses[name];
-    const result = telemetry.probe(target, name, { dir });
+    const result = telemetry.probe(target, name, { dir, allowTargetCode: opts.allowTargetCode });
     const { reports, missing } = telemetry.coverage(entry);
-    if (!result.disabled) {
+    if (!result.disabled && !result.consentRequired) {
       probed = true;
       if (!result.ok) failed += 1;
     }
@@ -140,8 +143,14 @@ function onboard(opts) {
     console.log(`  hooks: ${entry.config} ${item.changed ? 'updated' : 'already registered'}`);
     const probeLabel = entry.format === 'pi-extension' ? 'probe' : 'probe (sh-only)';
     const outcome = result.disabled ? `skipped (disabled: ${result.reason}); no delivery verified`
+      : result.consentRequired ? `skipped (${result.reason}); no delivery verified`
       : result.ok ? 'one normalized event recorded, no command text kept, nothing sent to the agent' : `FAILED: ${result.reason}`;
     console.log(`  ${probeLabel}: ${outcome}`);
+    if (name === 'codex') {
+      const notice = telemetry.codexDeclarationNotice(target, dir, entry);
+      if (notice?.warning) console.warn(`  warning: ${notice.message}`);
+      else if (notice) console.log(`  note: ${notice.message}`);
+    }
     console.log(`  ${result.disabled ? 'when enabled, reports' : 'reports'}: ${reports.join('; ')}`);
     if (missing.length) console.log(`  not recorded by this adapter: ${missing.join('; ')}`);
     for (const note of entry.notes || []) console.log(`  note: ${note}`);

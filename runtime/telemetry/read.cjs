@@ -121,10 +121,7 @@ function updateAttribution(session, event) {
     delete session.ticket;
     delete session.ticketFrom;
   }
-  if (session.personaFrom === 'tab' && (tabChanged || (sameTab && event.tabPersonaMissing === true))) {
-    delete session.persona;
-    delete session.personaFrom;
-  }
+  if (tabChanged || (sameTab && event.tabPersonaMissing === true)) delete session.tabPersona;
   if (!location) return;
   // A Git winner must not consume the last observation from this tab. Older events supply tab
   // evidence only if they explicitly named it as the winning source and identified the tab.
@@ -140,7 +137,9 @@ function updateAttribution(session, event) {
     if (event.ticketFrom) session.ticketFrom = event.ticketFrom;
     else delete session.ticketFrom;
   }
-  if (event.persona) {
+  if (event.personaFrom === 'tab') {
+    if (event.tab && !event.tabPersonaMissing && event.persona) session.tabPersona = event.persona;
+  } else if (event.persona && (session.personaFrom !== 'agent-type' || event.personaFrom === 'agent-type')) {
     session.persona = event.persona;
     if (event.personaFrom) session.personaFrom = event.personaFrom;
     else delete session.personaFrom;
@@ -306,7 +305,8 @@ function summarize(events) {
     }
     if (s.unprovenTurns) delete s.turns;
     if (!s.ticket && s.tabTicket) { s.ticket = s.tabTicket; s.ticketFrom = 'tab'; }
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations', 'firstStopSeen', 'unprovenTurns', 'tabTicket']) delete s[key];
+    if (!s.persona && s.tabPersona) { s.persona = s.tabPersona; s.personaFrom = 'tab'; }
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations', 'firstStopSeen', 'unprovenTurns', 'tabTicket', 'tabPersona']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }

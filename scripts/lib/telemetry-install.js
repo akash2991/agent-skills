@@ -38,6 +38,7 @@ const SHARED_SETTINGS_FILES = new Map([
 const RESERVED_DIR = /^(?:\.agent-brain|\.git|\.hg|\.svn|node_modules|\.claude-plugin)$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const usesCodexSchema = (name, entry) => name === 'codex' || entry.hookSchema === 'codex-0.172.0';
+const usesPinnedLauncher = (name, entry) => entry.format === 'claude-hooks' && (entry.layout === 'installation' || usesCodexSchema(name, entry));
 const CODEX_HOOK_EVENTS = new Set(['PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PermissionRequest', 'PostToolUse',
   'PreCompact', 'PostCompact', 'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'SubagentStart', 'SubagentStop', 'Stop', 'Interrupt']);
 const U64_MAX = (1n << 64n) - 1n;
@@ -244,12 +245,12 @@ function unpinnedHookCommand(name, entry, dir, target) {
 
 function hookCommand(name, entry, dir, target) {
   const command = unpinnedHookCommand(name, entry, dir, target);
-  return usesCodexSchema(name, entry) ? pinCodexCommand(command, name, entry) : command;
+  return usesPinnedLauncher(name, entry) ? pinCodexCommand(command, name, entry) : command;
 }
 
 function ownsHook(hook, name, entry, target) {
   if (hook?.type !== 'command' || typeof hook.command !== 'string') return false;
-  const command = usesCodexSchema(name, entry) ? stripCodexPin(hook.command, name, entry) : hook.command;
+  const command = usesPinnedLauncher(name, entry) ? stripCodexPin(hook.command, name, entry) : hook.command;
   for (const dir of [SOURCE_PATH, TELEMETRY_PATH]) {
     if (command === unpinnedHookCommand(name, entry, dir, target)) return true;
     // Recognize only the exact old launchers for this harness, not other commands of a similar shape.
@@ -449,6 +450,15 @@ function mergePiExtension(settings, name, entry, dir) {
 
 const MERGE = { 'claude-hooks': mergeClaudeHooks, 'antigravity-hooks': mergeAntigravityHooks, 'pi-extension': mergePiExtension };
 
+function assertSettingsParents(root, file) {
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  for (let parent = path.dirname(file); parent !== root && parent.startsWith(prefix); parent = path.dirname(parent)) {
+    try {
+      if (!fs.lstatSync(parent).isDirectory()) throw new Error(`Unsafe harness settings path: ${path.relative(root, parent)}`);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+
 // Reads and merges without writing, so a pull can refuse before it changes anything.
 function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registry = readRegistry(sourceRoot).registry } = {}) {
   const plan = [];
@@ -456,18 +466,50 @@ function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registr
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (only && name !== only) continue;
     const file = path.join(installRoot, entry.config);
-    for (let parent = path.dirname(file); parent.startsWith(installRoot) && parent !== installRoot; parent = path.dirname(parent)) {
-      try {
-        const stat = fs.lstatSync(parent);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe harness settings path: ${path.relative(installRoot, parent)}`);
-      } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }
+    assertSettingsParents(installRoot, file);
     const current = readSettings(file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
     const next = MERGE[entry.format](current, name, entry, dir, installRoot);
     plan.push({ harness: name, label: entry.label, rel: entry.config, file, next, changed: JSON.stringify(next) !== JSON.stringify(current) });
   }
   if (only && !plan.length) throw new Error(`Unknown harness: ${only}. Known: ${Object.keys(registry.harnesses).join(', ')}`);
   return plan;
+}
+
+// Onboard changes settings only, unlike pull which deliberately installs the matching runtime.
+function preflightOnboardRuntime(target, dir, plan, registry) {
+  if (!plan.some(({ harness }) => usesPinnedLauncher(harness, registry.harnesses[harness]))) return;
+  if (!verifiedCodexSources(path.join(target, dir, 'collect.cjs'), ...builtInPins)) {
+    throw new Error('Installed telemetry runtime does not match this CLI\'s release pins; use the matching CLI or deliberately run agent-brain pull before onboarding');
+  }
+}
+
+// Codex 0.172.0 substitutes the corresponding main-checkout project layer for hook discovery.
+// Compare only the JSON declaration, never trust data or other layers, and never plan a write there.
+function codexDeclarationNotice(target, dir, entry) {
+  const checkoutAtTarget = checkout(target);
+  if (checkoutAtTarget.gitState === 'outside-checkout') return null;
+  const { root, project } = checkoutAtTarget;
+  const main = physicalDirectory(project);
+  const local = 'the sh probe uses the local settings only; native discovery and trust are not verified';
+  if (root && root === main) return null;
+  const cannotCheck = { warning: true, message: `Cannot verify the effective Codex declaration (${local}).` };
+  if (!root || !main) return cannotCheck;
+  const mainCheckout = checkout(main);
+  if (mainCheckout.root !== main || mainCheckout.project !== main) return cannotCheck;
+  const file = path.join(main, path.relative(root, target), entry.config);
+  const context = `Codex 0.172.0 looks for this worktree's project hook declaration at ${file}; ${local}`;
+  try {
+    assertSettingsParents(main, file);
+    const current = readSettings(file, null, parseCodexHookSettings);
+    if (!current) return { warning: true, message: `Main-checkout Codex declaration is missing. ${context}.` };
+    const expected = mergeClaudeHooks(current, 'codex', entry, dir, target);
+    if (JSON.stringify(current) !== JSON.stringify(expected)) {
+      return { warning: true, message: `Main-checkout Codex declaration does not match the managed hooks for this worktree. ${context}.` };
+    }
+    return { warning: false, message: `Main-checkout Codex declaration matches. ${context}.` };
+  } catch {
+    return { warning: true, message: `Cannot check the main-checkout Codex declaration. ${context}.` };
+  }
 }
 
 function applyTelemetry(plan) {
@@ -484,7 +526,7 @@ function samplePayload(entry, native, cwd) {
 
 // Runs the registered command under sh (or loads the extension) with sample input and a private store.
 // This does not exercise the harness's native session shell, discovery, or trust.
-function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
+function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, loadExtension = require, allowTargetCode = false } = {}) {
   target = resolveTargetDirectory(target);
   const { registry } = readRegistry(target, dir);
   const entry = registry.harnesses[name];
@@ -498,6 +540,9 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
       return { ok: false, disabled: true, reason: `${entry.config} sets ${ANTIGRAVITY_NAME}.enabled to false` };
     }
   }
+  if (!usesPinnedLauncher(name, entry) && allowTargetCode !== true) {
+    return { ok: false, consentRequired: true, reason: 'target code is not release-verified; use --allow-target-code only for a trusted target' };
+  }
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-brain-telemetry-probe-'));
   const env = { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', CLAUDE_PROJECT_DIR: target, HERDR_ENV: '0' };
   try {
@@ -507,7 +552,7 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
       const saved = { dir: process.env.AGENT_BRAIN_TELEMETRY_DIR, on: process.env.AGENT_BRAIN_TELEMETRY, herdr: process.env.HERDR_ENV };
       Object.assign(process.env, { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' });
       try {
-        require(path.join(target, dir, 'pi.cjs'))({ on: (event, handler) => { handlers[event] = handler; } });
+        loadExtension(path.join(target, dir, 'pi.cjs'))({ on: (event, handler) => { handlers[event] = handler; } });
         const ctx = { cwd: target, sessionManager: { getSessionId: () => 'onboard-probe-0001' } };
         handlers.tool_call?.({ toolCallId: 'probe-1', toolName: 'bash', input: { command: 'npm test' } }, ctx);
         const returned = handlers.tool_execution_end?.({ toolCallId: 'probe-1', toolName: 'bash', isError: false }, ctx);
@@ -587,4 +632,4 @@ function coverage(entry) {
   return { reports, missing };
 }
 
-module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, planHarnessDefinition, coverage, verifiedCodexSources };
+module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, preflightOnboardRuntime, codexDeclarationNotice, applyTelemetry, probe, planHarnessDefinition, coverage, verifiedCodexSources };

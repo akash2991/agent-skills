@@ -1293,7 +1293,7 @@
           ""
         ],
         [
-          "Verify candidate Codex collector bytes against pins in the approved command before reading native input; decline if verification fails",
+          "Verify candidate collector bytes for Codex and other installation-layout hooks against command pins before reading native input; decline if verification fails",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
@@ -1317,13 +1317,13 @@
           ""
         ],
         [
-          "Preserve owner and branch attribution across child or sparse events, keep same-tab ticket evidence while Git wins, count continuations and compactions from native evidence, and report only unconfirmed launch matches",
+          "Keep owner persona independent of tab fallback and tab tickets independent of Git; preserve attribution across child or sparse events, count continuations and compactions from native evidence, and report only unconfirmed launch matches",
           "det",
           "runtime/telemetry/read.cjs",
           ""
         ],
         [
-          "Preflight settings before writing; skip disabled Antigravity probes, run enabled command probes under sh, and check real-session history separately; author definitions only in the brain source",
+          "Preflight settings and installed runtime pins before onboarding writes; compare linked-worktree Codex's main declaration read-only; skip disabled or unconsented unverified probes and read session history without target execution",
           "det",
           "scripts/agent-brain.js",
           ""
