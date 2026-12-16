@@ -80,7 +80,8 @@ test('shell arguments never turn prompts, comments, or unrelated options into ac
     ['herdr agent prompt w1:p2 "please document --pane PRIVATE_MARKER; git push | npm test"', { acts: ['dispatch'], targets: ['w1:p2'] }],
     ['echo --pane PRIVATE_MARKER && herdr agent prompt --wait "w1:p2" "review this"', { acts: ['dispatch'] }],
     ['herdr agent start worker --kind pi --pane=w1:p2 -- --pane PRIVATE_MARKER', { acts: ['spawn'], targets: ['w1:p2'] }],
-    ['herdr pane run w1:p2 echo --pane PRIVATE_MARKER', { acts: ['spawn'], targets: ['w1:p2'] }],
+    ['herdr pane run w1:p2 echo --pane PRIVATE_MARKER', {}],
+    ['herdr pane run w1:p2 "echo herdr agent start child --kind pi"', {}],
     ['herdr agent start worker --kind pi --pane w1:p2 --pane PRIVATE_MARKER', { acts: ['spawn'] }],
     ['herdr agent start worker --unknown --pane PRIVATE_MARKER', { acts: ['spawn'] }],
     ['herdr agent prompt "$pane" "--pane PRIVATE_MARKER"', { acts: ['dispatch'] }],
@@ -583,6 +584,31 @@ test('a spawn completion matches one observed pane occupant, never a replacement
   }
 });
 
+test('a generic pane command cannot take parentage from a native start or an independent dispatch', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const pi = (seconds, event) => ({ t: at(seconds), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId: 'child' }) });
+  const called = (seconds, caller, command) => ({ t: at(seconds), ...core.normalize('claude', {
+    hook_event_name: 'PostToolUse', session_id: caller, tool_name: 'Bash', tool_input: { command },
+  }) });
+  const start = pi(300, 'session_start'), turn = pi(320, 'agent_end');
+  const dispatch = called(305, 'dispatcher', 'herdr agent prompt w1:p2 "review this"');
+  const parent = events => {
+    const child = summarize(events).find(session => session.session === 'child');
+    return [child.parent, child.parentFrom];
+  };
+  const generic = called(0, 'pane-caller', 'herdr pane run w1:p2 pwd');
+  assert.deepEqual([generic.ok, generic.acts, generic.targets], [true, undefined, undefined]);
+  assert.deepEqual(parent([generic, start, turn]), [undefined, undefined]);
+  assert.deepEqual(parent([generic, start, dispatch, turn]), ['dispatcher', 'dispatch']);
+  for (const command of ['herdr agent start child --kind pi --pane w1:p2',
+    'node "$HOME/.cache/agent-brain/bootstrap/brain-trace.cjs" launch --pane w1:p2 --harness pi --name child']) {
+    const launch = called(0, 'launcher', command);
+    assert.deepEqual([launch.acts, launch.targets], [['spawn'], ['w1:p2']]);
+    assert.deepEqual(parent([launch, start, turn]), ['launcher', 'spawn']);
+    assert.deepEqual(parent([launch, start, dispatch, turn]), ['launcher', 'spawn']);
+  }
+});
+
 test('first-seen occupancy blocks an ambiguous replacement but cannot establish a spawn parent', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const pi = (sec, event, sessionId = 'first') => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId }) });
@@ -895,6 +921,76 @@ function brainFixture({ pull = false } = {}) {
   return root;
 }
 const cli = (brain, args, env = {}) => spawnSync(process.execPath, [path.join(brain, 'scripts/agent-brain.js'), ...args], { encoding: 'utf8', env: { ...process.env, HERDR_ENV: '0', ...env } });
+
+test('Git revert restores the separately committed telemetry upgrade for the pinned 2.0.0 CLI', t => {
+  const base = '1e51a0d46082fd8424dbdfae48b458f8e5da1722';
+  if (spawnSync('git', ['cat-file', '-e', `${base}^{commit}`], { cwd: ROOT }).status !== 0) {
+    return t.skip('requires the pinned 2.0.0 Git object; run in a full checkout');
+  }
+  const source = tmpDir('rollback-base'), archive = path.join(source, 'base.tar');
+  gitAt(ROOT, 'archive', `--output=${archive}`, base);
+  const extracted = spawnSync('tar', ['-xf', archive, '-C', source], { encoding: 'utf8' });
+  assert.equal(extracted.status, 0, extracted.stderr);
+  assert.equal(readJson(path.join(source, 'package.json')).version, '2.0.0');
+
+  const target = tmpDir('rollback-consumer');
+  gitAt(target, 'init', '-q', '-b', 'main');
+  const ownHook = name => ({ type: 'command', command: `echo project-owned-${name}` });
+  const settings = {
+    '.claude/settings.json': { hooks: { PostToolUse: [{ matcher: 'Read', hooks: [ownHook('claude')] }] } },
+    '.codex/hooks.json': { hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [ownHook('codex')] }] } },
+    '.agents/hooks.json': { project: { Stop: [ownHook('antigravity')] } },
+    '.pi/settings.json': { extensions: ['../project/own-extension.cjs'] },
+  };
+  for (const [rel, value] of Object.entries(settings)) writeJson(path.join(target, rel), value);
+  const state = '.agent-brain/install-state.json';
+  const home = tmpDir('rollback-home');
+  const cliIn = (brain, ...args) => cli(brain, [...args, '--target', target], { HOME: home, AGENT_BRAIN_TELEMETRY: 'off' });
+  const ok = (brain, ...args) => {
+    const result = cliIn(brain, ...args);
+    assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
+    return result.stdout;
+  };
+  const commit = message => {
+    gitAt(target, 'add', '-f', '-A');
+    gitAt(target, 'commit', '-qm', message);
+    return gitAt(target, 'rev-parse', 'HEAD').trim();
+  };
+  const clean = () => assert.equal(gitAt(target, 'status', '--porcelain', '--untracked-files=all'), '');
+
+  ok(source, 'pull');
+  const before = commit('Pin consumer at 2.0.0 with its own hooks');
+  const stateBefore = readJson(path.join(target, state));
+  assert.equal(stateBefore.brain.version, '2.0.0');
+  const tracked = new Set(gitAt(target, 'ls-files').trim().split('\n'));
+  for (const file of [...stateBefore.files.map(file => file.path), state, ...Object.keys(settings)]) assert.ok(tracked.has(file), file);
+  const snapshot = () => [state, ...Object.keys(settings)].map(rel => fs.readFileSync(path.join(target, rel)));
+  const bytesBefore = snapshot();
+
+  ok(ROOT, 'pull');
+  assert.equal(readJson(path.join(target, state)).brain.version, readJson(path.join(ROOT, 'package.json')).version);
+  assert.ok(fs.existsSync(path.join(target, install.TELEMETRY_PATH, 'collect.cjs')));
+  for (const [i, bytes] of snapshot().entries()) assert.notDeepEqual(bytes, bytesBefore[i], 'upgrade should change state and each settings file');
+  const upgrade = commit('Upgrade the brain to 2.1.0');
+  for (const args of [['status'], ['pull', '--dry-run'], ['pull']]) {
+    const result = cliIn(source, ...args);
+    assert.equal(result.status, 2, args.join(' '));
+    assert.match(result.stderr, /invalid state path: reserved state path: \.agent-brain\/telemetry\/collect\.cjs/);
+    clean();
+  }
+
+  gitAt(target, 'revert', '--no-edit', upgrade);
+  const restored = () => {
+    assert.equal(gitAt(target, 'diff', '--name-only', before, 'HEAD'), '', 'revert restores every tracked managed and project file');
+    assert.deepEqual(snapshot(), bytesBefore, 'state and all four settings must match byte-for-byte');
+    assert.equal(fs.existsSync(path.join(target, install.TELEMETRY_PATH)), false);
+    clean();
+  };
+  restored();
+  assert.match(ok(source, 'status', '--check'), /installed: 2\.0\.0/);
+  for (const args of [['pull', '--dry-run'], ['pull']]) assert.match(ok(source, ...args), /already up to date/);
+  restored();
+});
 
 test('Codex preflight rejects malformed native handlers before pull or onboard writes anything', () => {
   const target = projectFixture();

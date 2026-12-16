@@ -161,8 +161,8 @@ function classify(command) {
     const [cmd, sub, verb, ...rest] = argv;
     let kind, target;
     if (cmd.value === 'herdr' && !sub?.dynamic && !verb?.dynamic) {
+      // A generic `pane run` sends shell text, not evidence of a native agent launch.
       if (sub?.value === 'agent' && verb?.value === 'start') { kind = 'spawn'; target = paneOption(rest, START_OPTIONS, 1, true); }
-      if (sub?.value === 'pane' && verb?.value === 'run') { kind = 'spawn'; target = rest.length > 1 ? destination(rest[0]) : undefined; }
       if (sub?.value === 'agent' && verb?.value === 'prompt') { kind = 'dispatch'; target = promptTarget(rest); }
     } else if (cmd.value === 'node' && /(?:^|\/)brain-trace\.cjs$/.test(sub?.value || '') && !sub.split && !verb?.dynamic && verb?.value === 'launch') {
       kind = 'spawn'; target = paneOption(rest, TRACE_OPTIONS, 0, false);

@@ -46,6 +46,8 @@ npx --yes --package=github:akash2991/brainfab#main agent-brain pull
 
 The pull installs full personas in `.agents/agents/`, full skills in `.agents/skills/`, and the complete brain and references. Rerun to update, or add `--dry-run` to preview. See [Pull installation](pull-install.md) for prerequisites, pinning, and update behavior.
 
+The pull also registers [local factory telemetry](../runtime/telemetry/README.md) in `.codex/hooks.json`. Review those commands and trust the hooks in Codex if you want events recorded; the installer does not grant trust. `agent-brain onboard codex` probes the hook by hand, while `agent-brain onboard codex --check` checks delivery from real sessions.
+
 The installer never writes outside the project. To enable Codex's global custom prompts, explicitly copy the installed local prompts after reviewing them:
 
 ```bash

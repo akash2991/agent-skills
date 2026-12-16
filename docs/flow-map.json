@@ -1293,7 +1293,7 @@
           ""
         ],
         [
-          "Normalize native events to metadata; read only allowlisted tool arguments and explicit outcomes; keep lineage targets only for direct, standalone commands",
+          "Normalize native events to metadata using allowlisted arguments and explicit outcomes; keep lineage targets only for recognized, standalone launches and dispatches, never for generic pane commands",
           "det",
           "runtime/telemetry/core.cjs",
           ""
