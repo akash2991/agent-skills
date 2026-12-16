@@ -3,6 +3,6 @@ herdr.caps { agents_per_run = 1, tokens_per_day = 20000, wall_time = "10m" }
 herdr.cron("0 9 * * mon", { tz = "UTC" }, function(fire)
   agent {
     harness = "claude", base = "main", worktree = "health-" .. fire.date,
-    prompt = "As scout, run a codebase health check using brownfield-adoption. Scope: scripts/build-flow-map.js and scripts/flow-map-test.js at HEAD. Return the local report only.",
+    prompt = "Local report-only codebase health check. Before inspecting the scope, read and adopt the scout persona and load the report-only section of brownfield-adoption. In a BrainFab source checkout use agents/scout.md and skills/brownfield-adoption/SKILL.md; in a consumer use .agents/agents/scout.md and .agents/skills/brownfield-adoption/SKILL.md. If either is missing or the mode is absent, stop without inspection or intake. Scope: scripts/build-flow-map.js and scripts/flow-map-test.js at HEAD. Return only the local report.",
   }
 end)
