@@ -3,7 +3,7 @@
 // Reading factory telemetry: the events of the last days, and one summary per agent session. Plain arithmetic over
 // the lines core.cjs wrote; anything a harness cannot report stays absent instead of becoming a zero.
 
-const { REGISTRY, readDay, sessionLocation, hasToolOutcomeSignal } = require('./core.cjs');
+const { REGISTRY, readDay, sessionLocation, hasToolOutcomeSignal, allowedToolMetadata } = require('./core.cjs');
 
 const DAY = 24 * 3600 * 1000;
 const SPAWN_LEAD_MS = 10 * 60 * 1000;
@@ -106,6 +106,29 @@ function dispatchParent(windows, links) {
   return witnessed ? callers.values().next().value : undefined;
 }
 
+// Each session has at most one parent candidate. Drop all edges of the given evidence type on each
+// cycle rather than letting iteration order decide which equally plausible claim survives.
+function discardParentCycles(parents, from) {
+  const seen = new Set();
+  for (const session of parents.keys()) {
+    const path = new Set();
+    let cursor = session;
+    while (parents.has(cursor) && !seen.has(cursor) && !path.has(cursor)) {
+      path.add(cursor);
+      cursor = parents.get(cursor).by;
+    }
+    if (path.has(cursor)) {
+      const first = cursor;
+      do {
+        const edge = parents.get(cursor);
+        if (edge.from === from) parents.delete(cursor);
+        cursor = edge.by;
+      } while (cursor !== first);
+    }
+    for (const visited of path) seen.add(visited);
+  }
+}
+
 function summarize(events) {
   const sessions = new Map();
   const sessionsByPane = new Map();
@@ -185,20 +208,27 @@ function summarize(events) {
           linksByPane.get(target).push({ at, act, by: event.session, ok: event.ok });
         }
       }
-      if (event.skill && !s.skills.includes(event.skill) && s.skills.length < 64) s.skills.push(event.skill);
+      if (allowedToolMetadata(REGISTRY.harnesses[event.harness], event.tool)?.skill &&
+          typeof event.skill === 'string' && event.skill && !s.skills.includes(event.skill) && s.skills.length < 64) s.skills.push(event.skill);
     }
   }
   const list = [...sessions.values()];
   const spawnedBy = spawnParents(linksByPane, occupancyByPane);
+  const parents = new Map();
+  for (const [child, by] of spawnedBy) if (by) parents.set(child.session, { by, from: 'spawn' });
+  discardParentCycles(parents, 'spawn');
   for (const s of list) {
-    const spawner = spawnedBy.get(s);
-    if (spawner) { s.parent = spawner; s.parentFrom = 'spawn'; }
-    else if (!s.changedPane && sessionsByPane.get(s.pane)?.size === 1) {
-      // Without a send timestamp, no dispatch can distinguish successive occupants of an observed pane.
-      const mine = (linksByPane.get(s.pane) || []).filter(x => x.by !== s.session);
-      const sender = dispatchParent(s.occupancy, mine);
-      if (sender) { s.parent = sender; s.parentFrom = 'dispatch'; }
-    }
+    // Do not replace spawn evidence dropped as cyclic with a weaker inference.
+    if (spawnedBy.get(s) || s.changedPane || sessionsByPane.get(s.pane)?.size !== 1) continue;
+    const mine = (linksByPane.get(s.pane) || []).filter(x => x.by !== s.session);
+    const by = dispatchParent(s.occupancy, mine);
+    if (by) parents.set(s.session, { by, from: 'dispatch' });
+  }
+  // The spawn graph is already acyclic. Any remaining cycle includes dispatch; drop its dispatch edges only.
+  discardParentCycles(parents, 'dispatch');
+  for (const s of list) {
+    const edge = parents.get(s.session);
+    if (edge) { s.parent = edge.by; s.parentFrom = edge.from; }
     for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);

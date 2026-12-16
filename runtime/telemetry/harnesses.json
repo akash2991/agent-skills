@@ -12,6 +12,11 @@
       "layout": "claude-project",
       "stdout": "",
       "shell": { "tools": ["Bash", "Monitor"], "name": "tool_name", "input": "tool_input", "argument": "command" },
+      "toolMetadata": {
+        "name": "tool_name",
+        "input": "tool_input",
+        "tools": { "Skill": { "skill": "skill" }, "Agent": { "subagent": "subagent_type" }, "Task": { "subagent": "subagent_type" } }
+      },
       "toolOutcome": "event",
       "events": {
         "SessionStart": "session.start",

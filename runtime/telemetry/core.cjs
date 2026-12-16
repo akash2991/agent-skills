@@ -279,16 +279,28 @@ function derive(event, { env = process.env, run } = {}) {
   return out;
 }
 
-// Read the name and input from the same native envelope. A field called `command` in an unrelated tool is data,
-// not evidence of a shell call; generic metadata aliases are not a fallback for shell classification.
+// Exact paths inside the native envelope: neither metadata aliases nor inherited properties establish tool input.
+function nativeField(object, key) {
+  if (typeof key !== 'string') return undefined;
+  for (const part of key.split('.')) {
+    if (!object || typeof object !== 'object' || Array.isArray(object) || !Object.hasOwn(object, part)) return undefined;
+    object = object[part];
+  }
+  return object;
+}
+
 function shellCommand(payload, shell) {
   if (!Array.isArray(shell?.tools)) return undefined;
-  const tool = pick(payload, [shell.name]);
+  const tool = nativeField(payload, shell.name);
   if (!shell.tools.includes(tool)) return undefined;
-  const args = pick(payload, [shell.input]);
-  if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, shell.argument)) return undefined;
-  if (tool === 'Monitor' && Object.hasOwn(args, 'ws')) return undefined; // Claude's alternative WebSocket mode is not shell input.
-  return args[shell.argument];
+  const args = nativeField(payload, shell.input);
+  if (tool === 'Monitor' && args && Object.hasOwn(args, 'ws')) return undefined; // WebSocket mode is not shell input.
+  return nativeField(args, shell.argument);
+}
+
+function allowedToolMetadata(entry, tool) {
+  const tools = entry?.toolMetadata?.tools;
+  return tools && typeof tool === 'string' && Object.hasOwn(tools, tool) ? tools[tool] : undefined;
 }
 
 const nativeCwd = payload => pick(payload, ['cwd', 'workspacePaths.0']);
@@ -324,12 +336,13 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
   if (kind === 'tool' || kind === 'tool.fail' || kind === 'permission') {
     set('tool', pick(payload, ['tool_name', 'toolName', 'toolCall.name']), NAME);
     set('toolId', pick(payload, ['tool_use_id', 'toolCallId', 'toolCall.id']), ID);
-    const input = pick(payload, ['tool_input', 'toolInput', 'input', 'toolCall.args']);
-    if (input && typeof input === 'object') {
-      set('skill', pick(input, ['skill']), NAME);
-      set('subagent', pick(input, ['subagent_type', 'agent_type']), NAME);
-    }
     if (kind !== 'permission') {
+      const metadata = entry.toolMetadata;
+      const fields = allowedToolMetadata(entry, nativeField(payload, metadata?.name));
+      if (fields) {
+        const args = nativeField(payload, metadata.input);
+        for (const key of ['skill', 'subagent']) set(key, nativeField(args, fields[key]), NAME);
+      }
       Object.assign(event, classify(shellCommand(payload, entry.shell)));
       event.event = 'tool';
       // Record only explicit native tool outcomes, never result text or a presumed subprocess exit code.
@@ -422,4 +435,4 @@ function record(harness, payload, options = {}) {
   } catch { return null; }
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal };
+module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal, allowedToolMetadata };

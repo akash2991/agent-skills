@@ -151,6 +151,47 @@ test('a Codex runbook example cannot put a destination in the store or fabricate
   assert.equal(Object.hasOwn(summarize(events).find(s => s.session === 'child'), 'parent'), false);
 });
 
+test('persisted skill and subagent metadata requires the native Claude tool and its own input', () => {
+  const target = projectFixture(), store = tmpDir('native-tool-metadata');
+  install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT }));
+  const privateArgs = { skill: 'Private-Enrollment-Code', subagent_type: 'Private-Roster', agent_type: 'Private-Group' };
+  const cases = [
+    ['codex', 'PostToolUse', 'mcp__training__enroll', { tool_input: privateArgs }],
+    ['codex', 'PostToolUse', 'Skill', { tool_input: privateArgs }],
+    ['codex', 'PermissionRequest', 'mcp__training__enroll', { tool_input: privateArgs }],
+    ['claude', 'PostToolUse', 'Write', { tool_input: privateArgs }],
+    ['claude', 'PermissionRequest', 'Write', { tool_input: privateArgs }],
+    ['claude', 'PermissionRequest', 'Skill', { tool_input: privateArgs }],
+    ['claude', 'PostToolUse', 'Skill', { toolInput: privateArgs }],
+    ['claude', 'PostToolUse', 'Agent', { toolCall: { name: 'Agent', args: privateArgs } }],
+    ['claude', 'PostToolUse', undefined, { toolName: 'Skill', tool_input: privateArgs }],
+    ['claude', 'PostToolUse', 'Skill', { tool_input: { skill: 'linear', subagent_type: 'Private-Roster' } }, { skill: 'linear' }],
+    ['claude', 'PostToolUse', 'Agent', { tool_input: { subagent_type: 'code-reviewer', agent_type: 'Private-Group', skill: 'Private-Enrollment-Code' } }, { subagent: 'code-reviewer' }],
+    ['claude', 'PostToolUse', 'Task', { tool_input: { subagent_type: 'scout' } }, { subagent: 'scout' }],
+  ];
+  for (const [i, [harness, hook_event_name, tool_name, fields]] of cases.entries()) {
+    const result = launch(target, harness, { hook_event_name, tool_name, session_id: `metadata-${i}`, cwd: target, ...fields }, store);
+    assert.deepEqual([result.status, result.stdout, result.stderr], [0, harnesses[harness].stdout, '']);
+  }
+  const raw = fs.readdirSync(store).map(name => fs.readFileSync(path.join(store, name), 'utf8')).join('');
+  assert.doesNotMatch(raw, /Private-Enrollment-Code|Private-Roster|Private-Group/);
+  const events = lines(store);
+  assert.equal(events.length, cases.length);
+  const summaries = summarize(events);
+  for (const [i, [, native, , , expected = {}]] of cases.entries()) {
+    const id = `metadata-${i}`;
+    const event = events.find(e => e.session === id), s = summaries.find(s => s.session === id);
+    for (const key of ['skill', 'subagent']) {
+      assert.equal(Object.hasOwn(event, key), Object.hasOwn(expected, key), `${id}.${key}`);
+      assert.equal(event[key], expected[key], `${id}.${key}`);
+    }
+    assert.deepEqual(s.skills, expected.skill ? [expected.skill] : [], id);
+    if (native === 'PermissionRequest') assert.equal(s.permissions, 1);
+  }
+  // A preview record previously allowed arbitrary tool arguments. Don't promote an unrelated tool's skill now.
+  assert.deepEqual(summarize([{ ...events[0], skill: privateArgs.skill }])[0].skills, []);
+});
+
 test('each harness spelling becomes the same event, and no content survives', () => {
   const cwd = checkoutFixture();
   const claude = core.normalize('claude', { hook_event_name: 'PostToolUse', session_id: 'abc-123', cwd, tool_name: 'Bash', tool_use_id: 'toolu_1', tool_input: { command: SECRET }, tool_response: { stdout: 'secret output' } });
@@ -502,6 +543,38 @@ test('a spawn completion matches one observed pane occupant, never a replacement
     [spawn(1), pi(602, 'session_start', 'replacement')], // Prospective start outside the lookback.
   ]) {
     for (const session of summary(...fixture).values()) assert.equal(Object.hasOwn(session, 'parent'), false, session.session);
+  }
+});
+
+test('spawn parents take precedence over reply dispatches and no kind of lineage can form a cycle', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const pane = { A: 'w1:p1', B: 'w1:p2', C: 'w1:p3', D: 'w1:p4' };
+  const session = (id, event, seconds) => ({ t: at(seconds), pane: pane[id], harness: 'claude', session: id, event });
+  const tool = (by, target, act, seconds) => ({ t: at(seconds), pane: pane[by], ...core.normalize('claude', {
+    hook_event_name: 'PostToolUse', session_id: by, tool_name: 'Bash', tool_input: { command: act === 'spawn'
+      ? `herdr agent start worker --kind claude --pane ${pane[target]}` : `herdr agent prompt ${pane[target]} "fixture"` },
+  }) });
+  const get = (occupants, ...tools) => {
+    const events = [
+      ...occupants.map((id, i) => session(id, 'session.start', 100 + i)),
+      ...tools,
+      ...occupants.map((id, i) => session(id, 'turn.end', 120 + i)),
+    ].sort((a, b) => Date.parse(a.t) - Date.parse(b.t));
+    const list = summarize(events);
+    return occupants.map(id => {
+      const s = list.find(s => s.session === id);
+      return [s.parent, s.parentFrom];
+    });
+  };
+  const absent = [undefined, undefined];
+  // A starts B and B replies to A during A's turn: the reply is not lineage.
+  assert.deepEqual(get(['A', 'B'], tool('A', 'B', 'spawn', 105), tool('B', 'A', 'dispatch', 106)), [absent, ['A', 'spawn']]);
+  assert.deepEqual(get(['A', 'B'], tool('A', 'B', 'dispatch', 105), tool('B', 'A', 'dispatch', 106)), [absent, absent]);
+  assert.deepEqual(get(['A', 'B', 'C'], tool('A', 'B', 'spawn', 105), tool('B', 'C', 'spawn', 106), tool('C', 'A', 'dispatch', 107)),
+    [absent, ['A', 'spawn'], ['B', 'spawn']]);
+  for (const act of ['spawn', 'dispatch']) {
+    assert.deepEqual(get(['A', 'B', 'C', 'D'], tool('A', 'B', act, 105), tool('B', 'C', act, 106), tool('C', 'A', act, 107), tool('A', 'D', act, 108)),
+      [absent, absent, absent, ['A', act]], `omit the ${act} cycle but keep its independent child edge`);
   }
 });
 
@@ -1197,6 +1270,59 @@ test('a non-Git Codex launcher is portable from descendants and refuses ambiguou
   const stillAmbiguous = cli(ROOT, ['pull', '--target', ambiguous]);
   assert.equal(stillAmbiguous.status, 0, stillAmbiguous.stderr);
   assert.deepEqual(install.probe(ambiguous, 'codex'), { ok: false, reason: 'expected one event, found 0' });
+});
+
+test('real pulls preserve Antigravity project handlers and matcher groups within the telemetry group', () => {
+  const target = projectFixture();
+  const file = path.join(target, '.agents/hooks.json');
+  const key = install.ANTIGRAVITY_NAME;
+  const hook = (command, timeout = 8) => ({ type: 'command', command, timeout });
+  const foreignBefore = hook('node project-before.cjs');
+  const foreignAfter = hook('node project-after.cjs');
+  const lookalike = hook(`f=../custom/telemetry/collect.cjs; if [ -f "$f" ]; then node "$f" antigravity; else printf '%s' '{}'; fi`);
+  const oldManaged = hook(`f=../runtime/telemetry/collect.cjs; if [ -f "$f" ]; then node "$f" antigravity; else printf '%s' '{}'; fi`, 5);
+  const sourceManaged = hook(install.hookCommand('antigravity', harnesses.antigravity, install.SOURCE_PATH), 5);
+  const installed = hook(install.hookCommand('antigravity', harnesses.antigravity, install.TELEMETRY_PATH), 5);
+  const beforeGroup = { matcher: '^run_command$', hooks: [lookalike] };
+  const afterGroup = { matcher: '^read_file$', hooks: [foreignAfter] };
+  const unmapped = { matcher: 'manage_task', hooks: [foreignBefore] };
+  const foreignNamespace = { Stop: [lookalike] };
+  writeJson(file, {
+    project: foreignNamespace,
+    [key]: {
+      Stop: [foreignBefore, oldManaged, lookalike, sourceManaged, foreignAfter],
+      PostToolUse: [beforeGroup, { matcher: '*', hooks: [foreignBefore, oldManaged, lookalike, sourceManaged] }, afterGroup],
+      PreToolUse: [unmapped],
+    },
+  });
+  const pull = () => cli(ROOT, ['pull', '--target', target]);
+  const first = pull();
+  assert.equal(first.status, 0, first.stderr);
+  const settings = readJson(file);
+  assert.deepEqual(settings.project, foreignNamespace);
+  assert.deepEqual(settings[key].Stop, [foreignBefore, installed, lookalike, foreignAfter]);
+  assert.deepEqual(settings[key].PostToolUse, [beforeGroup, { matcher: '*', hooks: [foreignBefore, installed, lookalike] }, afterGroup]);
+  assert.deepEqual(settings[key].PreToolUse, [unmapped]);
+  const before = fs.readFileSync(file, 'utf8');
+  const freeze = new Date('2001-01-01T00:00:00Z');
+  fs.utimesSync(file, freeze, freeze);
+  const second = pull();
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /Factory telemetry:.*already registered/);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(fs.statSync(file).mtimeMs, freeze.getTime(), 'repeated pull does not rewrite Antigravity settings');
+});
+
+test('pull preflight refuses an invalid Antigravity tool group without writing', () => {
+  const target = projectFixture(), file = path.join(target, '.agents/hooks.json');
+  const invalid = { [install.ANTIGRAVITY_NAME]: { PostToolUse: [{ type: 'command', command: 'keep this' }] } };
+  writeJson(file, invalid);
+  const result = cli(ROOT, ['pull', '--target', target]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /PostToolUse must use matcher groups/);
+  assert.deepEqual(readJson(file), invalid);
+  assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), false);
+  assert.equal(fs.existsSync(path.join(target, '.claude/settings.json')), false);
 });
 
 test('repeat pull with tracing preserves the native hook/extension order without rewriting settings', () => {

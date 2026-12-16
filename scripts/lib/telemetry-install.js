@@ -132,7 +132,7 @@ function ownsHook(hook, name, entry, target) {
   for (const dir of [SOURCE_PATH, TELEMETRY_PATH]) {
     if (hook.command === hookCommand(name, entry, dir, target)) return true;
     // Recognize only the exact old launchers for this harness, not other commands of a similar shape.
-    const root = name === 'claude' ? '"$CLAUDE_PROJECT_DIR"' : SOURCE_GIT_ROOT;
+    const root = entry.layout === 'config-dir' ? configRoot(entry) : name === 'claude' ? '"$CLAUDE_PROJECT_DIR"' : SOURCE_GIT_ROOT;
     if (hook.command === `f=${root}/${dir}/collect.cjs; if [ -f "$f" ]; then node "$f" ${name}; else ${noOp(entry)}; fi`) return true;
   }
   if (entry.layout !== 'installation') return false;
@@ -173,12 +173,28 @@ function mergeClaudeHooks(settings, name, entry, dir, target) {
   return { ...settings, hooks };
 }
 
-function mergeAntigravityHooks(settings, name, entry, dir) {
-  assertObject(settings[ANTIGRAVITY_NAME], `${entry.config} ${ANTIGRAVITY_NAME}`);
+function mergeAntigravityHooks(settings, name, entry, dir, target) {
+  const label = `${entry.config} ${ANTIGRAVITY_NAME}`;
+  assertObject(settings[ANTIGRAVITY_NAME], label);
+  const hooks = { ...settings[ANTIGRAVITY_NAME] };
   const handler = { type: 'command', command: hookCommand(name, entry, dir), timeout: HOOK_TIMEOUT };
-  const ours = {};
-  for (const event of Object.keys(entry.events)) ours[event] = ANTIGRAVITY_TOOL_EVENTS.includes(event) ? [{ matcher: '*', hooks: [handler] }] : [handler];
-  return { ...settings, [ANTIGRAVITY_NAME]: ours };
+  const owned = hook => ownsHook(hook, name, entry, target);
+  for (const event of new Set([...Object.keys(hooks), ...Object.keys(entry.events)])) {
+    const current = Object.hasOwn(hooks, event) ? hooks[event] : [];
+    const want = Object.hasOwn(entry.events, event);
+    if (!Array.isArray(current) || current.some(value => !value || typeof value !== 'object' || Array.isArray(value))) {
+      throw new Error(`${label}.${event} must be an array of hook objects`);
+    }
+    let merged;
+    if (ANTIGRAVITY_TOOL_EVENTS.includes(event)) {
+      if (current.some(group => !Array.isArray(group.hooks))) throw new Error(`${label}.${event} must use matcher groups with hooks arrays`);
+      merged = mergeOwnedHookGroups(current, owned, want ? { matcher: '*', hooks: [handler] } : undefined);
+    } else {
+      merged = want ? mergeOwnedEntries(current, owned, handler) : current.filter(hook => !owned(hook));
+    }
+    if (!merged.length && current.length) delete hooks[event]; else hooks[event] = merged;
+  }
+  return { ...settings, [ANTIGRAVITY_NAME]: hooks };
 }
 
 function mergePiExtension(settings, name, entry, dir) {

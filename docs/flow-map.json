@@ -1257,13 +1257,13 @@
       "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
       "steps": [
         [
-          "Preflight registry paths and settings for file/directory collisions, then merge hooks in place; install Codex launchers that travel with the checkout",
+          "Preflight registry paths and settings, merge only owned launchers in place, and install Codex hooks that travel with the checkout",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
         ],
         [
-          "Normalize native events to metadata; classify allowlisted shell calls and literal targets, and use explicit native tool outcomes without reading result text",
+          "Normalize native events to metadata; read only allowlisted tool arguments from native envelopes and use explicit outcomes without reading result text",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1281,7 +1281,7 @@
           ""
         ],
         [
-          "Read the exact time window, total activity across resumes, and infer lineage only from unique spawn matches or unambiguous observed dispatch windows",
+          "Read the exact time window, total activity across resumes, and infer acyclic lineage with unique spawn matches ahead of dispatch",
           "det",
           "runtime/telemetry/read.cjs",
           ""
