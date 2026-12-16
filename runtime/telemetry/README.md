@@ -6,9 +6,9 @@ It records gaps between turns and prompts, commits, pushes, pull requests and te
 
 ## What is stored
 
-One line per event in `~/.local/state/agent-brain/telemetry/events-YYYY-MM-DD.jsonl` (set `AGENT_BRAIN_TELEMETRY_DIR` to move it). The recorder creates the directory and files with modes `0700` and `0600` and verifies ownership, type and permissions before using them. It skips unsafe paths, including a symlink at the store directory or day file, without changing them or failing the hook. Use a directory you own on a filesystem with POSIX permissions. There is no queue, lock or background process: each event is one short append.
+One line per event in `~/.local/state/agent-brain/telemetry/events-YYYY-MM-DD.jsonl` (set `AGENT_BRAIN_TELEMETRY_DIR` to move it). The recorder creates the directory and files with modes `0700` and `0600` and verifies ownership, type and permissions before using them. It skips unsafe paths, including a symlink at the store directory or day file, without changing them or failing the hook. Use a directory you own on a filesystem with POSIX permissions. There is no queue, lock or background process: each event is one short append. Daily files remain until removed; the reader's lookback does not delete them.
 
-Metadata only. An event holds the event kind, harness, session id, model, tool name, skill name, tool outcome (when known), and where it happened: checkout, project, branch, Herdr pane, tab and workspace. It never holds a prompt, a command, a tool's input or output, or a file's content. Oversized hook payloads (above the collector's roughly four-million-character input limit) may be dropped, so event totals can undercount. A prompt is stored as its length. Simple shell commands are reduced to act kinds (`test`, `commit`, `push`, `pr.create`, `pr.merge`, `spawn`, `dispatch`). Only an unambiguous literal destination argument to a recognized launch or dispatch is kept. The classifier skips complex shell structure it cannot interpret safely; these acts are not an exhaustive command history.
+Metadata only. An event holds the event kind, harness, session id, model, tool name, skill name, tool outcome (when known), and where it happened: checkout, project, branch, Herdr pane, tab and workspace. It never holds a prompt, a command, a tool's input or output, or a file's content. Oversized hook payloads (above the collector's roughly four-million-character input limit) may be dropped, so event totals can undercount. A prompt is stored as its length. Only recognized native shell tool calls and their command fields are reduced to act kinds (`test`, `commit`, `push`, `pr.create`, `pr.merge`, `spawn`, `dispatch`). A command-looking field in another tool or a permission request is not a shell act. Only an unambiguous literal destination argument to a recognized launch or dispatch is kept. The classifier skips complex shell structure it cannot interpret safely; these acts are not an exhaustive command history.
 
 Set `AGENT_BRAIN_TELEMETRY=off` in the environment to record nothing.
 
@@ -26,7 +26,7 @@ Set `AGENT_BRAIN_TELEMETRY=off` in the environment to record nothing.
 
 ## Harnesses
 
-`harnesses.json` defines each harness's settings file, hook format, native event mapping and tool-outcome signal. An event the entry does not map is dropped. Claude Code reports success and failure with separate native hooks, and Pi supplies an `isError` boolean. Codex 0.172.0's Bash hook exposes [output text, not a structured outcome](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/tools/context.rs#L506-L513). There is no verified outcome signal for the Antigravity adapter. Codex and Antigravity record tool calls without `ok`; neither the absence of an error nor words in tool output count as success or failure.
+`harnesses.json` defines each harness's settings file, hook format, native event mapping, shell tool/argument allowlist, and tool-outcome signal. An event the entry does not map is dropped. Claude Code reports success and failure with separate native hooks, and Pi supplies an `isError` boolean. Codex 0.172.0's Bash hook exposes [output text, not a structured outcome](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/tools/context.rs#L506-L513). There is no verified outcome signal for the Antigravity adapter. Codex and Antigravity record tool calls without `ok`; neither the absence of an error nor words in tool output count as success or failure.
 
 | Harness | Registered in | Not recorded by this adapter |
 |---|---|---|
@@ -37,6 +37,8 @@ Set `AGENT_BRAIN_TELEMETRY=off` in the environment to record nothing.
 
 The Codex adapter maps `SubagentStart`, `SubagentStop`, `PostCompact` (not `PreCompact`), and `SessionEnd` using the [0.172.0 hook schemas](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/schema.rs). `SessionEnd` uses the native [three-second maximum](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/events/session_end.rs). Native-shaped fixtures exercise the launchers and summaries; a real Codex session only emits these hooks if its version supports them, discovers the config, and a person trusts the hooks.
 
+Shell classification reads `command` from Claude Code's `Bash` or command-mode `Monitor`, [Codex's native `Bash` hook](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/tests/suite/hooks.rs#L5546-L5551), and Pi's `bash`. For Antigravity it reads `CommandLine` from `run_command`.
+
 A reader gets no zero for what a harness cannot report: the field is absent.
 
 ## Registering
@@ -46,7 +48,7 @@ A reader gets no zero for what a harness cannot report: the field is absent.
 ```bash
 agent-brain onboard                      # every known harness
 agent-brain onboard codex                # one
-agent-brain onboard codex --check        # events real Codex sessions sent from this project in the last 7 days
+agent-brain onboard codex --check        # events real Codex sessions sent from this checkout in the last 7 days
 # Run this from the brain source checkout, not from a project:
 agent-brain onboard newcli --like codex --config .newcli/hooks.json --label "New CLI"
 ```
@@ -55,7 +57,7 @@ The probe runs the registered hook once by hand with a sample tool call and a th
 
 Installed Codex launchers in Git repositories embed only the install position relative to the worktree root. From the hook process's session directory they resolve that position in the current worktree, without falling back to a different install. A sibling worktree or clone with the same tracked settings and collector at the same relative position needs no re-pull. This requires Git on the hook's PATH and assumes Codex discovers and trusts the config in that checkout. Source launchers use the authoring checkout's Git root directly.
 
-A non-Git launcher collects only when there is exactly one ancestor config bearing its generated marker. Multiple marked ancestors, no marked config, or a missing collector result in a quiet no-op and a failed onboarding probe, not a guess at the nearest runtime. Rerun `pull` to migrate a previously path-bound launcher, change the install position within a checkout, or switch between Git and non-Git layouts. `--check` scopes nested and non-Git targets by session working directory; it is not proof that Codex discovers a particular config layer.
+A non-Git launcher collects only when there is exactly one ancestor config bearing its generated marker. Multiple marked ancestors, no marked config, or a missing collector result in a quiet no-op and a failed onboarding probe, not a guess at the nearest runtime. Rerun `pull` to migrate a previously path-bound launcher, change the install position within a checkout, or switch between Git and non-Git layouts. `--check --target <dir>` counts delivery in that checkout, not the main checkout or its siblings. For nested and non-Git targets it also scopes by session working directory. An event under a nested target does not identify the config layer that emitted it.
 
 Onboarding preflights all selected settings files before changing any. `--like` only runs in the brain source checkout and adds a harness that uses a known hook shape (Claude Code's and Codex's `hooks.<Event>` groups, or Antigravity's named hooks). The config must be a dedicated native settings file, not an installer-reserved path or managed file such as `.agent-brain/install-state.json` or `models.json`. The installer checks the file and its directory prefixes against managed files and other settings paths, including for hand-edited definitions. Onboarding validates the settings file before writing either it or the registry. Commit the source definition and distribute it with `agent-brain pull`, which installs the registry and registers its hooks together. A project's ordinary `onboard` uses the registry from its last pull; it never edits that registry. A harness with a different hook mechanism needs its own adapter here, as Pi has.
 
@@ -66,7 +68,7 @@ const { load, summarize } = require('./read.cjs');
 const sessions = summarize(load({ days: 7 }));
 ```
 
-Summaries include attribution where known and counts for the events the harness can observe. `prompts` includes automated and ambiguous inputs (or the Antigravity proxy); `promptGapMs` sums turn-end-to-next-prompt gaps regardless of source. The adapters do not establish whether an input came from a person, so there are no human-prompt or human-wait totals. `blockedMs` sums gaps from permission requests to the next non-permission, non-notification event. Open intervals are not counted. `toolFails` counts failed tool calls; `testFails` counts those classified as test runs, not individual test cases or shell exit statuses. Each failure total is absent when the harness lacks outcome coverage or a relevant tool event has no outcome. Subagent, permission, compaction and failed-turn counts, `blockedMs`, and `ended` are also absent when the source events aren't available; a supported count with no matching event is zero.
+Summaries include attribution where known and counts for the events the harness can observe. `prompts` includes automated and ambiguous inputs (or the Antigravity proxy); `promptGapMs` sums turn-end-to-next-prompt gaps regardless of source. The adapters do not establish whether an input came from a person, so there are no human-prompt or human-wait totals. `blockedMs` sums gaps from permission requests to the next non-permission, non-notification event. Open intervals are not counted. `toolFails` counts failed tool calls; `testFails` counts those classified as test runs, not individual test cases or shell exit statuses. Each failure total is absent when the harness lacks outcome coverage or a relevant tool event has no outcome. Subagent, permission, compaction and failed-turn counts, `blockedMs`, and `ended` are absent when their source events aren't available; a supported count with no matching event is zero. Reopening the same session ID clears `ended` without resetting earlier activity counts.
 
 ## Files
 

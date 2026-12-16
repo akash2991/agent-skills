@@ -11,6 +11,7 @@
       "config": ".claude/settings.json",
       "layout": "claude-project",
       "stdout": "",
+      "shell": { "tools": ["Bash", "Monitor"], "name": "tool_name", "input": "tool_input", "argument": "command" },
       "toolOutcome": "event",
       "events": {
         "SessionStart": "session.start",
@@ -36,6 +37,7 @@
       "stdout": "{}",
       "sessionCwd": "process",
       "sessionEndTimeout": 3,
+      "shell": { "tools": ["Bash"], "name": "tool_name", "input": "tool_input", "argument": "command" },
       "toolOutcome": "unknown",
       "events": {
         "SessionStart": "session.start",
@@ -59,6 +61,7 @@
       "config": ".agents/hooks.json",
       "layout": "config-dir",
       "stdout": "{}",
+      "shell": { "tools": ["run_command"], "name": "toolCall.name", "input": "toolCall.args", "argument": "CommandLine" },
       "toolOutcome": "unknown",
       "events": {
         "SessionStart": "session.start",
@@ -75,6 +78,7 @@
       "label": "Pi",
       "format": "pi-extension",
       "config": ".pi/settings.json",
+      "shell": { "tools": ["bash"], "name": "toolName", "input": "input", "argument": "command" },
       "toolOutcome": "isError",
       "promptSource": "pi-input",
       "events": {

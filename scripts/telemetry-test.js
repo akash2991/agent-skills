@@ -100,13 +100,64 @@ test('shell arguments never turn prompts, comments, or unrelated options into ac
   assert.deepEqual({ acts, targets }, cases[0][1]);
 });
 
+test('only known native shell tools and their own command fields can report acts or destinations', () => {
+  const command = 'npm test; herdr agent prompt sample-destination "fixture"';
+  const standard = (tool_name, tool_input) => ({ hook_event_name: 'PostToolUse', tool_name, tool_input });
+  const agy = (name, args) => ({ hookEventName: 'PostToolUse', toolCall: { name, args } });
+  const pi = (toolName, input) => ({ event: 'tool_execution_end', toolName, input, isError: false });
+  // Codex's native hook names exec_command `Bash`; its model-facing name is not a hook tool alias.
+  const cases = [
+    ['claude', standard, 'Bash', 'command', 'Write'],
+    ['claude', standard, 'Monitor', 'command', 'WebFetch'],
+    ['codex', standard, 'Bash', 'command', 'mcp__runbooks__add_example'],
+    ['antigravity', agy, 'run_command', 'CommandLine', 'manage_task'],
+    ['pi', pi, 'bash', 'command', 'edit'],
+  ];
+  const noActs = (harness, payload) => {
+    const event = core.normalize(harness, payload);
+    assert.equal(event.event, payload.hook_event_name === 'PermissionRequest' ? 'permission' : 'tool');
+    assert.equal(Object.hasOwn(event, 'acts'), false, `${harness}: ${JSON.stringify(payload)}`);
+    assert.equal(Object.hasOwn(event, 'targets'), false, harness);
+    assert.doesNotMatch(JSON.stringify(event), /sample-destination/);
+  };
+  for (const [harness, payload, tool, key, unrelated] of cases) {
+    const args = { [key]: command };
+    const shell = core.normalize(harness, payload(tool, args));
+    assert.deepEqual([shell.acts, shell.targets], [['test', 'dispatch'], ['sample-destination']], `${harness}: ${tool}`);
+    noActs(harness, payload(unrelated, args));
+    noActs(harness, payload(tool, { [key === 'command' ? 'CommandLine' : 'command']: command, cmd: command }));
+    noActs(harness, payload(tool, { [key]: { command } }));
+  }
+  for (const name of ['exec_command', 'shell']) noActs('codex', standard(name, { command }));
+  noActs('codex', { ...standard('Bash'), toolCall: { name: 'mcp__runbooks__add_example', args: { command } } });
+  noActs('pi', { ...pi('bash'), tool_input: { command } });
+  noActs('antigravity', { ...agy('run_command'), tool_input: { CommandLine: command } });
+  noActs('claude', standard('Monitor', { ws: { url: 'wss://example.invalid/' }, command }));
+  noActs('claude', { ...standard('Bash', { command }), hook_event_name: 'PermissionRequest' });
+});
+
+test('a Codex runbook example cannot put a destination in the store or fabricate lineage', () => {
+  const target = projectFixture(), store = tmpDir('non-shell-tool');
+  install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT, only: 'codex' }));
+  const result = launch(target, 'codex', {
+    hook_event_name: 'PostToolUse', session_id: 'runbook', cwd: target,
+    tool_name: 'mcp__runbooks__add_example', tool_input: { command: 'herdr agent prompt sample-destination "example"' },
+  }, store);
+  assert.deepEqual([result.status, result.stdout, result.stderr], [0, '{}', '']);
+  const [example] = lines(store);
+  assert.equal(example.tool, 'mcp__runbooks__add_example');
+  assert.doesNotMatch(JSON.stringify(example), /sample-destination/);
+  const events = [{ t: example.t, harness: 'pi', event: 'session.start', session: 'child', pane: 'sample-destination' }, example];
+  assert.equal(Object.hasOwn(summarize(events).find(s => s.session === 'child'), 'parent'), false);
+});
+
 test('each harness spelling becomes the same event, and no content survives', () => {
   const cwd = checkoutFixture();
   const claude = core.normalize('claude', { hook_event_name: 'PostToolUse', session_id: 'abc-123', cwd, tool_name: 'Bash', tool_use_id: 'toolu_1', tool_input: { command: SECRET }, tool_response: { stdout: 'secret output' } });
   assert.deepEqual(claude, { v: 1, event: 'tool', harness: 'claude', session: 'abc-123', cwd, tool: 'Bash', toolId: 'toolu_1', acts: ['test'], ok: true });
-  const codex = { hook_event_name: 'PostToolUse', session_id: 'abc-123', turn_id: 't-1', cwd, model: 'gpt-6-astra', tool_name: 'shell', tool_input: { command: SECRET } };
+  const codex = { hook_event_name: 'PostToolUse', session_id: 'abc-123', turn_id: 't-1', cwd, model: 'gpt-6-astra', tool_name: 'Bash', tool_input: { command: SECRET } };
   for (const tool_response of [undefined, 'secret output', 'exit status 1', 'Output: all tests passed']) {
-    assert.deepEqual(core.normalize('codex', { ...codex, tool_response }), { v: 1, event: 'tool', harness: 'codex', session: 'abc-123', turn: 't-1', model: 'gpt-6-astra', cwd, tool: 'shell', acts: ['test'] });
+    assert.deepEqual(core.normalize('codex', { ...codex, tool_response }), { v: 1, event: 'tool', harness: 'codex', session: 'abc-123', turn: 't-1', model: 'gpt-6-astra', cwd, tool: 'Bash', acts: ['test'] });
   }
   const agy = core.normalize('antigravity', { hookEventName: 'PostToolUse', conversationId: 'abc-123', cwd, modelName: 'auto', lastUserInput: 'a private prompt', error: 'exit status 1', toolCall: { id: 'toolu_1', name: 'run_command', args: { CommandLine: SECRET } } });
   assert.deepEqual(agy, { v: 1, event: 'tool', harness: 'antigravity', session: 'abc-123', model: 'auto', cwd, tool: 'run_command', toolId: 'toolu_1', acts: ['test'] });
@@ -379,6 +430,20 @@ test('a session summary counts what happened, times the waits, and leaves out wh
   // compaction event, so those are absent, not zero.
   assert.deepEqual({ prompts: c.prompts, turns: c.turns, promptGapMs: c.promptGapMs, parent: c.parent, parentFrom: c.parentFrom }, { prompts: 2, turns: 1, promptGapMs: 10_000, parent: 'parent', parentFrom: 'spawn' });
   for (const key of ['permissions', 'blockedMs', 'subagents', 'compactions', 'failedTurns', 'ended']) assert.equal(Object.hasOwn(c, key), false, key);
+});
+
+test('a resumed Pi session reopens, keeps earlier counts, and can end again', () => {
+  const timeline = [
+    ['session_start', {}], ['input', { text: 'first' }],
+    ['tool_execution_end', { toolName: 'bash', input: { command: 'npm test' }, isError: true }],
+    ['agent_end', {}], ['session_shutdown', {}], ['session_start', { reason: 'resume' }],
+    ['input', { text: 'resume work' }], ['session_shutdown', {}],
+  ].map(([event, input], index) => ({ t: new Date(index * 1000).toISOString(), ...core.normalize('pi', { event, sessionId: 'saved-id', ...input }) }));
+  assert.equal(summarize(timeline.slice(0, 5))[0].ended, true);
+  const [reopened] = summarize(timeline.slice(0, 7));
+  assert.deepEqual([reopened.ended, reopened.prompts, reopened.turns, reopened.tools, reopened.testFails, reopened.promptGapMs], [false, 2, 1, 1, 1, 0]);
+  const [ended] = summarize(timeline);
+  assert.deepEqual([ended.ended, ended.prompts, ended.tools], [true, 2, 1]);
 });
 
 test('summary distinguishes an observable zero from absent or incomplete coverage', () => {
@@ -746,7 +811,8 @@ test('Codex keeps a tool’s cwd as context, not session attribution or delivery
   gitAt(b, 'symbolic-ref', 'HEAD', 'refs/heads/FAC-987-other');
   install.applyTelemetry(install.planTelemetry(a, { sourceRoot: ROOT, only: 'codex' }));
   for (const [hook_event_name, cwd] of [['SessionStart', a], ['PostToolUse', b], ['SessionEnd', a]]) {
-    const result = launch(a, 'codex', { hook_event_name, session_id: 'from-a', cwd, tool_input: { command: 'npm test' } }, store);
+    const shell = hook_event_name === 'PostToolUse' ? { tool_name: 'Bash', tool_input: { command: 'npm test' } } : {};
+    const result = launch(a, 'codex', { hook_event_name, session_id: 'from-a', cwd, ...shell }, store);
     assert.deepEqual([result.status, result.stdout, result.stderr], [0, '{}', '']);
   }
   const events = lines(store);
@@ -801,6 +867,11 @@ test('the same committed Codex hooks run from a real sibling worktree and clone 
   assert.equal(lines(store).length, 0);
   start(nested, nested, 'original-nested');
   assert.equal(lines(store).length, 1);
+  const check = (target, harness = 'codex', dir = store) => cli(ROOT, ['onboard', harness, '--check', '--target', target], { AGENT_BRAIN_TELEMETRY_DIR: dir });
+  assert.match(check(root).stdout, /^codex: 1 events from 1 sessions/);
+  const silent = check(sibling);
+  assert.equal(silent.status, 1, 'the main checkout does not prove sibling delivery');
+  assert.match(silent.stdout, /no event from a real session/);
   fs.writeFileSync(path.join(nested, install.TELEMETRY_PATH, 'collect.cjs'), 'throw new Error("ORIGINAL_NESTED");\n');
   for (const checkout of [sibling, clone]) {
     const label = path.basename(checkout), pkgCwd = path.join(checkout, pkg);
@@ -814,6 +885,26 @@ test('the same committed Codex hooks run from a real sibling worktree and clone 
   assert.deepEqual(lines(store).map(event => [event.session, event.root]), [
     ['original-nested', root], ['sibling-root', sibling], ['sibling-nested', sibling], ['clone-root', clone], ['clone-nested', clone],
   ]);
+  const [mainDelivery, siblingDelivery] = [check(root), check(sibling)];
+  assert.deepEqual([mainDelivery.status, siblingDelivery.status], [0, 0]);
+  assert.match(mainDelivery.stdout, /^codex: 1 events from 1 sessions/);
+  assert.match(siblingDelivery.stdout, /^codex: 2 events from 2 sessions/);
+  const nestedDelivery = check(nested);
+  assert.equal(nestedDelivery.status, 0);
+  assert.match(nestedDelivery.stdout, /^codex: 1 events from 1 sessions/);
+
+  const piStore = tmpDir('pi-worktree-check');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: piStore };
+  assert.ok(core.record('pi', { event: 'session_start', sessionId: 'from-main', cwd: root }, { env }));
+  assert.equal(check(root, 'pi', piStore).status, 0);
+  assert.equal(check(sibling, 'pi', piStore).status, 1);
+  assert.ok(core.record('pi', { event: 'session_start', sessionId: 'from-sibling', cwd: sibling }, { env }));
+  assert.deepEqual(lines(piStore).map(event => [event.root, event.project]), [[root, root], [sibling, root]]);
+  for (const target of [root, sibling]) {
+    const own = check(target, 'pi', piStore);
+    assert.equal(own.status, 0, own.stderr);
+    assert.match(own.stdout, /^pi: 1 events from 1 sessions/);
+  }
 });
 
 test('a non-Git Codex launcher is portable from descendants and refuses ambiguous installs', () => {

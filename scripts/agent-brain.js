@@ -94,12 +94,12 @@ function onboard(opts) {
   if (opts.check) {
     const { load } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'read.cjs'));
     const { checkout, sessionLocation } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'core.cjs'));
-    const { root, project } = checkout(target);
+    const { root } = checkout(target);
     const events = load({ days: 7 }).filter(event => {
       const location = sessionLocation(event, registry.harnesses[event.harness]);
-      if (!location) return false;
-      if (project && target === root) return location.project === project;
-      // Nested and non-Git installations are scoped by session cwd, never by a Codex tool's cwd.
+      if (!location || (root && location.root !== root)) return false;
+      if (target === root) return true;
+      // Nested and non-Git targets also need a session cwd below the target, never a Codex tool's cwd.
       return typeof location.cwd === 'string' && path.isAbsolute(location.cwd) && isWithin(target, location.cwd);
     });
     let silent = 0;

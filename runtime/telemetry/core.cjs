@@ -241,9 +241,9 @@ function tabLabel(env, run = execFileSync) {
 function sessionLocation(event, entry) {
   if (entry?.sessionCwd === 'process' || REGISTRY.harnesses[event.harness]?.sessionCwd === 'process') {
     if (typeof event.sessionCwd !== 'string' || !path.isAbsolute(event.sessionCwd)) return null;
-    return { cwd: event.sessionCwd, project: event.project };
+    return { cwd: event.sessionCwd, root: event.root };
   }
-  return { cwd: event.cwd, project: event.project };
+  return { cwd: event.cwd, root: event.root };
 }
 
 function derive(event, { env = process.env, run } = {}) {
@@ -267,6 +267,18 @@ function derive(event, { env = process.env, run } = {}) {
     if (named) { out.persona = named[1]; out.personaFrom = 'tab'; }
   }
   return out;
+}
+
+// Read the name and input from the same native envelope. A field called `command` in an unrelated tool is data,
+// not evidence of a shell call; generic metadata aliases are not a fallback for shell classification.
+function shellCommand(payload, shell) {
+  if (!Array.isArray(shell?.tools)) return undefined;
+  const tool = pick(payload, [shell.name]);
+  if (!shell.tools.includes(tool)) return undefined;
+  const args = pick(payload, [shell.input]);
+  if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, shell.argument)) return undefined;
+  if (tool === 'Monitor' && Object.hasOwn(args, 'ws')) return undefined; // Claude's alternative WebSocket mode is not shell input.
+  return args[shell.argument];
 }
 
 // A native payload, in any registered harness's spelling, as one event. Returns null for an event the harness's
@@ -298,11 +310,11 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
     set('toolId', pick(payload, ['tool_use_id', 'toolCallId', 'toolCall.id']), ID);
     const input = pick(payload, ['tool_input', 'toolInput', 'input', 'toolCall.args']);
     if (input && typeof input === 'object') {
-      Object.assign(event, classify(pick(input, ['command', 'CommandLine', 'cmd'])));
       set('skill', pick(input, ['skill']), NAME);
       set('subagent', pick(input, ['subagent_type', 'agent_type']), NAME);
     }
     if (kind !== 'permission') {
+      Object.assign(event, classify(shellCommand(payload, entry.shell)));
       event.event = 'tool';
       // Claude distinguishes the two native events; Pi supplies a boolean tool result. In other formats a
       // post-tool notification alone does not say whether the tool succeeded. Never inspect output text.

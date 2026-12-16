@@ -1263,7 +1263,7 @@
           ""
         ],
         [
-          "Normalize native events to metadata; classify simple shell acts and literal destinations, and record outcomes only from verified native signals",
+          "Normalize native events to metadata; classify acts and literal targets only from allowlisted native shell tools and arguments, and use only verified outcome signals",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1281,13 +1281,13 @@
           ""
         ],
         [
-          "Summarize observed activity and prompt gaps without inferring who submitted the input or reporting unobservable metrics",
+          "Summarize activity and prompt gaps; reopen resumed sessions without losing counts, and omit metrics the adapter cannot observe",
           "det",
           "runtime/telemetry/read.cjs",
           ""
         ],
         [
-          "Onboard: preflight all selected settings before writing, register and probe hooks, and report coverage; author new definitions only in the brain source",
+          "Onboard: preflight settings, register and probe hooks, report coverage, and check delivery in the target checkout; author definitions only in the brain source",
           "det",
           "scripts/agent-brain.js",
           ""

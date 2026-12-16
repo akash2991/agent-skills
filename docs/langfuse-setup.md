@@ -4,7 +4,7 @@
 
 **Do not roll out before the final review gate.** The earlier automatic Bash rewrite broke narrow native allow rules. It has been replaced with explicit actor/context/launch helpers: ordinary commands are unchanged and no permission override is installed. A fresh native Claude 2.1.310 control/traced comparison passed the narrow `Bash(printf *)` rule with zero denials. See the [explicit protocol and reliability limits](../runtime/langfuse/README.md#reliability-limits).
 
-This observes Pi/Claude development sessions, not the consuming application's AI calls. Ordinary brain pulls install resources but do not enable telemetry. The complete policy/protocol lives in [the runtime README](../runtime/langfuse/README.md).
+Langfuse tracing observes Pi/Claude development sessions, not the consuming application's AI calls. An ordinary brain pull does not opt into Langfuse export. It does register four [factory telemetry adapters](../runtime/telemetry/README.md); subsequent hook events record local session metadata, not Langfuse traces. The factory telemetry guide gives the store path and `AGENT_BRAIN_TELEMETRY=off`. The complete Langfuse policy and protocol live in [the Langfuse runtime README](../runtime/langfuse/README.md).
 
 ## Install a reviewed revision
 

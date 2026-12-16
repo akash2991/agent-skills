@@ -78,7 +78,10 @@ function summarize(events) {
     if (event.event === 'permission' && s.permissions !== undefined) { s.permissions += 1; if (s.blockedSince === null) s.blockedSince = at; }
     if (event.event === 'compact' && s.compactions !== undefined) s.compactions += 1;
     if (event.event === 'subagent.start' && s.subagents !== undefined) s.subagents += 1;
-    if (event.event === 'session.end' && s.ended !== undefined) { s.ended = true; s.idleSince = null; }
+    if (s.ended !== undefined) {
+      if (event.event === 'session.start') s.ended = false; // Resume or reload keeps the previous activity totals.
+      if (event.event === 'session.end') { s.ended = true; s.idleSince = null; }
+    }
     if (event.event === 'tool' && s.tools !== undefined) {
       s.tools += 1;
       if (typeof event.ok !== 'boolean') delete s.toolFails;
