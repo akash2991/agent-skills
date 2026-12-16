@@ -130,6 +130,24 @@ function dueEntries(artifacts, changed) {
     .filter(a => a.changed.length);
 }
 
+// Skipped mappings may become eligible without a matching source diff (e.g. removing src/vendor).
+// A repaired artifact carried solely by this queue remains due until its replacement publication lands.
+function scheduledEntries(root, state, config, base, head) {
+  const changed = changedFiles([base, head], root);
+  const ordinary = new Map(dueEntries(config.artifacts, changed).map(d => [d.path, d]));
+  const retries = new Map((state.pending || []).filter(p => !p.resolvedBy ||
+    tryGit(['merge-base', '--is-ancestor', p.resolvedBy, head], root) === null).map(p => [p.path, p]));
+  return config.artifacts.flatMap(entry => {
+    const due = ordinary.get(entry.path), retry = retries.get(entry.path);
+    if (retry) return [{ ...entry, changed: due?.changed || [], retry }];
+    return due ? [due] : [];
+  });
+}
+
+function skipDetails(skipped) {
+  return skipped.length ? `; skipped ${skipped.map(s => `${s.path}: ${s.reason} ${s.file}`).join('; ')}` : '';
+}
+
 function ownedPaths(artifacts) {
   return new Set(artifacts.flatMap(a => [a.path, ...(a.outputs || [])]));
 }
@@ -259,7 +277,7 @@ function pushedHead(root, branch) {
 
 function attemptedTip(state, head) {
   if (state.synced === head || state.attempted === head) {
-    return `${head.slice(0, 7)} already synced or attempted${state.error ? `; last error: ${state.error}` : ''}`;
+    return `${head.slice(0, 7)} already synced or attempted${state.error ? `; last error: ${state.error}` : ''}${skipDetails((state.pending || []).filter(s => !s.resolvedBy))}`;
   }
 }
 
@@ -285,7 +303,7 @@ function plan(cwd, env = process.env, expected = {}) {
   if (attempted) return { skip: attempted };
   const base = baselineFor(root, state, head);
   if (!base) return { skip: `no base to compare ${branch} with` };
-  const due = dueEntries(config.artifacts, changedFiles([base, head], root));
+  const due = scheduledEntries(root, state, config, base, head);
   return { root, branch, base, head, dir, due, config };
 }
 
@@ -310,7 +328,7 @@ function tryHook(cwd, env, launch, expected) {
     if (p.branch !== first.branch || p.head !== first.head) return { message: 'the checkout moved during hook planning' };
     if (!p.due.length) {
       const state = readState(p.dir, p.branch);
-      writeState(p.dir, p.branch, { synced: p.head, ...(settled(p.root, state, p.head) ? { baseline: p.head } : {}) });
+      writeState(p.dir, p.branch, { synced: p.head, pending: [], ...(settled(p.root, state, p.head) ? { baseline: p.head } : {}) });
       return { message: 'no artifact is due' };
     }
     writeState(p.dir, p.branch, { attempted: p.head, error: null });
@@ -364,7 +382,8 @@ function prompt({ head, manifest, harness }) {
   return [
     `Read the entire inspection manifest ${manifest} in this worktree, in pages through EOF if necessary. It describes your scope at ${head}.`,
     'For each artifact path, read every present source and account for every removed source. A null since means inspect the full mapping (globs), including claims no longer supported by any source. Otherwise inspect all mapped changes since that revision.',
-    ...(harness === 'claude' ? [`For incremental scopes use git diff <since> ${head} -- <source> for each changed source, including removals.`] : []),
+    ...(harness === 'claude' ? [`For incremental scopes use git diff <since> ${head} --ignore-submodules=none -- <source> for each changed source, including removals.`] : []),
+    'For gitlinks inspect only the listed superproject pointer (file and commit oid); do not read or make claims about submodule contents.',
     'Update each artifact so it is accurate for the inspected code.',
     'Edit only the listed artifact files. Do not edit the manifest, code, tests, config, or any other file. Do not commit, push, or run builds: the caller does that.',
     'If an artifact is already accurate, leave it unchanged. Keep each artifact\'s existing structure and voice; follow the repository\'s AGENTS.md and documentation conventions.',
@@ -433,7 +452,7 @@ function commitMessage({ due, head, branch, tree, touched, ticket, sync }) {
 }
 
 function prBody({ branch, base, head, due, ticket }) {
-  const details = due.map(d => `- \`${d.path}\`: sources changed: ${d.changed.map(f => `\`${f}\``).join(', ')}`).join('\n');
+  const details = due.map(d => `- \`${d.path}\`: ${d.retry ? 'full inspection after a skipped mapping' : `sources changed: ${d.changed.map(f => `\`${f}\``).join(', ')}`}`).join('\n');
   return [
     ...(ticket ? [`Ticket: ${ticket}`] : []),
     'Blast-radius: low — only artifact files mapped in models.json change; no code, config, or tests (documentation W12).',
@@ -464,32 +483,57 @@ function treeLinks(root, ref, tracked) {
   for (const row of gitRecords(root, ['ls-tree', '-r', '-z', ref])) {
     const file = row.slice(row.indexOf('\t') + 1);
     tracked?.add(file);
-    if (row.startsWith('120000 ')) links.push(file);
+    const [mode, , oid] = row.split('\t', 1)[0].split(' ');
+    if (mode === '120000' || mode === '160000') links.push({ mode, file, oid });
   }
   return links;
 }
 
 // A link may itself match a glob or stand in for a directory above a match (Git never lists its children).
 // Match directory prefixes too. Once ** can cross a slash it can hide an arbitrary subtree.
-function possibleSourceLink(globs) {
-  const prefixes = new Set();
-  for (const glob of globs) {
-    const star = glob.indexOf('**');
-    const end = star < 0 ? glob : glob.slice(0, star + 2);
-    prefixes.add(end);
-    for (let i = 0; i < end.length; i++) if (end[i] === '/') prefixes.add(end.slice(0, i));
-  }
-  const patterns = [...prefixes].map(globToRegExp);
+function possibleSourceLink(glob) {
+  const star = glob.indexOf('**');
+  const end = star < 0 ? glob : glob.slice(0, star + 2);
+  const prefixes = [end];
+  for (let i = 0; i < end.length; i++) if (end[i] === '/') prefixes.push(end.slice(0, i));
+  const patterns = prefixes.map(globToRegExp);
   return file => patterns.some(re => re.test(file));
+}
+
+// A glob that matches a gitlink selects the superproject pointer, not files in the submodule.
+// Check each glob separately: selecting the pointer cannot satisfy another glob requesting its children.
+function linkPolicy(globs) {
+  const rules = globs.map(g => ({ direct: globToRegExp(g), possible: possibleSourceLink(g) }));
+  return {
+    relevant: file => rules.some(r => r.possible(file)),
+    reason: ({ mode, file }) => {
+      if (!rules.some(r => r.possible(file) && (mode !== '160000' || !r.direct.test(file)))) return null;
+      return mode === '160000' ? 'unsupported gitlink descendants' : 'unsupported source symlink';
+    },
+  };
+}
+
+function obstruction(links, policy) {
+  for (const link of links) {
+    const reason = policy.reason(link);
+    if (reason) return { file: link.file, reason };
+  }
+  return null;
 }
 
 // Check index modes even on core.symlinks=false checkouts. Check worktree entries component by component:
 // a directory replaced by a local link may appear in the diff only as deletions of its former children.
-function checkoutSourceLink(root, matches, local, index) {
+function checkoutSourceLink(root, policy, local, index) {
   const candidates = new Set(local);
+  const pointers = new Set();
   for (const row of index) {
     const file = row.slice(row.indexOf('\t') + 1);
-    if (row.slice(2).startsWith('120000 ') && matches(file)) return file;
+    const mode = row.slice(2, 8);
+    if (mode === '120000' || mode === '160000') {
+      const reason = policy.reason({ mode, file });
+      if (reason) return { file, reason };
+      if (mode === '160000') pointers.add(file);
+    }
     if (/^[a-zS] /.test(row)) candidates.add(file); // git diff may omit it
   }
   const directories = new Map();
@@ -497,11 +541,15 @@ function checkoutSourceLink(root, matches, local, index) {
     let prefix = '';
     for (const part of file.split('/').filter(Boolean)) {
       prefix = prefix ? `${prefix}/${part}` : part;
-      if (!matches(prefix)) break;
+      if (!policy.relevant(prefix)) break;
       if (!directories.has(prefix)) {
         const stat = fs.lstatSync(path.join(root, prefix), { throwIfNoEntry: false });
-        if (stat?.isSymbolicLink()) return prefix;
-        directories.set(prefix, stat?.isDirectory());
+        if (stat?.isSymbolicLink()) return { file: prefix, reason: 'unsupported source symlink' };
+        // ls-files --others can list a newly introduced nested repository as a directory, not its files.
+        if (stat?.isDirectory() && !pointers.has(prefix) && fs.lstatSync(path.join(root, prefix, '.git'), { throwIfNoEntry: false })) {
+          return { file: prefix, reason: 'unsupported untracked nested repository' };
+        }
+        directories.set(prefix, stat?.isDirectory() && !pointers.has(prefix));
       }
       if (!directories.get(prefix)) break;
     }
@@ -561,20 +609,25 @@ function inspectionScopes(root, head, due) {
   const tracked = new Set();
   const links = treeLinks(root, head, tracked);
   const proofLinks = new Map();
-  return due.map(entry => {
-    const matches = possibleSourceLink(entry.sources);
-    const link = links.find(matches);
-    if (link) throw new Error(`unsupported source symlink ${link} in the mapping for ${entry.path}; nothing published`);
-    const proof = inspection(root, entry);
+  const eligible = [], scopes = [], skipped = [];
+  for (const entry of due) {
+    const policy = linkPolicy(entry.sources);
+    const link = obstruction(links, policy);
+    if (link) { skipped.push({ path: entry.path, ...link }); continue; }
+    const proof = !entry.retry && inspection(root, entry);
     if (proof && !proofLinks.has(proof.source)) proofLinks.set(proof.source, treeLinks(root, proof.source));
     const paths = ownedPaths([entry]);
-    const continuous = proof && !proofLinks.get(proof.source).some(matches) && definition(entry) === definition(proof.entry) && completePublication(root, proof.commit, paths)
+    const continuous = proof && !obstruction(proofLinks.get(proof.source), policy) && definition(entry) === definition(proof.entry) && completePublication(root, proof.commit, paths)
       && !changedFiles([proof.commit, head], root).some(f => paths.has(f));
     const files = continuous ? changedFiles([proof.source, head], root) : [...tracked];
     const sources = dueEntries([entry], files)[0]?.changed || [];
-    return { path: entry.path, globs: entry.sources, since: continuous ? proof.source : null,
-      present: sources.filter(f => tracked.has(f)), removed: sources.filter(f => !tracked.has(f)) };
-  });
+    const selected = new Set(sources);
+    const gitlinks = links.filter(l => l.mode === '160000' && selected.has(l.file)).map(({ file, oid }) => ({ file, oid }));
+    eligible.push(entry);
+    scopes.push({ path: entry.path, globs: entry.sources, since: continuous ? proof.source : null,
+      present: sources.filter(f => tracked.has(f)), removed: sources.filter(f => !tracked.has(f)), ...(gitlinks.length ? { gitlinks } : {}) });
+  }
+  return { eligible, scopes, skipped };
 }
 
 function artifactContext(cwd, file) {
@@ -595,13 +648,13 @@ function artifactContext(cwd, file) {
     const changes = [...new Set([...changedFiles([since, 'HEAD'], root), ...local])].sort();
     result.changedSources = dueEntries([entry], changes)[0]?.changed || [];
     if (!proof) return { ...result, reason: 'no landed W12 inspection for this artifact' };
-    const matches = possibleSourceLink(entry.sources);
-    const priorLink = treeLinks(root, proof.source).find(matches);
-    if (priorLink) return { ...result, reason: `unsupported source symlink at inspected revision: ${priorLink}` };
+    const policy = linkPolicy(entry.sources);
+    const priorLink = obstruction(treeLinks(root, proof.source), policy);
+    if (priorLink) return { ...result, reason: `${priorLink.reason} at inspected revision: ${priorLink.file}` };
     result.inspectedSourceCommit = proof.source;
     const index = gitRecords(root, ['ls-files', '-v', '--stage', '-z']);
-    const link = treeLinks(root, 'HEAD').find(matches) || checkoutSourceLink(root, matches, local, index);
-    if (link) return { ...result, reason: `unsupported source symlink in checkout mapping: ${link}` };
+    const link = obstruction(treeLinks(root, 'HEAD'), policy) || checkoutSourceLink(root, policy, local, index);
+    if (link) return { ...result, reason: `${link.reason} in checkout mapping: ${link.file}` };
     if (definition(entry) !== definition(proof.entry)) return { ...result, reason: 'mapping changed since inspection' };
     const paths = ownedPaths([entry]);
     if (!completePublication(root, proof.commit, paths)) return { ...result, reason: 'publication lacks an inspected artifact or output' };
@@ -638,17 +691,26 @@ function run({ root, branch, head, token }, deps = {}) {
       if (live !== head) throw new Error(`${branch} is at ${live ? live.slice(0, 7) : 'nothing'} on origin, not ${head.slice(0, 7)}; the next agent finish syncs it`);
     };
     checkTip();
-    const repo = deps.repo || originRepo(root);
     // The config the commits themselves carry, not whatever the working copy holds now.
     const config = configAt(root, head);
     if (!config || !config.sync || !HARNESSES[config.sync.harness]) throw new Error(`no usable artifact-sync entry in ${CONFIG} at ${head.slice(0, 7)}`);
-    const due = dueEntries(config.artifacts, changedFiles([base, head], root));
-    if (!due.length) { writeState(dir, branch, { synced: head, ...keep, error: null }); return 'no artifact is due'; }
+    const scheduled = scheduledEntries(root, state, config, base, head);
+    if (!scheduled.length) { writeState(dir, branch, { synced: head, ...keep, pending: [], error: null }); return 'no artifact is due'; }
     const ticket = ticketOf(branch);
     const name = `${branch}${SUFFIX}`;
     wt = freshWorktree(root, head);
     const env = { ...process.env, [ENV_FLAG]: '1' };
-    const scopes = inspectionScopes(wt.dir, head, due);
+    const { eligible: due, scopes, skipped } = inspectionScopes(wt.dir, head, scheduled);
+    const report = skipDetails(skipped);
+    const retries = due.filter(d => d.retry).map(d => d.retry);
+    const finished = skipped.length ? { attempted: head } : { synced: head };
+    // Record obstructions before running any eligible work: failures must not erase a pending retry.
+    if (skipped.length) writeState(dir, branch, { pending: [...skipped, ...retries] });
+    if (!due.length) {
+      writeState(dir, branch, { ...finished, error: null });
+      return `no eligible artifacts${report}`;
+    }
+    const repo = deps.repo || originRepo(root);
     // One path per line for paged readers, no path list in argv. Exclusive creation never clobbers a checkout
     // file. Receipts come from the caller's own data, not a manifest returned or modified by the updater.
     const manifest = `w12-inspection-${crypto.randomUUID()}.json`;
@@ -672,7 +734,11 @@ function run({ root, branch, head, token }, deps = {}) {
       ...untrackedFiles(wt.dir)])];
     const outside = touched.filter(f => !allowed.has(f));
     if (outside.length) throw new Error(`the sync agent changed files that are not its artifacts, nothing published: ${outside.join(', ')}`);
-    if (!touched.length) { writeState(dir, branch, { synced: head, ...keep, error: null }); return 'artifacts already current'; }
+    if (!touched.length) {
+      writeState(dir, branch, { ...finished, ...(skipped.length ? {} : keep),
+        pending: [...skipped, ...retries.filter(r => r.resolvedBy)], error: null });
+      return `${skipped.length ? 'eligible artifacts unchanged' : 'artifacts already current'}${report}`;
+    }
     git(['add', '--', ...touched], wt.dir);
     const tree = git(['write-tree'], wt.dir);
     execFileSync('git', ['commit', '--quiet', '-F', '-'], { cwd: wt.dir, input: commitMessage({ due, head, branch, tree, touched, ticket, sync: config.sync }), env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -684,7 +750,10 @@ function run({ root, branch, head, token }, deps = {}) {
     const current = tipOf(name);
     if (current && current !== state.published) throw new Error(`${name} on origin is at ${current.slice(0, 7)}, which this sync did not publish; not overwritten`);
     (deps.push || (() => git(['push', '--quiet', `--force-with-lease=refs/heads/${name}:${current}`, 'origin', `${commit}:refs/heads/${name}`], wt.dir)))(commit, current);
-    writeState(dir, branch, { published: commit, publishedFor: head });
+    // A landed mixed publication is not a branch-wide baseline. A future run may recheck healthy
+    // artifacts, but must retry omitted ones even if their original triggering change has disappeared.
+    writeState(dir, branch, { published: commit, publishedFor: skipped.length ? null : head,
+      pending: [...skipped, ...retries.map(r => ({ ...r, resolvedBy: commit }))] });
     // GitHub updates an open PR's head shortly after a push: a few tries before a mismatch counts.
     let match;
     for (let attempt = 0; ; attempt++) {
@@ -703,9 +772,13 @@ function run({ root, branch, head, token }, deps = {}) {
       const made = exec('gh', ['pr', 'create', '--repo', repo, '--base', branch, '--head', name, '--title', title, '--body', prBody({ branch, base, head, due, ticket })], { cwd: wt.dir, encoding: 'utf8' });
       if (made.error || made.status !== 0) throw new Error(`pushed ${name}, but gh pr create failed: ${made.error ? made.error.message : (made.stderr || '').trim()}`);
       pr = (made.stdout || '').trim();
+    } else if (skipped.length || retries.length) {
+      // The previous body may still advertise an artifact we just skipped, or omit a repaired one.
+      const updated = exec('gh', ['pr', 'edit', pr, '--repo', repo, '--body', prBody({ branch, base, head, due, ticket })], { cwd: wt.dir, encoding: 'utf8' });
+      if (updated.error || updated.status !== 0) throw new Error(`pushed ${name}, but gh pr edit failed: ${updated.error ? updated.error.message : (updated.stderr || '').trim()}`);
     }
-    writeState(dir, branch, { synced: head, error: null });
-    return `artifacts ${commit.slice(0, 7)} on ${name}; PR ${pr}`;
+    writeState(dir, branch, { ...finished, error: null });
+    return `artifacts ${commit.slice(0, 7)} on ${name}; PR ${pr}${report}`;
   } catch (err) {
     writeState(dir, branch, { error: `${new Date().toISOString()} ${head.slice(0, 7)}: ${err.message}` });
     throw err;
@@ -838,7 +911,7 @@ async function main(argv) {
       const held = lockStatus(lock);
       if (held) console.log(held.stale ? `blocked by a stale lock: remove ${lock} to resume` : `a sync is running (${held.raw})`);
     }
-    console.log(p.skip ? `nothing to do: ${p.skip}` : p.due.length ? p.due.map(d => `${d.path}  <-  ${d.changed.join(', ')}`).join('\n') : 'no artifact is due');
+    console.log(p.skip ? `nothing to do: ${p.skip}` : p.due.length ? p.due.map(d => `${d.path}  <-  ${d.retry ? `retry after ${d.retry.reason} ${d.retry.file}` : d.changed.join(', ')}`).join('\n') : 'no artifact is due');
     return 0;
   }
   if (cmd === 'run') {

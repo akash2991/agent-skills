@@ -577,19 +577,25 @@
           "W12"
         ],
         [
-          "For each due artifact, list changes since its last compatible landed inspection, or all mapped sources when evidence is missing. Refuse unsupported source symlinks. Pass the scope in a temporary manifest in the model's private worktree at the pinned tip",
+          "Partition due artifacts at the pushed tip. Record and carry mappings blocked by symlinks or opaque submodule descendants; a directly mapped gitlink covers only its pointer. Stop if none are eligible",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"
         ],
         [
-          "Update the due artifacts to match the code",
+          "In the private worktree, pass eligible scopes in a temporary manifest: changes since compatible landed evidence, or the full mapping for retries and missing or unusable evidence",
+          "det",
+          "skills/documentation/scripts/artifact-sync.js",
+          "W12"
+        ],
+        [
+          "Update only the eligible artifacts to match the code",
           "judgment",
           null,
           "W12"
         ],
         [
-          "Render with then, refuse edits outside the map, commit once on the tip, check that commit, push it without overwriting, and open the PR",
+          "Render only eligible artifacts, reject other edits, and publish one checked commit on the tip in the artifact PR. A partial run does not advance the branch-wide baseline",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"

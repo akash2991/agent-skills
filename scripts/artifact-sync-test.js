@@ -569,7 +569,8 @@ test('referent-only drift after a landed v2 inspection of a symlink never proves
   assert.equal(report.status, 'unknown');
   assert.match(report.reason, /unsupported source symlink.*src\/api\.js/);
   const calls = [];
-  assert.throws(() => runIt(r, { head: drift, calls }), /unsupported source symlink src\/api\.js/);
+  assert.match(runIt(r, { head: drift, calls }), /no eligible artifacts; skipped docs\/api\.md: unsupported source symlink src\/api\.js/);
+  assert.match(sync.plan(r.root, {}).skip, /skipped docs\/api\.md: unsupported source symlink src\/api\.js/);
   assert.deepEqual(calls, []);
   assert.equal(remote(r.root, `${BRANCH}-artifacts`), '');
 
@@ -611,7 +612,61 @@ test('a directory link above a mapped path is unsupported locally, staged, and i
   unsupported();
   const head = pushChange(r.root, 'src/a.js');
   unsupported();
-  assert.throws(() => runIt(r, { head }), /unsupported source symlink src\/vendor/);
+  assert.match(runIt(r, { head }), /no eligible artifacts; skipped docs\/map\.md: unsupported source symlink src\/vendor/);
+});
+
+test('mixed publications and no-ops keep an opaque mapping pending until a full eligible inspection lands', () => {
+  const r = repo();
+  const cfg = structuredClone(CONFIG);
+  // If the skipped renderer is ever invoked, even without editing its artifact, the run will fail.
+  cfg.artifacts[0].then = 'test ! -L src/vendor && cp docs/map.md docs/map.html';
+  fs.writeFileSync(path.join(r.root, 'models.json'), JSON.stringify(cfg));
+  const clean = pushChange(r.root);
+  runIt(r, { head: clean });
+  land(r);
+  const link = 'src/vendor', doc = 'docs/map.md', healthy = 'docs/flow-map.json';
+  fs.symlinkSync('../lib', path.join(r.root, link));
+  git(['add', link], r.root);
+  pushChange(r.root);
+  const mixed = pushChange(r.root, 'lib/x.js');
+  assert.throws(() => runIt(r, { head: mixed }), /not its artifacts.*docs\/map.md/, 'even a mapped but skipped path is outside the allowed set');
+  const calls = [];
+  assert.match(runIt(r, { head: mixed, calls, edit: cwd => fs.writeFileSync(path.join(cwd, healthy), '{"ok":true}\n') }),
+    /; skipped docs\/map.md: unsupported source symlink src\/vendor/);
+  assert.deepEqual(calls[0].scopes.map(s => s.path), [healthy]);
+  const body = calls.find(c => c.args[1] === 'create').args.at(-1);
+  assert.ok(body.includes(healthy) && !body.includes(doc));
+  const partial = readState(r.root);
+  assert.deepEqual(partial.pending, [{ path: doc, file: link, reason: 'unsupported source symlink' }]);
+  assert.equal(partial.publishedFor, null, 'a landed partial commit is not a branch watermark');
+  assert.deepEqual(git(['diff', '--name-only', mixed, partial.published], r.root).split('\n'), ['docs/flow-map.html', healthy]);
+  assert.ok(!git(['log', '-1', '--format=%B', partial.published], r.root).includes(doc));
+  land(r);
+  assert.equal(context(r.root, 'docs/flow-map.html').status, 'current');
+  assert.equal(context(r.root, doc).status, 'unknown');
+
+  const noop = pushChange(r.root, 'lib/x.js');
+  assert.match(runIt(r, { head: noop, edit: () => {} }), /eligible artifacts unchanged; skipped docs\/map.md/);
+  assert.equal(readState(r.root).baseline, clean, 'a mixed no-op does not cover skipped work either');
+  assert.equal(remote(r.root, `${BRANCH}-artifacts`), partial.published);
+  // Remove the obstruction and both original triggers. Only the persisted per-artifact retry schedules this work.
+  git(['rm', link], r.root);
+  git(['restore', `--source=${clean}`, '--staged', '--worktree', '--', 'src/a.js', 'lib/x.js'], r.root);
+  git(['commit', '-qm', 'unblock mapping without a net source change'], r.root);
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  const plan = sync.plan(r.root, {});
+  assert.deepEqual(plan.due.map(d => [d.path, d.changed]), [[doc, []]]);
+  const full = promptedRun(r, 'claude', plan.head);
+  assert.equal(full.scopes[0].since, null, 'retry in full despite the older clean inspection');
+  assert.deepEqual(full.scopes[0].present, ['src/a.js', 'src/b.js']);
+  const later = pushChange(r.root, 'web/app.js');
+  assert.ok(sync.plan(r.root, {}).due.find(d => d.path === doc)?.retry, 'an unmerged repair cannot retire the retry');
+  promptedRun(r, 'claude', later);
+  land(r);
+  assert.equal(context(r.root, doc).inspectedSourceCommit, later);
+  assert.equal(context(r.root, doc).status, 'current');
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  assert.deepEqual(sync.plan(r.root, {}).due, []);
 });
 
 test('a scope manifest cannot overwrite an existing checkout path or be replaced by the updater', t => {
@@ -843,6 +898,54 @@ test('release-only clone keeps a merged inspection after topic cleanup', () => {
   assert.equal(report.inspectedSourceCommit, r.head);
 });
 
+test('submodule descendants cannot support a receipt in history, at the pushed tip, in the index or worktree', () => {
+  const r = repo(), vendor = path.join(r.top, 'vendor'), sub = 'src/vendor', doc = 'docs/map.md';
+  runIt(r);
+  land(r);
+  const lastGood = readState(r.root).published;
+  git(['config', 'diff.ignoreSubmodules', 'all'], r.root);
+  git(['init', '-q', vendor], r.top);
+  fs.writeFileSync(path.join(vendor, 'api.js'), 'real nested source\n');
+  git(['add', 'api.js'], vendor);
+  git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-qm', 'api'], vendor);
+  git(['clone', '-q', vendor, sub], r.root);
+  const unsupported = re => {
+    const report = context(r.root);
+    assert.equal(report.status, 'unknown');
+    assert.match(report.reason, re);
+  };
+  unsupported(/untracked nested repository.*src\/vendor/);
+  git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', vendor, sub], r.root);
+  unsupported(/gitlink descendants.*src\/vendor/);
+  const head = pushChange(r.root, 'src/a.js'); // matching superproject source makes map.md due
+  unsupported(/gitlink descendants.*src\/vendor/);
+  const calls = [];
+  assert.match(runIt(r, { head, calls }), /no eligible artifacts; skipped docs\/map.md: unsupported gitlink descendants src\/vendor/);
+  assert.deepEqual(calls, [], 'no model or gh invocation');
+  assert.equal(remote(r.root, `${BRANCH}-artifacts`), lastGood, 'no covering publication');
+
+  // Land an old-style v2 receipt at this unsupported source, with the right parent, tree and paths.
+  edit(r.root);
+  fs.copyFileSync(path.join(r.root, doc), path.join(r.root, 'docs/map.html'));
+  git(['add', 'docs'], r.root);
+  git(['commit', '-qm', sync.commitMessage({ due: [CONFIG.artifacts[0]], head, branch: BRANCH,
+    tree: git(['write-tree'], r.root), touched: [doc], sync: CONFIG['artifact-sync'] })], r.root);
+  unsupported(/gitlink descendants at inspected revision: src\/vendor/);
+  git(['rm', '-qf', sub], r.root);
+  const fixed = pushChange(r.root);
+  unsupported(/gitlink descendants at inspected revision: src\/vendor/);
+  // A fresh scheduler knows nothing about the local skip. Historical evidence alone must force full scope.
+  const fresh = path.join(r.top, 'fresh');
+  git(['clone', '-qb', BRANCH, r.origin, fresh], r.top);
+  const [scope] = promptedRun({ ...r, root: fresh }, 'claude', fixed, () => {}).scopes;
+  assert.equal(scope.since, null);
+  assert.deepEqual(scope.present, ['src/a.js', 'src/b.js']);
+  runIt(r, { head: fixed });
+  land(r);
+  assert.equal(context(r.root).status, 'current');
+  assert.equal(context(r.root).inspectedSourceCommit, fixed);
+});
+
 test('submodule-ignore preferences cannot hide working, staged, or committed gitlink drift', () => {
   const r = repo();
   const sdk = path.join(r.top, 'sdk');
@@ -853,7 +956,8 @@ test('submodule-ignore preferences cannot hide working, staged, or committed git
   git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sdk, sub], r.root);
   git(['commit', '-qam', 'add mapped gitlink'], r.root);
   git(['push', '-q', 'origin', BRANCH], r.root);
-  runIt(r, { head: git(['rev-parse', 'HEAD'], r.root) });
+  const [scope] = promptedRun(r, 'claude', git(['rev-parse', 'HEAD'], r.root)).scopes;
+  assert.deepEqual(scope.gitlinks, [{ file: sub, oid: git(['rev-parse', 'HEAD'], sdk) }]);
   git(['merge', '--ff-only', readState(r.root).published], r.root);
   git(['config', 'diff.ignoreSubmodules', 'all'], r.root);
   assert.equal(context(r.root).status, 'current');
@@ -865,6 +969,14 @@ test('submodule-ignore preferences cannot hide working, staged, or committed git
   stale();
   git(['commit', '-qm', 'advance mapped gitlink'], r.root);
   stale();
+
+  // Matching the pointer with one glob must not satisfy a second glob explicitly asking for its contents.
+  const cfg = structuredClone(CONFIG);
+  cfg.artifacts[0].sources.push(`${sub}/**`);
+  fs.writeFileSync(path.join(r.root, 'models.json'), JSON.stringify(cfg));
+  const head = pushChange(r.root);
+  assert.equal(context(r.root).status, 'unknown');
+  assert.match(runIt(r, { head }), /no eligible artifacts; skipped docs\/map.md: unsupported gitlink descendants src\/sdk.js/);
 });
 
 test('context reports committed, staged, unstaged, untracked and renamed sources; output drift is not source drift', () => {
