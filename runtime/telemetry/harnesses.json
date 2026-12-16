@@ -99,12 +99,14 @@
         "session_start": "session.start",
         "input": "prompt",
         "tool_execution_end": "tool",
-        "agent_end": "turn.end",
+        "agent_start": "run.start",
+        "agent_settled": "run.settled",
         "session_compact": "compact",
         "session_shutdown": "session.end"
       },
       "notes": [
         "Pi input source labels distinguish transports, not whether a person entered a prompt.",
+        "Completed turns and prompt gaps require agent_settled (Pi 1.10.0); older hosts lack this signal.",
         "No permission, subagent or failed-turn event."
       ]
     }

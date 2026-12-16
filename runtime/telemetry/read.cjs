@@ -157,6 +157,21 @@ function countPrompt(session, at) {
   session.awaitingPrompt = false;
 }
 
+function observePiRun(session, event, at) {
+  if (event.event === 'run.settled') {
+    // A settle reports final idle, not model success. An explicitly aborted run is not a completed turn.
+    if (typeof event.aborted === 'boolean') session.turns = (session.turns ?? 0) + Number(!event.aborted);
+    session.promptGapMs ??= 0;
+    session.idleSince = at;
+  } else if (event.event === 'prompt') {
+    if (event.inputIdle !== true) session.idleSince = null;
+    countPrompt(session, at);
+  } else if (['run.start', 'session.start', 'session.end', 'turn.end'].includes(event.event)) {
+    // Legacy Pi `turn.end` came from agent_end. It can invalidate idle, never establish it.
+    session.idleSince = null;
+  }
+}
+
 // An Antigravity Stop is an execution attempt boundary, not proof that a project hook let the
 // turn end. Only the next Stop tells us whether intervening model calls belong to a continuation.
 function observeExecution(session, event, at) {
@@ -221,7 +236,8 @@ function summarize(events) {
       sessions.set(event.session, s);
     }
     s.end = Math.max(s.end, at);
-    const ownTurnEnd = s.turns !== undefined && (childTurnEnd || (event.event === 'turn.end' && !event.agentId));
+    const piRun = event.harness === 'pi';
+    const ownTurnEnd = !piRun && s.turns !== undefined && (childTurnEnd || (event.event === 'turn.end' && !event.agentId));
     // Codex child hooks use the child's own session ID and never supply SessionEnd. A stream of
     // only prompts or tools cannot establish root shutdown coverage either.
     if (childLifecycle) {
@@ -246,7 +262,8 @@ function summarize(events) {
       for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
     }
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
-    if (s.continuations) observeExecution(s, event, at);
+    if (piRun) observePiRun(s, event, at);
+    else if (s.continuations) observeExecution(s, event, at);
     else if (event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt)) countPrompt(s, at);
     if (stopHookContinuations && !sharedChild && ['prompt', 'session.start', 'session.end'].includes(event.event)) s.firstStopSeen = false;
     if (ownTurnEnd && !s.continuations) {

@@ -6,7 +6,8 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { METADATA_CAPTURE_POLICY, FULL_CAPTURE_POLICY } = require('../../runtime/langfuse/bootstrap.js');
-const { readSettings, readProjectedSettings, settingsChanged, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
+const { readSettings, readSettingsSnapshot, readProjectedSettings, planSettingsWrite, applySettingsWrite,
+  assertSettingsUnchanged, assertInitialSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 
 const RUNTIME_PATH = '.agent-brain/observability';
 const LEGACY_PI_PACKAGE = 'npm:@langfuse/pi-observability-plugin@0.1.2';
@@ -28,8 +29,11 @@ function checkNativeSettings(target, options = {}, projected) {
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe harness/settings path');
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  const pi = readProjectedSettings(projected, path.join(target, '.pi/settings.json'));
-  const claude = readProjectedSettings(projected, path.join(target, '.claude/settings.json'));
+  const snapshots = {
+    pi: readProjectedSettings(projected, path.join(target, '.pi/settings.json')),
+    claude: readProjectedSettings(projected, path.join(target, '.claude/settings.json')),
+  };
+  const { pi: { value: pi }, claude: { value: claude } } = snapshots;
   const local = readSettings(path.join(target, '.claude/settings.local.json'));
   if (pi.packages !== undefined && !Array.isArray(pi.packages)) throw new Error('Pi packages must be an array');
   for (const settings of [claude, local]) {
@@ -60,7 +64,7 @@ function checkNativeSettings(target, options = {}, projected) {
       }
     }
   }
-  return { pi, claude, local, globalPi, globalClaude, home, agentDir };
+  return { pi, claude, local, globalPi, globalClaude, home, agentDir, snapshots };
 }
 
 // Validate before asset pulls, dependency preparation or native registration.
@@ -168,21 +172,31 @@ function planLangfuseSettings(target, options = {}, projected) {
     });
   }
   const claude = { ...settings.claude, enabledPlugins: disabled, hooks };
-  const marker = path.join(target, '.agent-brain/tracing.json');
-  const oldMarker = readSettings(marker, null);
-  const markerPolicy = langfuseMarker(oldMarker, options);
+  const file = path.join(target, '.agent-brain/tracing.json');
+  const before = readSettingsSnapshot(file, null);
+  const markerPolicy = langfuseMarker(before.value, options);
+  const markerWrite = planSettingsWrite(file, before, markerPolicy);
+  const marker = { file, expected: before.fingerprint, final: markerWrite?.fingerprint ?? before.fingerprint };
   const writes = [
-    { file: path.join(target, '.pi/settings.json'), current: settings.pi, value: pi },
-    { file: path.join(target, '.claude/settings.json'), current: settings.claude, value: claude },
-    { file: marker, current: oldMarker, value: markerPolicy },
-  ].filter(({ file, current, value }) => settingsChanged(file, current, value));
-  return { settings, markerPolicy, writes };
+    planSettingsWrite(path.join(target, '.pi/settings.json'), settings.snapshots.pi, pi),
+    planSettingsWrite(path.join(target, '.claude/settings.json'), settings.snapshots.claude, claude),
+    markerWrite,
+  ].filter(Boolean);
+  return { settings, markerPolicy, marker, writes };
 }
 
 function installLangfuse(target, run = spawnSync, options = {}, plan = planLangfuseSettings(target, options)) {
-  const { settings, markerPolicy, writes } = plan;
+  const { settings, markerPolicy, marker, writes } = plan;
+  const checkConsent = () => assertSettingsUnchanged(marker.file, marker.expected);
+  checkConsent();
+  assertInitialSettings(writes);
   const { bootstrap } = prepareCache(target, settings, run, options);
-  for (const { file, value } of writes) atomicJSON(file, value);
+  checkConsent(); // The version/dependency work can overlap an explicit refusal.
+  assertInitialSettings(writes);
+  for (const write of writes) {
+    checkConsent();
+    applySettingsWrite(write);
+  }
   if (options.worktreeBootstrap) {
     for (const entry of settings.globalPi.packages || []) {
       const source = sourceOf(entry);
@@ -194,6 +208,7 @@ function installLangfuse(target, run = spawnSync, options = {}, plan = planLangf
     const installed = run('pi', ['install', bootstrap], { cwd: target, encoding: 'utf8', timeout: 120000 });
     if (installed.error || installed.status !== 0) throw new Error('Project tracing configured, but the explicit user-level worktree bootstrap failed. Retry --langfuse --worktree-bootstrap after native Pi reconciliation.');
   }
+  assertSettingsUnchanged(marker.file, marker.final);
   const policyNotice = markerPolicy.captureMode === 'full-content'
     ? 'Full-content consent: available prompt/response/tool JSON includes PII. Credential redaction is best effort, not a guarantee. Private durable content may retry after marker removal/downgrade; kill switches stop delivery. Limits and unavailable native fields apply.'
     : 'Metadata-only policy: new prompt/response/tool bodies are not captured. Previously consented content may still retry; kill switches stop delivery.';

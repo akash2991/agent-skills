@@ -17,10 +17,10 @@ const core = require('../runtime/telemetry/core.cjs');
 const { load, summarize } = require('../runtime/telemetry/read.cjs');
 const piExtension = require('../runtime/telemetry/pi.cjs');
 const { createPiWriter, writeJob } = require('../runtime/telemetry/pi-writer.cjs');
-const { readSettings, atomicJSON } = require('./lib/native-settings');
+const { readSettings, atomicJSON, readSettingsSnapshot, planSettingsWrite, applySettingsWrite } = require('./lib/native-settings');
 const { planGuardSettings } = require('./lib/guard-install');
 const { planArtifactSyncSettings } = require('./lib/artifact-sync-settings');
-const { planLangfuseSettings } = require('./lib/langfuse');
+const { RUNTIME_PATH, planLangfuseSettings } = require('./lib/langfuse');
 const inlineFixture = { createWriter: () => ({ enqueue: writeJob, close: () => {} }) };
 const install = require('./lib/telemetry-install');
 
@@ -892,7 +892,7 @@ test('a transient HEAD read keeps the event sparse and does not downgrade same-c
   const headBytes = fs.readFileSync(head);
   try {
     fs.writeFileSync(head, 'ref: refs/heads/not a valid ref\n');
-    const invalid = record('agent_end', tree);
+    const invalid = record('agent_settled', tree, { aborted: false });
     assert.equal(Object.hasOwn(invalid, 'gitState'), false);
     assert.deepEqual(attribution(invalid), attribution(tool));
     assert.deepEqual(attribution(summarize([start, invalid])[0]), expected);
@@ -904,14 +904,14 @@ test('a transient HEAD read keeps the event sparse and does not downgrade same-c
     return lstat(file, ...args);
   });
   try {
-    const unknown = record('agent_end', tree);
+    const unknown = record('agent_settled', tree, { aborted: false });
     assert.equal(unknown.physicalCwd, tree);
     assert.equal(Object.hasOwn(unknown, 'gitState'), false);
     assert.deepEqual(attribution(summarize([start, unknown])[0]), expected);
   } finally { scan.mock.restore(); }
 
   gitAt(tree, 'checkout', '-q', '--detach');
-  const detached = record('agent_end', tree);
+  const detached = record('agent_settled', tree, { aborted: false });
   assert.equal(detached.gitState, 'detached');
   assert.doesNotMatch(JSON.stringify(detached), new RegExp(gitAt(tree, 'rev-parse', 'HEAD').trim()));
   assert.deepEqual(attribution(summarize([start, detached])[0]), [tree, main, undefined, 'FAC-3', 'worktree']);
@@ -921,11 +921,11 @@ test('a transient HEAD read keeps the event sparse and does not downgrade same-c
   assert.deepEqual(attribution(summarize([start, oldTabFallback])[0]), expected, 'tab fallback cannot displace a branch ticket either');
 
   gitAt(tree, 'switch', '-qc', 'handoff');
-  const switched = record('agent_end', tree);
+  const switched = record('agent_settled', tree, { aborted: false });
   assert.deepEqual(attribution(summarize([start, switched])[0]), [tree, main, 'handoff', 'FAC-3', 'worktree']);
-  const moved = record('agent_end', main);
+  const moved = record('agent_settled', main, { aborted: false });
   assert.deepEqual(attribution(summarize([start, moved])[0]), [main, main, 'FAC-12-owner', 'FAC-12', 'branch']);
-  const left = record('agent_end', outside);
+  const left = record('agent_settled', outside, { aborted: false });
   assert.equal(left.gitState, 'outside-checkout');
   assert.deepEqual(attribution(summarize([start, left])[0]), Array(5).fill(undefined));
   const { gitState: _outside, ...legacyLeft } = left;
@@ -1046,7 +1046,7 @@ test('Darwin accepts deny-only ACLs but refuses unsafe or indeterminate permissi
     const original = acl(home);
     assert.match(original, /everyone deny delete/);
     assert.equal(homeShard, path.join(home, '.local/state/agent-brain/telemetry/events-2026-12-06.jsonl'));
-    const pi = { event: 'agent_end', sessionId: 'synthetic-home' };
+    const pi = { event: 'agent_settled', aborted: false, sessionId: 'synthetic-home' };
     assert.ok(core.record('pi', pi, { env: homeEnv, now }));
     grant(homeShard, denyDelete);
     try {
@@ -1138,20 +1138,22 @@ test('the Pi extension records through the same shape and returns nothing to Pi'
     const registered = [];
     piExtension({ on: (event, handler) => { handlers[event] = handler; }, registerTool: () => registered.push('tool'), registerCommand: () => registered.push('command') }, inlineFixture);
     assert.deepEqual(registered, []);
-    const ctx = { cwd: checkoutFixture(), sessionManager: { getSessionId: () => 'PI-SESSION-1' }, model: { id: 'gpt-6.2-sol' } };
+    const ctx = { cwd: checkoutFixture(), sessionManager: { getSessionId: () => 'PI-SESSION-1' }, model: { id: 'gpt-6.2-sol' }, isIdle: () => true };
     assert.equal(handlers.session_start({ reason: 'startup' }, ctx), undefined);
     assert.equal(handlers.input({ text: 'a private prompt', source: 'interactive' }, ctx), undefined);
     assert.equal(handlers.tool_call({ toolCallId: 'c1', toolName: 'bash', input: { command: SECRET } }, ctx), undefined);
     assert.equal(handlers.tool_execution_end({ toolCallId: 'c1', toolName: 'bash', isError: true, result: 'secret output' }, ctx), undefined);
-    assert.equal(handlers.agent_end({}, ctx), undefined);
+    assert.equal(handlers.agent_end, undefined);
+    assert.equal(handlers.agent_settled({ aborted: false, messages: ['secret output'] }, ctx), undefined);
     assert.equal(handlers.session_shutdown({}, { cwd: ctx.cwd, sessionManager: { getSessionId: () => { throw new Error('gone'); } } }), undefined);
   } finally {
     for (const key of ['AGENT_BRAIN_TELEMETRY_DIR', 'AGENT_BRAIN_TELEMETRY', 'HERDR_ENV']) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
   }
   const written = lines(store);
-  assert.deepEqual(written.map(event => event.event), ['session.start', 'prompt', 'tool', 'turn.end', 'session.end']);
+  assert.deepEqual(written.map(event => event.event), ['session.start', 'prompt', 'tool', 'run.settled', 'session.end']);
+  assert.equal(written[3].aborted, false);
   assert.deepEqual([written[2].session, written[2].tool, written[2].acts, written[2].ok, written[2].model], ['pi-session-1', 'bash', ['test'], false, 'gpt-6.2-sol']);
-  assert.deepEqual([written[1].promptChars, written[1].source], [16, 'interactive']);
+  assert.deepEqual([written[1].promptChars, written[1].source, written[1].inputIdle], [16, 'interactive', true]);
   assert.doesNotMatch(JSON.stringify(written), /hunter2|secret output|private prompt/);
 });
 
@@ -1341,8 +1343,8 @@ test('Pi can report a rewritten final success after the shell failed without par
 
 test('Pi keeps prompt gaps and transport labels without claiming human provenance', () => {
   const base = { sessionId: 'pi-session', text: 'PRIVATE_PROMPT' };
-  const event = (at, native, source) => ({ t: new Date(at * 1000).toISOString(), ...core.normalize('pi', { ...base, event: native, source }) });
-  const start = event(0, 'agent_end');
+  const event = (at, native, source) => ({ t: new Date(at * 1000).toISOString(), ...core.normalize('pi', { ...base, event: native, source, inputIdle: true, aborted: false }) });
+  const start = event(0, 'agent_settled');
   // Pi print mode sends initial and later argv prompts through session.prompt() with default source `interactive`.
   const unattendedArgvFollowUp = event(10, 'input', 'interactive');
   const after = [unattendedArgvFollowUp, event(25, 'input', 'extension')];
@@ -1355,12 +1357,65 @@ test('Pi keeps prompt gaps and transport labels without claiming human provenanc
     const ambiguous = event(35, 'input', source);
     assert.equal(ambiguous.source, ['extension', 'rpc'].includes(source) ? source : undefined);
     assert.doesNotMatch(JSON.stringify(ambiguous), /PRIVATE/);
-    const [timeline] = summarize([start, ...after, event(30, 'agent_end'), ambiguous, event(40, 'input', 'interactive'),
-      event(45, 'agent_end'), event(55, 'input', 'interactive')]);
+    const [timeline] = summarize([start, ...after, event(30, 'agent_settled'), ambiguous, event(40, 'input', 'interactive'),
+      event(45, 'agent_settled'), event(55, 'input', 'interactive')]);
     assert.deepEqual([timeline.prompts, timeline.promptGapMs], [5, 25000]);
     assert.equal(Object.hasOwn(timeline, 'humanPrompts'), false);
     assert.equal(Object.hasOwn(timeline, 'waitMs'), false);
   }
+});
+
+test('Pi measures final settlement, not retry or recovery attempts; older streams have no completion or gap coverage', t => {
+  const handlers = {}, events = [];
+  const cwd = projectFixture();
+  const start = Date.parse('2026-12-16T10:00:00Z');
+  let at = start, idle = true;
+  t.mock.method(Date, 'now', () => at);
+  const ctx = { cwd, isIdle: () => idle, sessionManager: { getSessionId: () => 'retry' } };
+  piExtension({ on: (native, handler) => { handlers[native] = handler; } }, {
+    createWriter: () => ({ enqueue: ({ event, now }) => events.push({ ...event, t: new Date(now).toISOString() }) }),
+  });
+  const emit = (seconds, native, payload = {}) => {
+    at = start + seconds * 1000;
+    handlers[native]?.(payload, ctx);
+  };
+  emit(0, 'session_start');
+  emit(1, 'input', { source: 'rpc' });
+  idle = false;
+  emit(2, 'agent_start');
+  emit(4, 'agent_end'); // Failed attempt; Pi will recover, and there is no final-idle signal yet.
+  emit(6, 'input', { source: 'interactive' });
+  emit(7, 'agent_start');
+  emit(8, 'agent_end');
+  assert.deepEqual(events.map(e => e.event), ['session.start', 'prompt', 'run.start', 'prompt', 'run.start']);
+  assert.equal(events[3].inputIdle, false);
+  const [inProgress] = summarize(events);
+  assert.equal(inProgress.prompts, 2);
+  for (const key of ['turns', 'promptGapMs']) assert.equal(Object.hasOwn(inProgress, key), false);
+
+  idle = true;
+  emit(10, 'agent_settled', { aborted: false });
+  emit(14, 'input', { source: 'extension' });
+  const [settled] = summarize(events);
+  assert.deepEqual([settled.prompts, settled.turns, settled.promptGapMs], [3, 1, 4_000]);
+
+  const legacy = seconds => ({ t: new Date(start + seconds * 1000).toISOString(), harness: 'pi', session: 'retry', event: 'turn.end' });
+  const [old] = summarize([events[0], events[1], legacy(4), events[3], legacy(8)]);
+  assert.equal(old.prompts, 2);
+  for (const key of ['turns', 'promptGapMs']) assert.equal(Object.hasOwn(old, key), false);
+  const [mixed] = summarize([events[0], events[1], legacy(4), events[3], legacy(8), ...events.slice(-2)]);
+  assert.deepEqual([mixed.prompts, mixed.turns, mixed.promptGapMs], [3, 1, 4_000]);
+  // If the run-start observation was lost, Pi's busy input is still not an idle-gap boundary.
+  idle = false;
+  emit(12, 'input');
+  const [busy] = summarize([...events.slice(0, -2), events.at(-1), events.at(-2)]);
+  assert.deepEqual([busy.prompts, busy.turns, busy.promptGapMs], [4, 1, 0]);
+
+  idle = true;
+  emit(20, 'agent_settled', { aborted: true });
+  emit(22, 'input');
+  const [aborted] = summarize(events.slice(-2));
+  assert.deepEqual([aborted.prompts, aborted.turns, aborted.promptGapMs], [1, 0, 2_000]);
 });
 
 test('a session summary counts what happened, times the waits, and leaves out what its harness cannot report', () => {
@@ -1413,7 +1468,7 @@ test('Pi summaries invalidate checkout-derived tickets without dropping independ
   let now = Date.parse('2026-12-16T10:00:00Z');
   let tabLookups = 0;
   const record = (sessionId, event, cwd, tab) => {
-    const result = core.record('pi', { sessionId, event, cwd }, {
+    const result = core.record('pi', { sessionId, event, cwd, aborted: false }, {
       now: now++, env: { AGENT_BRAIN_TELEMETRY_DIR: store, HERDR_ENV: tab ? '1' : '0', HERDR_TAB_ID: tab },
       run: () => { tabLookups += 1; return JSON.stringify({ result: { tab: { label: 'FAC-99 Tab evidence (tester)' } } }); },
     });
@@ -1425,7 +1480,7 @@ test('Pi summaries invalidate checkout-derived tickets without dropping independ
   const branchStart = record('branch-change', 'session_start', branchRoot);
   assert.deepEqual(attribution(branchStart), [branchRoot, branchRoot, 'FAC-57-review', 'FAC-57', 'branch']);
   gitAt(branchRoot, 'symbolic-ref', 'HEAD', 'refs/heads/main');
-  const branchEnd = record('branch-change', 'agent_end', branchRoot);
+  const branchEnd = record('branch-change', 'agent_settled', branchRoot);
   assert.deepEqual(attribution(branchEnd), [branchRoot, branchRoot, 'main', undefined, undefined]);
   const [switched] = summarize([branchStart, branchEnd]);
   assert.deepEqual(attribution(switched), attribution(branchEnd));
@@ -1437,15 +1492,15 @@ test('Pi summaries invalidate checkout-derived tickets without dropping independ
   gitAt(original, 'worktree', 'add', '-qb', 'handoff', sibling);
   const worktreeStart = record('worktree-change', 'session_start', original);
   assert.deepEqual(attribution(worktreeStart), [original, original, 'main', 'FAC-57', 'worktree']);
-  const worktreeEnd = record('worktree-change', 'agent_end', sibling);
+  const worktreeEnd = record('worktree-change', 'agent_settled', sibling);
   assert.deepEqual(attribution(worktreeEnd), [sibling, original, 'handoff', undefined, undefined]);
   assert.deepEqual(attribution(summarize([worktreeStart, worktreeEnd])[0]), attribution(worktreeEnd));
-  const nonGit = record('worktree-change', 'agent_end', parent);
+  const nonGit = record('worktree-change', 'agent_settled', parent);
   assert.deepEqual(attribution(summarize([worktreeStart, nonGit])[0]), attribution(nonGit));
 
   const tabStart = { ...record('tab-evidence', 'session_start', branchRoot, 'w1:t3'),
     ticket: 'FAC-99', ticketFrom: 'tab', persona: 'tester', personaFrom: 'tab' }; // Historical Pi label observation.
-  const tabEnd = record('tab-evidence', 'agent_end', sibling, 'w1:t3');
+  const tabEnd = record('tab-evidence', 'agent_settled', sibling, 'w1:t3');
   assert.equal(tabLookups, 0, 'Pi did not query the tab');
   assert.equal(tabEnd.ticket, undefined);
   const [tabSummary] = summarize([tabStart, tabEnd]);
@@ -1491,7 +1546,7 @@ test('generic pane commands and dispatch attempts cannot supply or displace laun
   const called = (seconds, caller, command) => ({ t: at(seconds), ...core.normalize('claude', {
     hook_event_name: 'PostToolUse', session_id: caller, tool_name: 'Bash', tool_input: { command },
   }) });
-  const start = pi(300, 'session_start'), turn = pi(320, 'agent_end');
+  const start = pi(300, 'session_start'), turn = pi(320, 'agent_settled');
   const dispatch = called(305, 'dispatcher', 'herdr agent prompt w1:p2 "review this"');
   const parent = events => {
     const child = summarize(events).find(session => session.session === 'child');
@@ -1553,15 +1608,15 @@ test('only a statically valid, successful, compatible launch can be an unconfirm
 test('a later lifecycle cannot establish or overwrite session origin', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const pi = (seconds, event, reason, sessionId = 'saved') => ({ t: at(seconds), pane: 'w1:p2',
-    ...core.normalize('pi', { event, sessionId, reason }) });
+    ...core.normalize('pi', { event, sessionId, reason, aborted: false }) });
   const call = (seconds, session, command) => ({ t: at(seconds), ...core.normalize('claude', {
     hook_event_name: 'PostToolUse', session_id: session, tool_name: 'Bash', tool_input: { command },
   }) });
   const launch = (seconds, caller) => call(seconds, caller, 'herdr agent start child --kind pi --pane w1:p2');
   const saved = events => summarize(events).find(s => s.session === 'saved');
-  const prior = [pi(10, 'session_start', 'new'), pi(50, 'agent_end'), pi(90, 'session_shutdown')];
+  const prior = [pi(10, 'session_start', 'new'), pi(50, 'agent_settled'), pi(90, 'session_shutdown')];
   const dispatch = call(203, 'late-prompt', 'herdr agent prompt w1:p2 "follow-up"');
-  const reopened = [launch(170, 'late-launch'), pi(200, 'session_start', 'resume'), dispatch, pi(210, 'agent_end')];
+  const reopened = [launch(170, 'late-launch'), pi(200, 'session_start', 'resume'), dispatch, pi(210, 'agent_settled')];
   const session = saved([...prior, ...reopened]);
   assert.deepEqual([session.start, session.turns, session.ended, session.parent, session.unconfirmedSpawnFrom],
     [10_000, 2, false, undefined, undefined]);
@@ -1590,22 +1645,22 @@ test('a later lifecycle cannot establish or overwrite session origin', () => {
 
 test('first-seen occupancy blocks an ambiguous replacement but cannot nominate a launch', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
-  const pi = (sec, event, sessionId = 'first') => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId, reason: 'new' }) });
+  const pi = (sec, event, sessionId = 'first') => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId, reason: 'new', aborted: false }) });
   const spawn = { t: at(100), ...core.normalize('claude', {
     hook_event_name: 'PostToolUse', session_id: 'launcher', tool_name: 'Bash',
     tool_input: { command: 'herdr agent start first --kind pi --pane w1:p2' },
   }) };
   const summary = (...events) => new Map(summarize(events.sort((a, b) => Date.parse(a.t) - Date.parse(b.t))).map(s => [s.session, s]));
-  const firstSeen = summary(spawn, pi(105, 'input'), pi(115, 'agent_end')).get('first');
+  const firstSeen = summary(spawn, pi(105, 'input'), pi(115, 'agent_settled')).get('first');
   assert.deepEqual([firstSeen.prompts, firstSeen.turns], [1, 1]);
   assert.equal(Object.hasOwn(firstSeen, 'unconfirmedSpawnFrom'), false);
-  const started = summary(spawn, pi(105, 'session_start'), pi(110, 'input'), pi(115, 'agent_end')).get('first');
+  const started = summary(spawn, pi(105, 'session_start'), pi(110, 'input'), pi(115, 'agent_settled')).get('first');
   assert.deepEqual([started.parent, started.unconfirmedSpawnFrom], [undefined, 'launcher']);
   const ambiguous = summary(pi(95, 'session_start', 'native'), pi(99, 'input'), spawn,
-    pi(115, 'agent_end'), pi(116, 'agent_end', 'native'));
+    pi(115, 'agent_settled'), pi(116, 'agent_settled', 'native'));
   for (const session of ambiguous.values()) assert.equal(Object.hasOwn(session, 'unconfirmedSpawnFrom'), false);
   for (const firstAt of [99, 105]) {
-    const occupants = summary(spawn, pi(firstAt, 'input'), pi(115, 'agent_end'), pi(120, 'session_shutdown'),
+    const occupants = summary(spawn, pi(firstAt, 'input'), pi(115, 'agent_settled'), pi(120, 'session_shutdown'),
       pi(240, 'session_start', 'replacement'));
     for (const id of ['first', 'replacement']) assert.equal(Object.hasOwn(occupants.get(id), 'unconfirmedSpawnFrom'), false, `${id} first seen at ${firstAt}`);
   }
@@ -1638,7 +1693,7 @@ test('dispatch argument syntax and tool status cannot turn an attempt into ances
     tool_response: 'PRIVATE_TOOL_OUTPUT: successful submission',
   }) });
   const pi = (seconds, event) => ({ t: at(seconds), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId: 'child' }) });
-  const summary = tool => summarize([pi(100, 'session_start'), tool, pi(103, 'input'), pi(120, 'agent_end')]);
+  const summary = tool => summarize([pi(100, 'session_start'), tool, pi(103, 'input'), pi(120, 'agent_settled')]);
   const child = tool => summary(tool).find(s => s.session === 'child');
   for (const flags of ['', '--wait --timeout 300000 --until done --until=idle', '--timeout invalid', '--until invalid',
     '--timeout "$MAX_MS"', '--wait --until="$STATE"']) {
@@ -1698,8 +1753,8 @@ test('a resumed Pi session reopens, keeps earlier counts, and can end again', ()
   const timeline = [
     ['session_start', {}], ['input', { text: 'first' }],
     ['tool_execution_end', { toolName: 'bash', input: { command: 'npm test' }, isError: true }],
-    ['agent_end', {}], ['session_shutdown', {}], ['session_start', { reason: 'resume' }],
-    ['input', { text: 'resume work' }], ['session_shutdown', {}],
+    ['agent_settled', { aborted: false }], ['session_shutdown', {}], ['session_start', { reason: 'resume' }],
+    ['input', { text: 'resume work', inputIdle: true }], ['session_shutdown', {}],
   ].map(([event, input], index) => ({ t: new Date(index * 1000).toISOString(), ...core.normalize('pi', { event, sessionId: 'saved-id', ...input }) }));
   assert.equal(summarize(timeline.slice(0, 5))[0].ended, true);
   const [reopened] = summarize(timeline.slice(0, 7));
@@ -1718,7 +1773,11 @@ test('summary distinguishes an observable zero from absent or incomplete coverag
     antigravity: ['toolFails', 'testFails'],
   };
   for (const [harness, s] of byHarness) {
-    assert.deepEqual([s.prompts, s.promptGapMs, s.turns, s.tools], [0, 0, 0, 0], harness);
+    assert.deepEqual([s.prompts, s.tools], [0, 0], harness);
+    for (const key of ['promptGapMs', 'turns']) {
+      if (harness === 'pi') assert.equal(Object.hasOwn(s, key), false, key);
+      else assert.equal(s[key], 0, `${harness}.${key}`);
+    }
     for (const key of new Set(Object.values(coverage).flat())) {
       if (coverage[harness].includes(key)) assert.equal(s[key], key === 'ended' ? false : 0, `${harness}.${key}`);
       else assert.equal(Object.hasOwn(s, key), false, `${harness}.${key}`);
@@ -2147,13 +2206,13 @@ test('pull sizes the successive artifact-sync, guard and telemetry writes as a s
   writeJson(file, padSettings(seed, 'fixture', settingsCap - 2));
   for (const args of [['pull', '--dry-run'], ['pull']]) assertSettingsOverflow(target, args);
   writeJson(file, seed);
-  const projected = new Map(planArtifactSyncSettings(target).map(({ file, value }) => [file, value]));
-  for (const { file, value } of planGuardSettings(target, projected)) projected.set(file, value);
+  const projected = new Map(planArtifactSyncSettings(target).map(write => [write.file, write]));
+  for (const write of planGuardSettings(target, projected)) projected.set(write.file, write);
   const [telemetry] = install.planTelemetry(target, { sourceRoot: ROOT, projected, only: 'claude' });
   const finalSize = Buffer.byteLength(prettySettings(telemetry.next));
   writeJson(file, { ...seed, fixture: 'é'.repeat(Math.floor((settingsCap - finalSize + 4) / 2)) });
-  const actualProjection = new Map(planArtifactSyncSettings(target).map(({ file, value }) => [file, value]));
-  for (const { file, value } of planGuardSettings(target, actualProjection)) actualProjection.set(file, value);
+  const actualProjection = new Map(planArtifactSyncSettings(target).map(write => [write.file, write]));
+  for (const write of planGuardSettings(target, actualProjection)) actualProjection.set(write.file, write);
   assert.ok(install.planTelemetry(target, { sourceRoot: ROOT, only: 'claude' })[0].changed,
     'the same telemetry write would fit if the preceding stages were ignored');
   for (const args of [['pull', '--dry-run'], ['pull']]) assertSettingsOverflow(target, args);
@@ -2175,6 +2234,87 @@ test('optional tracing settings are also bounded in dry-run and before a real pu
   const without = cli(ROOT, ['pull', '--dry-run', '--target', target], env);
   assert.equal(without.status, 0, without.stderr);
   for (const args of [['pull', '--langfuse', '--dry-run'], ['pull', '--langfuse']]) assertSettingsOverflow(target, args, env);
+});
+
+test('a mid-pull tracing refusal and unrelated edits survive version checks or cache preparation', () => {
+  const stub = path.join(tmpDir('tracing-settings-drift-stub'), 'preload.cjs');
+  fs.writeFileSync(stub, `const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const spawn = cp.spawnSync;
+cp.spawnSync = (command, args, options) => {
+  const version = ['pi', 'claude'].includes(command) && args[0] === '--version';
+  const cache = ['npm', 'npm.cmd'].includes(command) && args[0] === 'ci';
+  if (!version && !cache) return spawn(command, args, options);
+  if ((process.env.FIXTURE_PHASE === 'version' && command === 'pi') || (process.env.FIXTURE_PHASE === 'cache' && cache)) {
+    for (const [file, data] of Object.entries(JSON.parse(process.env.FIXTURE_EDITS))) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, data);
+    }
+  }
+  return { status: 0, stdout: command === 'pi' ? '1.10.0' : '2.1.304' };
+};\n`);
+  const enabled = { schema: 1, enabled: true, captureMode: 'metadata-only', runtime: RUNTIME_PATH };
+  const no = prettySettings({ ...enabled, enabled: false });
+  for (const phase of ['version', 'cache']) {
+    for (const change of ['marker', 'native']) {
+      const target = projectFixture(), home = tmpDir('tracing-settings-drift-home');
+      const marker = path.join(target, '.agent-brain/tracing.json');
+      const file = path.join(target, '.pi/settings.json');
+      // For the cache case the existing marker is already normalized: no marker write is planned.
+      if (phase === 'cache') writeJson(marker, enabled);
+      const bytes = change === 'marker' ? no : prettySettings({ fixture: 'a concurrent unrelated edit' });
+      const editedFile = change === 'marker' ? marker : file;
+      const env = {
+        HOME: home, PI_CODING_AGENT_DIR: path.join(home, '.pi'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+        NODE_OPTIONS: `--require=${stub}`, FIXTURE_PHASE: phase, FIXTURE_EDITS: JSON.stringify({ [editedFile]: bytes }),
+      };
+      const out = cli(ROOT, ['pull', '--langfuse', '--target', target], env);
+      assert.equal(out.status, 1, `${phase} / ${change}: ${out.stderr}`);
+      assert.match(out.stderr, /native settings changed since planning/);
+      assert.equal(fs.readFileSync(editedFile, 'utf8'), bytes);
+      assert.doesNotMatch(out.stdout, /Brain tracing:|Legacy project exporters are disabled/);
+      if (phase === 'version') assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), false);
+      else assert.ok(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), 'base steps ran before the cache');
+      if (change === 'native' && phase === 'cache') assert.deepEqual(readJson(marker), enabled);
+    }
+  }
+});
+
+test('a settings edit during staging is not replaced even if its parsed value is unchanged', t => {
+  const target = projectFixture(), file = path.join(target, 'settings.json');
+  writeJson(file, { fixture: true });
+  const plan = planSettingsWrite(file, readSettingsSnapshot(file), { fixture: true, add: 'planned' });
+  const edited = '{"fixture":true}\n';
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (dest, ...args) => {
+    write(dest, ...args);
+    if (typeof dest === 'string' && dest.startsWith(`${file}.`) && dest.endsWith('.tmp')) write(file, edited);
+  });
+  assert.throws(() => applySettingsWrite(plan), { code: 'NATIVE_SETTINGS_CONFLICT' });
+  assert.equal(fs.readFileSync(file, 'utf8'), edited);
+  assert.equal(fs.readdirSync(target).some(name => name.endsWith('.tmp')), false);
+});
+
+test('pull does not overwrite an edit made between two writes to the same settings file', () => {
+  const target = projectFixture(), file = path.join(target, '.claude/settings.json');
+  const spy = path.join(tmpDir('settings-predecessor-spy'), 'preload.cjs');
+  fs.writeFileSync(spy, `const fs = require('node:fs');
+const rename = fs.renameSync;
+fs.renameSync = (temp, dest) => {
+  rename(temp, dest);
+  if (dest === process.env.FIXTURE_SETTINGS) {
+    const written = JSON.parse(fs.readFileSync(dest, 'utf8'));
+    fs.writeFileSync(dest, JSON.stringify({ ...written, fixture: 'kept after first stage' }));
+  }
+};\n`);
+  const out = cli(ROOT, ['pull', '--target', target], { NODE_OPTIONS: `--require=${spy}`, FIXTURE_SETTINGS: file });
+  assert.equal(out.status, 1, out.stderr);
+  assert.match(out.stderr, /native settings changed since planning/);
+  const actual = readJson(file);
+  assert.equal(actual.fixture, 'kept after first stage');
+  assert.match(JSON.stringify(actual), /artifact-sync/);
+  assert.doesNotMatch(JSON.stringify(actual), /guard|telemetry/);
 });
 
 test('CLI help and status are registry-independent, and source registry validation precedes pins or loading', () => {
@@ -2663,6 +2803,41 @@ test('duplicate Codex JSON fields fail pull and onboard before rewriting setting
         assert.deepEqual(fs.existsSync(statePath) ? fs.readFileSync(statePath) : undefined, stateBefore);
         assert.deepEqual(treeSnapshot(target), before);
       }
+    }
+  }
+});
+
+test('Codex preflight rejects unpaired surrogates and preserves valid decoded Unicode pairs', () => {
+  const target = projectFixture(), file = path.join(target, '.codex/hooks.json');
+  const preload = path.join(tmpDir('codex-unicode-spy'), 'preload.cjs');
+  fs.writeFileSync(preload, `const install = require(${JSON.stringify(path.join(ROOT, 'scripts/lib/telemetry-install.js'))});
+install.probe = () => ({ consentRequired: true, reason: 'inert fixture; no execution' });\n`);
+  const env = { NODE_OPTIONS: `--require=${preload}` };
+  assert.equal(cli(ROOT, ['pull', '--target', target], env).status, 0);
+  const declaration = description => `{"description":"${description}","hooks":{"Stop":[{"hooks":[{"type":"command","command":"inert project hook","timeout":18446744073709551615}]}]}}`;
+  const commands = [['pull', '--dry-run'], ['pull'], ['onboard', 'codex']];
+  for (const invalid of [String.raw`inert \uD800`, String.raw`inert \uDC00`, String.raw`inert \uD83D\u0041`]) {
+    fs.writeFileSync(file, declaration(invalid));
+    const snapshot = treeSnapshot(target);
+    for (const args of commands) {
+      const out = cli(ROOT, [...args, '--target', target], env);
+      assert.equal(out.status, 2, `${args}: ${out.stderr}`);
+      assert.match(out.stderr, /unpaired Unicode surrogates \(contents omitted\)/);
+      assert.doesNotMatch(out.stdout, /registered|updated/);
+      assert.deepEqual(treeSnapshot(target), snapshot);
+    }
+  }
+  const paired = declaration(String.raw`inert \uD83D\uDE80 and literal 🚀; escaped slash \\uD800`);
+  for (const args of commands) {
+    fs.writeFileSync(file, paired);
+    const snapshot = treeSnapshot(target);
+    const out = cli(ROOT, [...args, '--target', target], env);
+    assert.equal(out.status, 0, `${args}: ${out.stderr}`);
+    if (args.includes('--dry-run')) assert.deepEqual(treeSnapshot(target), snapshot);
+    else {
+      assert.equal(readJson(file).description, 'inert 🚀 and literal 🚀; escaped slash \\uD800');
+      assert.match(fs.readFileSync(file, 'utf8'), /"timeout": 18446744073709551615/);
+      assert.equal(install.planTelemetry(target, { sourceRoot: ROOT, only: 'codex' })[0].changed, false);
     }
   }
 });

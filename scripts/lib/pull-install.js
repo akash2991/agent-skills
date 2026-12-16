@@ -8,6 +8,7 @@ const { buildBrain } = require('./build-brain');
 const { lstatIfPresent, isWithin, canonicalPath, validateManagedRelPath } = require('./install-paths');
 const { nativePersona } = require('./persona-tools');
 const { planArtifactSyncSettings, applyArtifactSyncSettings } = require('./artifact-sync-settings');
+const { assertInitialSettings } = require('./native-settings');
 const { parseVersion, readBrainVersion, sectionsBetween, formatSections, describeDrift } = require('./brain-version');
 
 const STATE_DIR = '.agent-brain';
@@ -464,6 +465,7 @@ function pullInstall(options = {}) {
     // Finish that preflight before writing even the managed files or install state.
     const additionalSettings = options.planAdditionalSettings?.(targetRoot, plan.settings);
     if (!dryRun) {
+      assertInitialSettings(plan.settings);
       applyPlan(targetRoot, plan);
       applyArtifactSyncSettings(plan.settings);
     }

@@ -410,7 +410,13 @@ function normalize(harness, payload, entry = nativeRegistry().harnesses[harness]
   set('model', pick(payload, ['model', 'modelName', 'model.id'], value => text(value, MODEL)), MODEL);
   if (kind === 'prompt' && entry.promptSource === 'pi-input') {
     if (PI_INPUT_SOURCES.has(payload.source)) event.source = payload.source;
+    const idle = nativeField(payload, 'inputIdle');
+    if (typeof idle === 'boolean') event.inputIdle = idle;
   } else set('source', payload.source, NAME);
+  if (harness === 'pi' && native === 'agent_settled' && kind === 'run.settled') {
+    const aborted = nativeField(payload, 'aborted');
+    if (typeof aborted === 'boolean') event.aborted = aborted;
+  }
   set('reason', pick(payload, ['reason']), NAME);
   if (kind === 'session.start' && entry.sessionStart) {
     const { field, fresh, reopen } = entry.sessionStart;

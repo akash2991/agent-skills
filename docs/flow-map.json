@@ -1145,6 +1145,12 @@
       "summary": "Pi and Claude sessions in an opted-in project become Langfuse observations: bounded local state, then a flushed outbox.",
       "steps": [
         [
+          "Recheck the project tracing marker before and after dependency preparation and before applying planned settings; report a conflict instead of overwriting a new refusal",
+          "det",
+          "scripts/lib/langfuse.js",
+          ""
+        ],
+        [
           "Admit a checkpoint within the 2,048-file / 32 MiB adapter cap, reclaiming expired unreferenced state first",
           "det",
           "runtime/langfuse/flow.cjs",
@@ -1293,6 +1299,12 @@
           ""
         ],
         [
+          "Reject duplicate members and decoded unpaired surrogates in Codex JSON; keep valid Unicode and exact native numeric spellings",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
           "Set onFailure to continue only for the managed Claude telemetry PermissionRequest command; leave permission decisions and other handlers unchanged",
           "det",
           "scripts/lib/telemetry-install.js",
@@ -1335,6 +1347,12 @@
           ""
         ],
         [
+          "Count Pi completions only from final settlement, time gaps only to idle input, and never promote historical attempt ends to settlement",
+          "det",
+          "runtime/telemetry/read.cjs",
+          ""
+        ],
+        [
           "Skip telemetry registration when safe reads or ownership checks are unsupported, while leaving base pull available",
           "det",
           "scripts/agent-brain.js",
@@ -1353,7 +1371,7 @@
           ""
         ],
         [
-          "Use the same size limit for verified descriptor reads and actual settings writes; leave unchanged inputs untouched",
+          "Use the same size limit for verified reads and writes; leave unchanged inputs untouched and refuse drift from the expected predecessor bytes or absence before replacement",
           "det",
           "scripts/lib/native-settings.js",
           ""

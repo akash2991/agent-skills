@@ -13,7 +13,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { readSettings, readProjectedSettings, settingsChanged, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
+const { readSettings, readProjectedSettings, planSettingsWrite, applySettingsWrite, assertInitialSettings,
+  mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
 const { checkout, hasToolOutcomeSignal, physicalDirectory, usesPinnedLauncher } = require('../../runtime/telemetry/core.cjs');
 
@@ -313,9 +314,9 @@ const optionalU64 = value => {
   return unsigned(source) && BigInt(source) <= U64_MAX;
 };
 
-// Scan complete string and container tokens before JSON.parse can collapse duplicate members.
-// JSON.parse still validates the grammar and decodes keys (including equivalent Unicode escapes).
-function hasDuplicateMembers(input) {
+// Check decoded strings (including keys) before JSON.parse can collapse duplicate members.
+// Valid UTF-8 bytes can still encode a JSON escape for a surrogate without its pair.
+function codexStringIssue(input) {
   const stack = [];
   const colon = /[ \t\r\n]*:/y;
   for (const match of input.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g)) {
@@ -323,26 +324,30 @@ function hasDuplicateMembers(input) {
     if (token === '{') stack.push(new Set());
     else if (token === '[') stack.push(null);
     else if (token === '}' || token === ']') stack.pop();
-    else if (stack.at(-1)) {
+    else {
+      const text = JSON.parse(token);
+      if (!text.isWellFormed()) return 'unpaired Unicode surrogates';
+      const members = stack.at(-1);
+      if (!members) continue;
       colon.lastIndex = match.index + token.length;
       if (!colon.test(input)) continue;
-      const key = JSON.parse(token);
-      const members = stack.at(-1);
-      if (members.has(key)) return true;
-      members.add(key);
+      if (members.has(text)) return 'duplicate JSON fields';
+      members.add(text);
     }
   }
-  return false;
+  return null;
 }
 
 // Preserve numeric spelling: Serde distinguishes `5` from `5.0`, and JavaScript numbers round some u64/i64 fields.
 function parseCodexHookSettings(bytes) {
+  let issue;
   try {
     const input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    if (!hasDuplicateMembers(input)) return JSON.parse(input, (_key, value, context) =>
+    issue = codexStringIssue(input);
+    if (!issue) return JSON.parse(input, (_key, value, context) =>
       typeof value === 'number' && context.source !== JSON.stringify(value) ? JSON.rawJSON(context.source) : value);
   } catch { throw new Error('Native settings must contain valid JSON (contents omitted)'); }
-  throw new Error('Codex settings must not contain duplicate JSON fields (contents omitted)');
+  throw new Error(`Codex settings must not contain ${issue} (contents omitted)`);
 }
 
 // Matches the representable-in-TOML check on the pinned Codex MCP hook input (including nested values).
@@ -502,8 +507,9 @@ function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registr
     const file = path.join(installRoot, entry.config);
     assertSettingsParents(installRoot, file);
     const current = readProjectedSettings(projected, file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
-    const next = MERGE[entry.format](current, name, entry, dir, installRoot);
-    plan.push({ harness: name, label: entry.label, rel: entry.config, file, next, changed: settingsChanged(file, current, next) });
+    const next = MERGE[entry.format](current.value, name, entry, dir, installRoot);
+    const write = planSettingsWrite(file, current, next);
+    plan.push({ harness: name, label: entry.label, rel: entry.config, file, next, changed: !!write, write });
   }
   if (only && !plan.length) throw new Error(`Unknown harness: ${only}. Known: ${Object.keys(registry.harnesses).join(', ')}`);
   return plan;
@@ -547,7 +553,9 @@ function codexDeclarationNotice(target, dir, entry) {
 }
 
 function applyTelemetry(plan) {
-  for (const item of plan) if (item.changed) atomicJSON(item.file, item.next);
+  const writes = plan.flatMap(({ write }) => write ? [write] : []);
+  assertInitialSettings(writes);
+  for (const write of writes) applySettingsWrite(write);
   const written = plan.filter(item => item.changed).map(item => item.rel);
   return `Factory telemetry: registered for ${plan.map(item => item.harness).join(', ')}${written.length ? `; updated ${written.join(', ')}` : '; already registered'}.`;
 }
@@ -702,6 +710,11 @@ function coverage(entry) {
   if (kinds.has('tool.fail')) kinds.add('tool');
   if (kinds.has('tool') && hasToolOutcomeSignal(entry)) kinds.add('toolOutcome');
   const labels = { ...CANONICAL };
+  if (entry.format === 'pi-extension') {
+    delete labels['turn.end'];
+    labels['run.start'] = 'run starts';
+    labels['run.settled'] = 'settled runs (Pi 1.10.0+)';
+  }
   if (entry.toolOutcome === 'isError') labels.toolOutcome = 'final reported tool status';
   if (entry.stopContinuations === true) labels.prompt = 'prompt proxy (when turn boundaries are known)';
   if (entry.separateSubagentSessions === true) {

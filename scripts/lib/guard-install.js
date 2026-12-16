@@ -8,7 +8,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { readProjectedSettings, settingsChanged, atomicJSON } = require('./native-settings');
+const { readProjectedSettings, planSettingsWrite, applySettingsWrite } = require('./native-settings');
 
 const GUARD_PATH = '.agent-brain/guard';
 const CLAUDE_GUARD_MATCHER = '^(?:Bash|Monitor)$';
@@ -34,9 +34,12 @@ function checkGuardSettings(target, projected) {
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe harness settings path: ${rel}`);
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  const claude = readProjectedSettings(projected, path.join(target, '.claude/settings.json'));
-  const pi = readProjectedSettings(projected, path.join(target, '.pi/settings.json'));
-  const agy = readProjectedSettings(projected, path.join(target, '.agents/hooks.json'));
+  const snapshots = {
+    claude: readProjectedSettings(projected, path.join(target, '.claude/settings.json')),
+    pi: readProjectedSettings(projected, path.join(target, '.pi/settings.json')),
+    agy: readProjectedSettings(projected, path.join(target, '.agents/hooks.json')),
+  };
+  const { claude: { value: claude }, pi: { value: pi }, agy: { value: agy } } = snapshots;
   if (claude.hooks !== undefined && (!claude.hooks || typeof claude.hooks !== 'object' || Array.isArray(claude.hooks))) throw new Error('Invalid Claude hook settings: hooks must be an object');
   const pre = claude.hooks && claude.hooks.PreToolUse;
   if (pre !== undefined && !Array.isArray(pre)) throw new Error('Invalid Claude hook settings: PreToolUse must be an array');
@@ -50,7 +53,7 @@ function checkGuardSettings(target, projected) {
       for (const entry of own.PreToolUse) if (!entry || typeof entry !== 'object' || !Array.isArray(entry.hooks)) throw new Error(`Invalid Antigravity hook settings: each ${AGY_HOOK_NAME}.PreToolUse entry needs a hooks array`);
     }
   }
-  return { claude, pi, agy };
+  return { claude, pi, agy, snapshots };
 }
 
 // The settings with exactly one guard entry each, at the position of the first existing one, else at the end.
@@ -94,7 +97,8 @@ function planGuardSettings(target, projected) {
   const writes = [];
   for (const [key, rel] of [['claude', '.claude/settings.json'], ['pi', '.pi/settings.json'], ['agy', '.agents/hooks.json']]) {
     const file = path.join(target, rel);
-    if (settingsChanged(file, current[key], next[key])) writes.push({ file, rel, value: next[key] });
+    const write = planSettingsWrite(file, current.snapshots[key], next[key]);
+    if (write) writes.push({ ...write, rel });
   }
   return writes;
 }
@@ -105,7 +109,7 @@ function installGuard(target, writes) {
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Branch guard file is not a regular file: ${GUARD_PATH}/${file}`);
   }
   writes ??= planGuardSettings(target);
-  for (const { file, value } of writes) atomicJSON(file, value);
+  for (const write of writes) applySettingsWrite(write);
   const written = writes.map(({ rel }) => rel);
   return `Branch guard: registered in .claude/settings.json (PreToolUse on Bash, Monitor), .pi/settings.json (extension), and .agents/hooks.json (Antigravity PreToolUse on run_command)${written.length ? `; updated ${written.join(', ')}` : '; already registered'}.`;
 }

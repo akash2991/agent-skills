@@ -41,6 +41,8 @@ module.exports = function factoryTelemetry(pi, { createWriter } = {}) {
           model: ctx?.model?.id,
           text: typeof event?.text === 'string' ? event.text : undefined,
           source: event?.source,
+          inputIdle: native === 'input' ? ctx.isIdle?.() : undefined,
+          aborted: native === 'agent_settled' ? event?.aborted : undefined,
           toolName: event?.toolName,
           toolCallId: event?.toolCallId,
           input,

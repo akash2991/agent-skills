@@ -6,7 +6,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { readSettings, settingsChanged, atomicJSON } = require('./native-settings');
+const { readSettingsSnapshot, planSettingsWrite, applySettingsWrite } = require('./native-settings');
 
 const CLAUDE_COMMAND = 'f="$CLAUDE_PROJECT_DIR/.claude/skills/documentation/scripts/artifact-sync.js"; [ ! -f "$f" ] || node "$f" hook';
 const CLAUDE_READ_COMMAND = 'f="$CLAUDE_PROJECT_DIR/.claude/skills/documentation/scripts/artifact-context.cjs"; [ ! -f "$f" ] || node "$f" || true';
@@ -18,7 +18,7 @@ const AGY_HOOK_NAME = 'agent-brain-artifact-sync';
 const AGY_COMMAND = 'f="./skills/documentation/scripts/artifact-sync.js"; if [ -f "$f" ]; then node "$f" hook --json; else printf \'{}\\n\'; fi';
 
 function readJson(file) {
-  return readSettings(file, {}, bytes => {
+  return readSettingsSnapshot(file, {}, bytes => {
     try { return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
     catch { throw new Error(`${file} is not valid JSON`); }
   });
@@ -97,18 +97,18 @@ function planArtifactSyncSettings(targetRoot) {
   const claudeBefore = readJson(claudeFile);
   const piBefore = readJson(piFile);
   const agyBefore = readJson(agyFile);
-  const writes = [];
-  const claude = mergeClaude(claudeBefore);
-  const pi = mergePi(piBefore);
-  const agy = mergeAgy(agyBefore);
-  if (settingsChanged(claudeFile, claudeBefore, claude)) writes.push({ rel: '.claude/settings.json', file: claudeFile, value: claude });
-  if (settingsChanged(piFile, piBefore, pi)) writes.push({ rel: '.pi/settings.json', file: piFile, value: pi });
-  if (settingsChanged(agyFile, agyBefore, agy)) writes.push({ rel: '.agents/hooks.json', file: agyFile, value: agy });
-  return writes;
+  return [
+    [claudeFile, claudeBefore, mergeClaude, '.claude/settings.json'],
+    [piFile, piBefore, mergePi, '.pi/settings.json'],
+    [agyFile, agyBefore, mergeAgy, '.agents/hooks.json'],
+  ].flatMap(([file, before, merge, rel]) => {
+    const write = planSettingsWrite(file, before, merge(before.value));
+    return write ? [{ ...write, rel }] : [];
+  });
 }
 
 function applyArtifactSyncSettings(writes) {
-  for (const { file, value } of writes) atomicJSON(file, value, { newMode: 0o640 });
+  for (const write of writes) applySettingsWrite(write, { newMode: 0o640 });
 }
 
 module.exports = { CLAUDE_COMMAND, CLAUDE_READ_COMMAND, PI_EXTENSION, AGY_HOOK_NAME, AGY_COMMAND, mergeClaude, mergePi, mergeAgy, planArtifactSyncSettings, applyArtifactSyncSettings };

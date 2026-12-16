@@ -5,7 +5,7 @@ const path = require('path');
 const { pullInstall, installStatus } = require('./lib/pull-install');
 const { RUNTIME_PATH, planLangfuseSettings, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
 const { GUARD_PATH, checkGuardSettings, planGuardSettings, installGuard } = require('./lib/guard-install');
-const { atomicJSON } = require('./lib/native-settings');
+const { atomicJSON, assertInitialSettings } = require('./lib/native-settings');
 const { isWithin } = require('./lib/install-paths');
 
 const SOURCE_ROOT = path.resolve(__dirname, '..');
@@ -213,13 +213,17 @@ try {
   const result = pullInstall({
     target: parsed.target, dryRun: parsed.dryRun,
     planAdditionalSettings(target, artifacts) {
-      const projected = new Map(artifacts.map(({ file, value }) => [file, value]));
+      const projected = new Map(artifacts.map(write => [write.file, write]));
       const guard = planGuardSettings(target, projected);
-      for (const { file, value } of guard) projected.set(file, value);
+      for (const write of guard) projected.set(write.file, write);
       const telemetryPlan = registry ? telemetry.planTelemetry(target, { registry, projected }) : [];
-      for (const item of telemetryPlan) if (item.changed) projected.set(item.file, item.next);
+      const telemetryWrites = telemetryPlan.flatMap(({ write }) => write ? [write] : []);
+      for (const write of telemetryWrites) projected.set(write.file, write);
       const tracing = parsed.langfuse ? planLangfuseSettings(target, tracingOptions, projected) : null;
-      if (tracing && !parsed.dryRun) preflightLangfuse(target, undefined, tracingOptions, tracing);
+      if (!parsed.dryRun) {
+        if (tracing) preflightLangfuse(target, undefined, tracingOptions, tracing);
+        assertInitialSettings([...artifacts, ...guard, ...telemetryWrites, ...(tracing ? [tracing.marker, ...tracing.writes] : [])]);
+      }
       return { guard, telemetryPlan, tracing };
     },
   });
@@ -241,5 +245,5 @@ try {
   }
 } catch (err) {
   console.error(err.message);
-  process.exit(err.code === 'PULL_CONFLICT' ? 1 : 2);
+  process.exit(['PULL_CONFLICT', 'NATIVE_SETTINGS_CONFLICT'].includes(err.code) ? 1 : 2);
 }
