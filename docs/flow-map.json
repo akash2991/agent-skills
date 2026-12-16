@@ -583,7 +583,7 @@
           "W12"
         ],
         [
-          "Materialize the private worktree without changing the caller’s sparse checkout. Verify the materialized bytes of mapped regular files against Git blobs, including unchanged inputs, then pass eligible scopes in a temporary manifest: changes since compatible landed evidence, or the full mapping for retries and missing or unusable evidence",
+          "Materialize the private worktree without changing the caller’s sparse checkout. Verify mapped regular files against Git blobs, including unchanged inputs. Omit artifacts with compatible landed evidence and no source changes. Pass remaining scopes in a temporary manifest: changed sources, or the full mapping for retries and missing or unusable evidence",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"

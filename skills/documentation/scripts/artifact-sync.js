@@ -680,6 +680,7 @@ function inspectionScopes(root, head, due) {
       && !changedFiles([proof.commit, head], root).some(f => paths.has(f));
     const files = continuous ? changedFiles([proof.source, head], root) : [...tracked.keys()];
     const sources = dueEntries([entry], files)[0]?.changed || [];
+    if (continuous && !sources.length) continue; // Already inspected; a full retry never reuses a proof.
     const selected = new Set(sources);
     const gitlinks = links.filter(l => l.mode === '160000' && selected.has(l.file)).map(({ file, oid }) => ({ file, oid }));
     const present = sources.filter(f => tracked.has(f));
@@ -771,8 +772,12 @@ function run({ root, branch, head, token }, deps = {}) {
     const recordSkips = entries => writeState(dir, branch, { pending: [...skipped, ...entries.flatMap(d => d.retry || [])] });
     if (skipped.length) recordSkips(eligible);
     if (!eligible.length) {
-      writeState(dir, branch, { attempted: head, error: null });
-      return `no eligible artifacts${skipDetails(skipped)}`;
+      if (skipped.length) {
+        writeState(dir, branch, { attempted: head, error: null });
+        return `no eligible artifacts${skipDetails(skipped)}`;
+      }
+      writeState(dir, branch, { synced: head, ...keep, pending: [], error: null });
+      return 'artifacts already current';
     }
     const repo = deps.repo || originRepo(root);
     // One path per line for paged readers, no path list in argv. Exclusive creation never clobbers a checkout
@@ -856,8 +861,8 @@ function run({ root, branch, head, token }, deps = {}) {
       const made = exec('gh', ['pr', 'create', '--repo', repo, '--base', branch, '--head', name, '--title', title, '--body', prBody({ branch, base, head, due, ticket })], { cwd: wt.dir, encoding: 'utf8' });
       if (made.error || made.status !== 0) throw new Error(`pushed ${name}, but gh pr create failed: ${made.error ? made.error.message : (made.stderr || '').trim()}`);
       pr = (made.stdout || '').trim();
-    } else if (skipped.length || retries.length) {
-      // The previous body may still advertise an artifact we just skipped, or omit a repaired one.
+    } else if (due.length !== scheduled.length || retries.length) {
+      // The previous body may advertise a blocked or already-covered artifact, or omit a repaired one.
       const updated = exec('gh', ['pr', 'edit', pr, '--repo', repo, '--body', prBody({ branch, base, head, due, ticket })], { cwd: wt.dir, encoding: 'utf8' });
       if (updated.error || updated.status !== 0) throw new Error(`pushed ${name}, but gh pr edit failed: ${updated.error ? updated.error.message : (updated.stderr || '').trim()}`);
     }

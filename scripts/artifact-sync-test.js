@@ -674,6 +674,45 @@ test('mixed publications and no-ops keep an opaque mapping pending until a full 
   assert.deepEqual(sync.plan(r.root, {}).due, []);
 });
 
+test('an unrelated push after a partial land leaves only the blocked mapping pending, without running any updater', () => {
+  const r = repo(), cfg = structuredClone(CONFIG);
+  const [blocked, , healthy] = cfg.artifacts;
+  for (const a of [blocked, healthy]) a.then = `echo ${a.path} >> "$(git rev-parse --git-common-dir)/renders" && ${a.then}`;
+  const renders = () => fs.readFileSync(path.join(r.root, '.git/renders'), 'utf8').trim().split('\n');
+  fs.writeFileSync(path.join(r.root, 'models.json'), JSON.stringify(cfg));
+  fs.writeFileSync(path.join(r.root, 'README.md'), 'unrelated\n');
+  const link = 'src/vendor';
+  fs.symlinkSync('../lib', path.join(r.root, link));
+  git(['add', '-A'], r.root);
+  const mixed = pushChange(r.root, 'lib/x.js');
+  runIt(r, { head: mixed, edit: cwd => fs.writeFileSync(path.join(cwd, healthy.path), '{"ok":true}\n') });
+  const partial = readState(r.root);
+  land(r);
+
+  const head = pushChange(r.root, 'README.md'), calls = [];
+  assert.deepEqual(sync.plan(r.root).due.map(d => d.path), [blocked.path, healthy.path]);
+  assert.match(runIt(r, { head, calls }), /no eligible artifacts; skipped docs\/map.md: unsupported source symlink src\/vendor/);
+  assert.deepEqual(calls, [], 'neither model nor gh was called');
+  assert.deepEqual(renders(), [healthy.path], 'no renders since the partial publication');
+  assert.equal(remote(r.root, `${BRANCH}-artifacts`), partial.published);
+  assert.equal(context(r.root, healthy.path).status, 'current');
+  const state = readState(r.root);
+  assert.deepEqual(state.pending, [{ path: blocked.path, file: link, reason: 'unsupported source symlink' }]);
+  assert.equal(state.attempted, head);
+  assert.notEqual(state.synced, head);
+  assert.equal(state.baseline, partial.baseline);
+
+  git(['rm', link], r.root); // not a matching .js path
+  git(['commit', '-qm', 'remove obstruction only'], r.root);
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  const repaired = git(['rev-parse', 'HEAD'], r.root);
+  runIt(r, { head: repaired, calls });
+  assert.deepEqual(calls[0].scopes.map(s => [s.path, s.since, s.present]), [[blocked.path, null, ['src/a.js', 'src/b.js']]]);
+  assert.deepEqual(renders(), [healthy.path, blocked.path]);
+  const body = calls.find(c => c.args[1] === 'create').args.at(-1);
+  assert.ok(body.includes(blocked.path) && !body.includes(healthy.path));
+});
+
 test('a scope manifest cannot overwrite an existing checkout path or be replaced by the updater', t => {
   const r = repo();
   const id = require('node:crypto').randomUUID();
@@ -998,6 +1037,23 @@ test('context CLI reads a landed per-artifact inspection in a fresh clone, not a
   assert.equal(read('not-mapped').status, 'unknown');
   assert.equal(spawnSync(process.execPath, [cli, 'context'], { cwd: fresh }).status, 2);
   assert.equal(git(['status', '--porcelain'], fresh), '');
+});
+
+test('a fresh scheduler settles an already-covered tip without launching the updater', () => {
+  const r = repo();
+  runIt(r);
+  land(r);
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  const root = path.join(r.top, 'scheduler');
+  git(['clone', '-qb', BRANCH, r.origin, root], r.top);
+  const { due, head } = sync.plan(root), calls = [];
+  assert.deepEqual(due.map(d => d.path), ['docs/map.md']);
+  assert.equal(runIt({ root, head }, { calls }), 'artifacts already current');
+  assert.deepEqual(calls, []);
+  const state = readState(root);
+  assert.equal(state.synced, head);
+  assert.equal(state.baseline, head);
+  assert.deepEqual(state.pending, []);
 });
 
 test('release-only clone keeps a merged inspection after topic cleanup', () => {
