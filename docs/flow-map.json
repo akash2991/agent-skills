@@ -595,7 +595,7 @@
           "W12"
         ],
         [
-          "Render only eligible artifacts, reject other edits, and publish one checked commit on the tip in the artifact PR. A partial run does not advance the branch-wide baseline",
+          "Render only eligible artifacts, reject other edits, and verify the committed tree and unique inspection trailer before publishing the artifact PR. A partial run does not advance the branch-wide baseline",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"

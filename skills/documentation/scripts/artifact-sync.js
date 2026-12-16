@@ -442,8 +442,20 @@ function checkPublication(cwd, head, commit, allowed) {
 // v3 did not bind the materialized source and artifact bytes to the blobs in the receipt's trees.
 const INSPECTION = 'W12-Inspection-v4: ';
 
-function commitMessage({ due, head, branch, tree, touched, ticket, sync }) {
+function inspectionValue({ due, head, branch, tree, touched }) {
   const artifacts = due.filter(d => [d.path, ...(d.outputs || [])].some(f => touched.includes(f))).map(d => d.path);
+  return JSON.stringify({ source: head, tree, branch, artifacts });
+}
+
+// Git identifies the trailer block (not matching prose). NUL separates duplicates and cannot occur in JSON.
+function committedInspection(root, commit) {
+  const key = INSPECTION.slice(0, -2);
+  const value = git(['-c', 'trailer.separators=:', 'show', '-s', `--format=%(trailers:key=${key},valueonly,unfold,separator=%x00)`, commit], root);
+  return value && !value.includes('\0') ? value : null;
+}
+
+function commitMessage(opts) {
+  const { due, head, ticket, sync } = opts;
   return [
     `docs(artifacts): bring ${due.length} artifact${due.length === 1 ? '' : 's'} up to date with ${head.slice(0, 7)}${ticket ? ` [${ticket}]` : ''}`,
     '',
@@ -453,7 +465,7 @@ function commitMessage({ due, head, branch, tree, touched, ticket, sync }) {
     `Model: ${sync.model}`,
     `Thinking-effort: ${sync.effort}`,
     `Harness: ${sync.harness}`,
-    `${INSPECTION}${JSON.stringify({ source: head, tree, branch, artifacts })}`,
+    `${INSPECTION}${inspectionValue(opts)}`,
   ].join('\n');
 }
 
@@ -583,10 +595,10 @@ function inspection(root, artifact) {
   // Do not look at other tips, the scheduler's watermark, an attempted sync, or the last edit of the doc.
   const candidates = lines(git(['log', '--topo-order', '--format=%H', `--grep=^${INSPECTION}`, 'HEAD'], root));
   for (const commit of candidates) {
-    const trailer = git(['log', '-1', '--format=%B', commit], root).split('\n').pop();
-    if (!trailer.startsWith(INSPECTION)) continue;
+    const value = committedInspection(root, commit);
+    if (!value) continue;
     let proof;
-    try { proof = JSON.parse(trailer.slice(INSPECTION.length)); } catch { continue; }
+    try { proof = JSON.parse(value); } catch { continue; }
     if (!Array.isArray(proof?.artifacts) || !proof.artifacts.includes(artifact.path)) continue;
     const [tree, parent] = git(['show', '-s', '--format=%T%n%P', commit], root).split('\n');
     if (tree !== proof.tree || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(parent) || parent !== proof.source || !landed(root, commit, proof.branch)) continue;
@@ -830,9 +842,11 @@ function run({ root, branch, head, token }, deps = {}) {
         pending: [...skipped, ...retries.filter(r => r.resolvedBy)], error: null });
       return `${!due.length ? 'no eligible artifacts' : skipped.length ? 'eligible artifacts unchanged' : 'artifacts already current'}${report}`;
     }
-    execFileSync('git', ['commit', '--quiet', '-F', '-'], { cwd: wt.dir, input: commitMessage({ due, head, branch, tree, touched, ticket, sync: config.sync }), env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const receipt = { due, head, branch, tree, touched, ticket, sync: config.sync };
+    execFileSync('git', ['commit', '--quiet', '-F', '-'], { cwd: wt.dir, input: commitMessage(receipt), env, stdio: ['pipe', 'pipe', 'pipe'] });
     const commit = git(['rev-parse', 'HEAD'], wt.dir);
     checkPublication(wt.dir, head, commit, allowed);
+    if (committedInspection(wt.dir, commit) !== inspectionValue(receipt)) throw new Error('the committed inspection receipt is missing, ambiguous, or changed; not pushed');
     if (git(['rev-parse', `${commit}^{tree}`], wt.dir) !== tree) throw new Error('the artifact tree changed during commit; not pushed');
     // <branch>-artifacts is replaced only when it is absent or still holds what this clone last published.
     checkTip(); // the code branch may have moved while the agent worked

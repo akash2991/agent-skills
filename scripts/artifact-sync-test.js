@@ -918,6 +918,55 @@ test('old receipts cannot establish freshness or narrow a new inspection; remapp
   assert.equal(context(r.root, 'docs/map.html').status, 'current');
 });
 
+function alterReceipt(message, mode) {
+  const line = message.split('\n').find(s => s.startsWith('W12-Inspection-v4: '));
+  if (!line) return message;
+  if (mode === 'sign') return message.trimEnd() + '\nSigned-off-by: Reviewer <t@example.com>\n';
+  if (mode === 'remove') return message.replace(line, '');
+  if (mode === 'duplicate') return message.replace(line, `${line}\n${line}`);
+  if (mode === 'body') return message.trimEnd() + '\n\nThis final paragraph is not a trailer block.\n';
+  return message.replace(line, 'W12-Inspection-v4: {}');
+}
+
+function receiptHook(r, mode) {
+  fs.writeFileSync(path.join(r.root, '.git/hooks/commit-msg'), `#!/usr/bin/env node\nconst fs = require('fs'); const f = process.argv[2]; fs.writeFileSync(f, (${alterReceipt.toString()})(fs.readFileSync(f, 'utf8'), ${JSON.stringify(mode)}));\n`, { mode: 0o755 });
+}
+
+test('a sign-off after the receipt preserves landed evidence and incremental inspection', () => {
+  const r = repo();
+  receiptHook(r, 'sign');
+  runIt(r);
+  land(r);
+  assert.match(git(['log', '-1', '--format=%B'], r.root), /Signed-off-by:.*$/);
+  for (const f of ['docs/map.md', 'docs/map.html']) {
+    const report = context(r.root, f);
+    assert.equal(report.status, 'current');
+    assert.equal(report.inspectedSourceCommit, r.head);
+  }
+  assert.equal(promptedRun(r, 'claude', pushChange(r.root, 'src/b.js')).scopes[0].since, r.head);
+});
+
+test('a hook cannot publish a removed, repeated, modified or body-only receipt', () => {
+  for (const mode of ['remove', 'duplicate', 'change', 'body']) {
+    const r = repo();
+    receiptHook(r, mode);
+    assert.throws(() => runIt(r), /inspection receipt.*not pushed/, mode);
+    assert.equal(remote(r.root, `${BRANCH}-artifacts`), '', mode);
+    assert.ok(!readState(r.root).published, mode);
+  }
+});
+
+test('reader rejects matching prose and ambiguous or malformed historical trailers', () => {
+  const r = repo();
+  runIt(r);
+  land(r);
+  const original = git(['log', '-1', '--format=%B'], r.root);
+  for (const mode of ['body', 'duplicate', 'change']) {
+    git(['commit', '-q', '--amend', '-m', alterReceipt(original, mode)], r.root);
+    assert.equal(context(r.root).status, 'unknown', mode);
+  }
+});
+
 // Recreate a landed receipt with the right parent, tree, and mapping but an invalid publication diff.
 function landMalformedReceipt(r) {
   const entry = CONFIG.artifacts[0], extra = 'outside.txt';
