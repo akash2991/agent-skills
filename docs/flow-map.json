@@ -1293,6 +1293,12 @@
           ""
         ],
         [
+          "Set onFailure to continue only for the managed Claude telemetry PermissionRequest command; leave permission decisions and other handlers unchanged",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
           "Verify candidate collector bytes for Codex and other installation-layout hooks against command pins before reading native input; decline if verification fails",
           "det",
           "scripts/lib/telemetry-install.js",

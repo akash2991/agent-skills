@@ -398,7 +398,8 @@ function mergeClaudeHooks(settings, name, entry, dir, target) {
       }
     }
     const wanted = Object.hasOwn(entry.events, event) ? { hooks: [{ type: 'command', command,
-      timeout: event === 'SessionEnd' ? entry.sessionEndTimeout || HOOK_TIMEOUT : HOOK_TIMEOUT }] } : undefined;
+      timeout: event === 'SessionEnd' ? entry.sessionEndTimeout || HOOK_TIMEOUT : HOOK_TIMEOUT,
+      ...(name === 'claude' && !codex && event === 'PermissionRequest' ? { onFailure: 'continue' } : {}) }] } : undefined;
     const owned = hook => ownsHook(hook, name, entry, target);
     const merged = codex ? mergeCodexHookGroups(groups, owned, wanted, `${entry.config} hooks.${event}`) : mergeOwnedHookGroups(groups, owned, wanted);
     if (!merged.length && groups.length) delete hooks[event]; else hooks[event] = merged;

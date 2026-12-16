@@ -1719,6 +1719,54 @@ test('Claude and Codex preserve launcher look-alikes, empty lists/groups, and th
   }
 });
 
+test('only the owned Claude telemetry PermissionRequest handler continues the native permission process on failure', () => {
+  const { CLAUDE_GUARD_MATCHER, CLAUDE_GUARD_COMMAND } = require('./lib/guard-install');
+  const target = projectFixture();
+  const claudeFile = path.join(target, harnesses.claude.config);
+  const codexFile = path.join(target, harnesses.codex.config);
+  const guard = { matcher: CLAUDE_GUARD_MATCHER, hooks: [{ type: 'command', command: CLAUDE_GUARD_COMMAND, timeout: 10 }] };
+  const blocking = { type: 'command', command: './project-policy.sh', onFailure: 'block' };
+  const foreignDefault = { type: 'command', command: './project-audit.sh' };
+  const foreign = { hooks: [blocking, foreignDefault] };
+  const assertPolicy = (settings, name, dir, root) => {
+    const command = install.hookCommand(name, harnesses[name], dir, root);
+    for (const event of Object.keys(harnesses[name].events)) {
+      const owned = settings.hooks[event].flatMap(group => group.hooks).filter(hook => hook.command === command);
+      assert.equal(owned.length, 1, `${name} ${event}`);
+      if (name === 'claude' && event === 'PermissionRequest') assert.equal(owned[0].onFailure, 'continue');
+      else assert.equal(Object.hasOwn(owned[0], 'onFailure'), false, `${name} ${event}`);
+    }
+  };
+  for (const name of ['claude', 'codex']) assertPolicy(readJson(path.join(ROOT, harnesses[name].config)), name, install.SOURCE_PATH, ROOT);
+  const plan = () => install.planTelemetry(target, { sourceRoot: ROOT });
+  writeJson(claudeFile, { hooks: { PreToolUse: [guard], PermissionRequest: [foreign] } });
+  install.applyTelemetry(plan());
+  const fresh = readJson(claudeFile);
+  assertPolicy(fresh, 'claude', install.TELEMETRY_PATH, target);
+  assertPolicy(readJson(codexFile), 'codex', install.TELEMETRY_PATH, target);
+  assert.deepEqual(fresh.hooks.PreToolUse, [guard]);
+  assert.deepEqual(fresh.hooks.PermissionRequest[0], foreign);
+
+  // Inert declaration for an earlier managed command sharing a slot with a project's hooks.
+  const [managed] = fresh.hooks.PermissionRequest[1].hooks;
+  const { onFailure: _oldPolicy, ...legacy } = managed;
+  fresh.hooks.PermissionRequest = [{ hooks: [blocking, legacy, foreignDefault] }];
+  writeJson(claudeFile, fresh);
+  install.applyTelemetry(plan());
+  const upgraded = readJson(claudeFile);
+  assert.deepEqual(upgraded.hooks.PermissionRequest, [{ hooks: [blocking, managed, foreignDefault] }]);
+  assert.deepEqual(upgraded.hooks.PreToolUse, [guard]);
+  const freeze = new Date('2001-01-01T00:00:00Z');
+  const files = [claudeFile, codexFile];
+  const bytes = files.map(file => fs.readFileSync(file));
+  for (const file of files) fs.utimesSync(file, freeze, freeze);
+  const repeat = plan();
+  assert.ok(repeat.every(item => !item.changed));
+  install.applyTelemetry(repeat);
+  assert.deepEqual(files.map(file => fs.readFileSync(file)), bytes);
+  for (const file of files) assert.equal(fs.statSync(file).mtimeMs, freeze.getTime(), file);
+});
+
 test('an invalid or unsafe settings file is refused before anything is written', () => {
   for (const [rel, body, message] of [
     ['.claude/settings.json', '{"hooks": []}', /hooks must be an object/],
