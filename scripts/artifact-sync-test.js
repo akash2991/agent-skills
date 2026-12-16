@@ -598,6 +598,11 @@ test('a directory link above a mapped path is unsupported locally, staged, and i
   fs.unlinkSync(src);
   fs.renameSync(saved, src);
   fs.symlinkSync(r.top, file); // outside the checkout; never enumerate or read through it
+  const exclude = path.join(r.root, '.git/info/exclude');
+  const original = fs.readFileSync(exclude);
+  fs.appendFileSync(exclude, '\n/src/vendor\n');
+  assert.equal(context(r.root).status, 'current', 'a wholly ignored link does not expand Git-visible source coverage');
+  fs.writeFileSync(exclude, original);
   const unsupported = () => {
     const report = context(r.root);
     assert.equal(report.status, 'unknown');
