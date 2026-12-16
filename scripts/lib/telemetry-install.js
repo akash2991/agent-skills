@@ -79,6 +79,12 @@ function assertDistinctConfig(config, others) {
   }
 }
 
+function unsupportedReason() {
+  const { O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+  return O_NONBLOCK && O_NOFOLLOW && typeof process.geteuid === 'function' ? null
+    : 'this platform lacks the safe file-open flags or POSIX ownership checks required by telemetry';
+}
+
 function readRegistryBytes(file) {
   const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
   if (!O_NONBLOCK || !O_NOFOLLOW) throw new Error(`Cannot safely open telemetry registry: ${file}`);
@@ -588,9 +594,20 @@ function trustedProbeTools() {
   } catch { return null; }
 }
 
+const PI_PROBE = `
+(async () => {
+  const handlers = {};
+  require(process.argv[1])({ on: (event, handler) => { handlers[event] = handler; } });
+  const ctx = { cwd: process.cwd(), sessionManager: { getSessionId: () => 'onboard-probe-0001' } };
+  handlers.tool_call?.({ toolCallId: 'probe-1', toolName: 'bash', input: { command: 'npm test' } }, ctx);
+  const result = handlers.tool_execution_end?.({ toolCallId: 'probe-1', toolName: 'bash', isError: false }, ctx);
+  await handlers.session_shutdown?.({}, {}); // Drain without manufacturing a session-end event.
+  if (result !== undefined) process.stdout.write(JSON.stringify(result));
+})().catch(() => { process.exitCode = 1; });`;
+
 // Runs a local probe with sample input and a private store. This does not exercise the harness's
 // native session shell, discovery, or trust. Unverified probes require explicit target-code consent.
-function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, loadExtension = require, allowTargetCode = false } = {}) {
+function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, allowTargetCode = false } = {}) {
   target = resolveTargetDirectory(target);
   const { registry } = readRegistry(target, dir);
   const entry = registry.harnesses[name];
@@ -614,22 +631,9 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, loadExtens
   const baseEnv = tools ? { PATH: tools.path, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } : process.env;
   const env = { ...baseEnv, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', CLAUDE_PROJECT_DIR: target, HERDR_ENV: '0' };
   try {
-    let stdout = '';
+    let result;
     if (entry.format === 'pi-extension') {
-      const handlers = {};
-      const saved = { dir: process.env.AGENT_BRAIN_TELEMETRY_DIR, on: process.env.AGENT_BRAIN_TELEMETRY, herdr: process.env.HERDR_ENV };
-      Object.assign(process.env, { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' });
-      try {
-        loadExtension(path.join(target, dir, 'pi.cjs'))({ on: (event, handler) => { handlers[event] = handler; } });
-        const ctx = { cwd: target, sessionManager: { getSessionId: () => 'onboard-probe-0001' } };
-        handlers.tool_call?.({ toolCallId: 'probe-1', toolName: 'bash', input: { command: 'npm test' } }, ctx);
-        const returned = handlers.tool_execution_end?.({ toolCallId: 'probe-1', toolName: 'bash', isError: false }, ctx);
-        if (returned !== undefined) stdout = JSON.stringify(returned);
-      } finally {
-        for (const [key, value] of [['AGENT_BRAIN_TELEMETRY_DIR', saved.dir], ['AGENT_BRAIN_TELEMETRY', saved.on], ['HERDR_ENV', saved.herdr]]) {
-          if (value === undefined) delete process.env[key]; else process.env[key] = value;
-        }
-      }
+      result = run(process.execPath, ['-e', PI_PROBE, path.join(target, dir, 'pi.cjs')], { cwd: target, env, encoding: 'utf8', timeout: 10_000 });
     } else {
       const native = Object.keys(entry.events).find(event => entry.events[event] === 'tool');
       const groups = hooks?.[native] || [];
@@ -645,11 +649,11 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, loadExtens
         if (i < 0) return { ok: false, reason: 'cannot bind trusted Node to the registered launcher; no probe started' };
         command = command.slice(0, i) + verifiedPrefix(name, shellQuote(tools.node)) + command.slice(i + prefix.length);
       }
-      const result = run(tools?.shell || 'sh', ['-c', command], { cwd, env, input: JSON.stringify(samplePayload(entry, native, target)), encoding: 'utf8', timeout: 10_000 });
-      if (result.status !== 0) return { ok: false, reason: `the hook command exited ${result.status === null ? 'on a signal or timeout' : result.status}` };
-      if (result.stderr) return { ok: false, reason: 'the hook wrote to stderr' };
-      stdout = result.stdout || '';
+      result = run(tools?.shell || 'sh', ['-c', command], { cwd, env, input: JSON.stringify(samplePayload(entry, native, target)), encoding: 'utf8', timeout: 10_000 });
     }
+    if (result.status !== 0) return { ok: false, reason: `the hook probe exited ${result.status === null ? 'on a signal or timeout' : result.status}` };
+    if (result.stderr) return { ok: false, reason: 'the hook wrote to stderr' };
+    const stdout = result.stdout || '';
     const lines = fs.readdirSync(store).flatMap(file => fs.readFileSync(path.join(store, file), 'utf8').split('\n').filter(Boolean));
     if (lines.length !== 1) return { ok: false, reason: `expected one event, found ${lines.length}` };
     const event = JSON.parse(lines[0]);
@@ -711,4 +715,4 @@ function coverage(entry) {
   return { reports, missing };
 }
 
-module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, preflightOnboardRuntime, codexDeclarationNotice, applyTelemetry, probe, planHarnessDefinition, coverage, verifiedCodexSources };
+module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, unsupportedReason, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, preflightOnboardRuntime, codexDeclarationNotice, applyTelemetry, probe, planHarnessDefinition, coverage, verifiedCodexSources };

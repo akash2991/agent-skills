@@ -13,7 +13,7 @@ const SOURCE_ROOT = path.resolve(__dirname, '..');
 
 function help() {
   console.log(`Usage: agent-brain pull [--target <existing-dir>] [--dry-run] [--langfuse [--capture-mode metadata-only|full-content]] [--worktree-bootstrap]\n       agent-brain status [--target <existing-dir>] [--check]\n       agent-brain onboard [<harness>] [--target <existing-dir>] [--check | --allow-target-code] [--like <harness> --config <path> [--label <text>]]\n\npull: pull the complete agent brain into a repository.\nReplaces brain-owned files; preserves only AGENTS.md's "## This project" section.\nAlways registers the branch guard in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (FAC-47),
-and installs harness-agnostic git/gh PATH shims under .agent-brain/guard/bin/ (FAC-49).\nBy default, installs and registers local factory telemetry for Claude Code, Codex, Antigravity, and Pi.\nSet AGENT_BRAIN_TELEMETRY=off to disable recording.\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite. With onboard:\n                           read historical events without changing files or executing target code.\n  --allow-target-code      With onboard: only for a trusted target. Run unverified target\n                           collectors or load the target Pi extension in this process.\n                           The test store is not a code sandbox. Applies to all selected hooks.\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), and list what\neach can report. Default probes use release-verified launchers, trusted system tools and the CLI's Node executable,\nwithout inheriting the caller's startup environment. Other probes are skipped without explicit consent.\n--like is for the brain source checkout only: it adds a harness to runtime/telemetry/harnesses.json for distribution by pull.`);
+and installs harness-agnostic git/gh PATH shims under .agent-brain/guard/bin/ (FAC-49).\nOn supported platforms, installs and registers local factory telemetry for Claude Code, Codex, Antigravity, and Pi.\nWithout safe open flags or POSIX ownership checks, pull skips telemetry registration.\nSet AGENT_BRAIN_TELEMETRY=off to disable recording.\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite. With onboard:\n                           read historical events without changing files or executing target code.\n  --allow-target-code      With onboard: only for a trusted target. Run unverified target\n                           collectors or load the target Pi extension in a probe process.\n                           The test store is not a code sandbox. Applies to all selected hooks.\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), and list what\neach can report. Default probes use release-verified launchers, trusted system tools and the CLI's Node executable,\nwithout inheriting the caller's startup environment. Other probes are skipped without explicit consent.\n--like is for the brain source checkout only: it adds a harness to runtime/telemetry/harnesses.json for distribution by pull.`);
 }
 
 function parse(argv) {
@@ -84,6 +84,8 @@ function parse(argv) {
 
 // Registers telemetry hooks and probes only verified launchers or explicitly trusted targets.
 function onboard(opts) {
+  const unsupported = telemetry.unsupportedReason();
+  if (unsupported) throw new Error(`Factory telemetry unavailable: ${unsupported}`);
   const target = telemetry.resolveTargetDirectory(opts.target);
   const sourceRoot = telemetry.resolveTargetDirectory(SOURCE_ROOT);
   const source = target === sourceRoot;
@@ -206,17 +208,21 @@ try {
   const policy = parsed.langfuse ? planLangfuseMarker(parsed.target, tracingOptions) : null;
   if (parsed.langfuse && !parsed.dryRun) preflightLangfuse(parsed.target, undefined, tracingOptions);
   checkGuardSettings(parsed.target);
-  telemetry.planTelemetry(parsed.target, { sourceRoot: SOURCE_ROOT });
+  const telemetryUnsupported = telemetry.unsupportedReason();
+  if (!telemetryUnsupported) telemetry.planTelemetry(parsed.target, { sourceRoot: SOURCE_ROOT });
   const result = pullInstall({ target: parsed.target, dryRun: parsed.dryRun });
   console.log(result.message);
   console.log(`target: ${result.targetRoot}`);
   console.log(parsed.dryRun
     ? `would register the branch guard from ${GUARD_PATH} in .claude/settings.json, .pi/settings.json, and .agents/hooks.json`
     : installGuard(result.targetRoot));
-  const telemetryPlan = telemetry.planTelemetry(result.targetRoot, { sourceRoot: SOURCE_ROOT });
-  console.log(parsed.dryRun
-    ? `would register factory telemetry from ${telemetry.TELEMETRY_PATH} for ${telemetryPlan.map(item => item.harness).join(', ')}`
-    : telemetry.applyTelemetry(telemetryPlan));
+  if (telemetryUnsupported) console.log(`Factory telemetry: ${parsed.dryRun ? 'would skip' : 'skipped'} registration (${telemetryUnsupported}).`);
+  else {
+    const telemetryPlan = telemetry.planTelemetry(result.targetRoot, { sourceRoot: SOURCE_ROOT });
+    console.log(parsed.dryRun
+      ? `would register factory telemetry from ${telemetry.TELEMETRY_PATH} for ${telemetryPlan.map(item => item.harness).join(', ')}`
+      : telemetry.applyTelemetry(telemetryPlan));
+  }
   if (parsed.langfuse) {
     console.log(parsed.dryRun
       ? `would register Pi/Claude adapters from ${RUNTIME_PATH}; ${policy.enabled ? policy.captureMode : `disabled (configured ${policy.captureMode}; refusal preserved)`}; disable known legacy project exporters; no credentials copied${policy.captureMode === 'full-content' ? '\nfull-content consent retains PII; best-effort credential redaction, private durable retries and bounded available native content' : ''}${parsed.worktreeBootstrap ? '\nwould explicitly register a project-gated Pi user bootstrap for old worktrees and remove known legacy user package' : ''}`

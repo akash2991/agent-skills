@@ -9,7 +9,7 @@ const RUNTIME_FILES = new Set(['bootstrap-claude.cjs', 'bootstrap.js', 'brain-tr
 const GUARD_FILES = new Set(['agy-hook.cjs', 'claude-hook.cjs', 'exec-guard.cjs', 'guard.cjs', 'pi.cjs']);
 const GUARD_BIN_FILES = new Set(['git', 'gh']);
 // Factory telemetry (FAC-57): runtime/telemetry in the source, .agent-brain/telemetry in a project.
-const TELEMETRY_FILES = new Set(['collect.cjs', 'core.cjs', 'harnesses.json', 'pi.cjs', 'read.cjs', 'README.md']);
+const TELEMETRY_FILES = new Set(['collect.cjs', 'core.cjs', 'harnesses.json', 'pi.cjs', 'pi-writer.cjs', 'read.cjs', 'README.md']);
 
 // Unlike existsSync, this sees dangling symlinks and does not hide access errors.
 function lstatIfPresent(file) {

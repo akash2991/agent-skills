@@ -7,6 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const MAX_SETTINGS_BYTES = 1024 * 1024;
 
 function parseSettings(bytes) {
   try { return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
@@ -14,16 +15,29 @@ function parseSettings(bytes) {
 }
 
 function readSettings(file, missingValue = {}, parse = parseSettings) {
+  let observed;
+  try { observed = fs.lstatSync(file, { bigint: true }); }
+  catch (error) { if (error.code === 'ENOENT') return missingValue; throw error; }
+  if (!observed.isFile()) throw new Error('Unsafe native settings');
+  if (observed.size > MAX_SETTINGS_BYTES) throw new Error(`Native settings exceed ${MAX_SETTINGS_BYTES} bytes`);
+  // The base installer also uses this helper on Windows, where the POSIX flags are unavailable.
+  // Verify the open descriptor in either case; telemetry itself requires both flags.
+  const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | (O_NONBLOCK || 0) | (O_NOFOLLOW || 0));
+  let bytes;
   try {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe native settings');
-    const value = parse(fs.readFileSync(file));
-    if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.isRawJSON(value)) throw new Error('Native settings must be an object');
-    return value;
-  } catch (error) {
-    if (error.code === 'ENOENT') return missingValue;
-    throw error;
-  }
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.dev !== observed.dev || stat.ino !== observed.ino) throw new Error('Unsafe native settings descriptor');
+    if (stat.size > MAX_SETTINGS_BYTES) throw new Error(`Native settings exceed ${MAX_SETTINGS_BYTES} bytes`);
+    if (stat.size !== observed.size) throw new Error('Native settings changed before reading');
+    const size = Number(stat.size);
+    const buffer = Buffer.alloc(size + 1);
+    if (fs.readSync(fd, buffer, 0, buffer.length, 0) !== size) throw new Error('Native settings changed while reading');
+    bytes = buffer.subarray(0, size);
+  } finally { fs.closeSync(fd); }
+  const value = parse(bytes);
+  if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.isRawJSON(value)) throw new Error('Native settings must be an object');
+  return value;
 }
 
 function atomicJSON(file, value) {

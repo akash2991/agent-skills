@@ -605,8 +605,8 @@ function readDay(now, env) {
   catch { return null; }
 }
 
-// Normalize, derive and append. Never throws: telemetry must not be able to fail a hook.
-function record(harness, payload, options = {}) {
+// Minimize metadata before it is persisted or handed off. Never throws into a harness callback.
+function prepareRecord(harness, payload, options = {}) {
   try {
     const env = options.env || process.env;
     if (/^(off|0|false)$/i.test(env.AGENT_BRAIN_TELEMETRY || '')) return null;
@@ -618,8 +618,13 @@ function record(harness, payload, options = {}) {
     const physicalCwd = physicalDirectory(event.sessionCwd || nativeCwd(payload, entry));
     if (physicalCwd) event.physicalCwd = physicalCwd;
     Object.assign(event, derive(event, { ...options, entry }));
-    return append(event, options) ? event : null;
+    return event;
   } catch { return null; }
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal, allowedToolMetadata, usesPinnedLauncher };
+function record(harness, payload, options = {}) {
+  const event = prepareRecord(harness, payload, options);
+  return event && append(event, options) ? event : null;
+}
+
+module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, prepareRecord, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal, allowedToolMetadata, usesPinnedLauncher };

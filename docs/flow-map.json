@@ -1317,6 +1317,12 @@
           ""
         ],
         [
+          "Hand off minimized Pi events to an ordered writer with bounded pending work and a shutdown deadline, so inline callbacks never wait for ACL subprocesses",
+          "det",
+          "runtime/telemetry/pi-writer.cjs",
+          ""
+        ],
+        [
           "Verify ownership, modes and current Darwin ACLs on the directory chain and opened shard; allow verified deny-only ACLs and refuse grants or inconclusive checks",
           "det",
           "runtime/telemetry/collect.cjs",
@@ -1329,9 +1335,21 @@
           ""
         ],
         [
+          "Skip telemetry registration when safe reads or ownership checks are unsupported, while leaving base pull available",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
           "Read the harness registry nonblocking through a verified regular descriptor and reject oversized or unsupported data",
           "det",
           "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Read target settings from a bounded regular descriptor with verified identity before parsing",
+          "det",
+          "scripts/lib/native-settings.js",
           ""
         ],
         [

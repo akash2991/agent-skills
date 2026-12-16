@@ -5,6 +5,7 @@
 
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,6 +16,9 @@ const ROOT = path.resolve(__dirname, '..');
 const core = require('../runtime/telemetry/core.cjs');
 const { load, summarize } = require('../runtime/telemetry/read.cjs');
 const piExtension = require('../runtime/telemetry/pi.cjs');
+const { createPiWriter, writeJob } = require('../runtime/telemetry/pi-writer.cjs');
+const { readSettings } = require('./lib/native-settings');
+const inlineFixture = { createWriter: () => ({ enqueue: writeJob, close: () => {} }) };
 const install = require('./lib/telemetry-install');
 
 const dirs = [];
@@ -1129,7 +1133,7 @@ test('the Pi extension records through the same shape and returns nothing to Pi'
   try {
     const handlers = {};
     const registered = [];
-    piExtension({ on: (event, handler) => { handlers[event] = handler; }, registerTool: () => registered.push('tool'), registerCommand: () => registered.push('command') });
+    piExtension({ on: (event, handler) => { handlers[event] = handler; }, registerTool: () => registered.push('tool'), registerCommand: () => registered.push('command') }, inlineFixture);
     assert.deepEqual(registered, []);
     const ctx = { cwd: checkoutFixture(), sessionManager: { getSessionId: () => 'PI-SESSION-1' }, model: { id: 'gpt-6.2-sol' } };
     assert.equal(handlers.session_start({ reason: 'startup' }, ctx), undefined);
@@ -1156,17 +1160,20 @@ test('Pi input and session start never wait for an optional tab helper or invent
   const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '1', HERDR_TAB_ID: 'w1:t1' };
   let attempts = 0;
   let now = Date.parse('2026-12-16T10:00:00Z');
-  const record = core.record;
-  t.mock.method(core, 'record', (name, payload) => record(name, payload, { env, now: now++, run: () => { attempts += 1; } }));
+  const prepareRecord = core.prepareRecord;
+  t.mock.method(core, 'prepareRecord', (name, payload) => prepareRecord(name, payload, { env, run: () => { attempts += 1; } }));
+  const written = [];
   const handlers = {};
-  piExtension({ on: (native, handler) => { handlers[native] = handler; } });
+  piExtension({ on: (native, handler) => { handlers[native] = handler; } }, {
+    createWriter: () => ({ enqueue: ({ event }) => written.push({ ...event, t: new Date(now++).toISOString() }) }),
+  });
   const ctx = { cwd, sessionManager: { getSessionId: () => 'pi-without-tab-helper' } };
   assert.equal(handlers.session_start({ reason: 'new' }, ctx), undefined);
   assert.equal(handlers.input({ text: 'PRIVATE_PROMPT', source: 'interactive' }, ctx), undefined);
   env.HERDR_TAB_ID = 'w1:t2';
   assert.equal(handlers.input({ text: 'after move', source: 'interactive' }, ctx), undefined);
   assert.equal(attempts, 0);
-  const [start, prompt, moved] = lines(store);
+  const [start, prompt, moved] = written;
   assert.deepEqual([start.event, prompt.event, moved.event, start.root, prompt.promptChars], ['session.start', 'prompt', 'prompt', cwd, 14]);
   assert.equal(start.tab, 'w1:t1');
   for (const event of [start, prompt, moved]) {
@@ -1178,6 +1185,77 @@ test('Pi input and session start never wait for an optional tab helper or invent
   assert.deepEqual([sameTab.ticket, sameTab.persona], ['FAC-57', 'tester']);
   const [newTab] = summarize([earlier, prompt, moved]);
   assert.deepEqual([newTab.ticket, newTab.persona, newTab.prompts], [undefined, undefined, 2]);
+});
+
+test('Pi callbacks hand off bounded minimized work in order and drain only until a shutdown deadline', async t => {
+  const cwd = checkoutFixture(), store = tmpDir('inert-pi-writer');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' };
+  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => { for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  const tasks = [], timers = [], workers = [], sent = [], verified = [];
+  const writer = createPiWriter({
+    capacity: 2,
+    schedule: callback => tasks.push(callback),
+    deadline: (callback, ms) => { const timer = { callback, ms }; timers.push(timer); return timer; },
+    cancel: timer => { timer.cancelled = true; },
+    launch: () => {
+      const worker = new EventEmitter();
+      worker.connected = true;
+      worker.unref = () => {};
+      worker.channel = { unref() {} };
+      worker.send = job => sent.push(job);
+      worker.disconnect = () => { worker.connected = false; };
+      worker.kill = signal => { worker.killedWith = signal; };
+      workers.push(worker);
+      return worker;
+    },
+  });
+  const handlers = {};
+  piExtension({ on: (native, handler) => { handlers[native] = handler; } }, { createWriter: () => writer });
+  const ctx = { cwd, sessionManager: { getSessionId: () => 'deferred' } };
+  assert.equal(handlers.input({ text: 'PRIVATE_PROMPT' }, ctx), undefined);
+  handlers.tool_call({ toolCallId: 'test-1', input: { command: 'npm test -- PRIVATE_ARG' } });
+  assert.equal(handlers.tool_execution_end({ toolCallId: 'test-1', toolName: 'bash', isError: false, result: 'PRIVATE_RESULT' }, ctx), undefined);
+  assert.equal(workers.length, 0, 'callbacks did not start a child or wait for verification');
+  tasks.shift()();
+  assert.deepEqual(sent.map(job => job.event.event), ['prompt']);
+  assert.equal(handlers.input({ text: 'DROP_AT_CAPACITY' }, ctx), undefined);
+  assert.equal(verified.length, 0, 'first append is still unacknowledged');
+  const drained = handlers.session_shutdown({}, {});
+  assert.equal(timers[0].ms, 750);
+
+  const verify = job => writeJob(job, (event, options) => {
+    assert.equal(options.env.AGENT_BRAIN_TELEMETRY_DIR, store);
+    verified.push(event);
+  });
+  verify(sent[0]);
+  workers[0].emit('message', 'done');
+  tasks.shift()();
+  assert.deepEqual(sent.map(job => job.event.event), ['prompt', 'tool']);
+  assert.doesNotMatch(JSON.stringify(sent), /PRIVATE_|DROP_AT_CAPACITY/);
+  assert.deepEqual(sent[1].event.acts, ['test']);
+  verify(sent[1]);
+  workers[0].emit('message', 'done');
+  tasks.shift()();
+  await drained;
+  assert.equal(timers[0].cancelled, true);
+  assert.equal(workers[0].connected, false);
+  assert.equal(workers[0].killedWith, undefined);
+  assert.deepEqual(verified.map(event => event.event), ['prompt', 'tool']);
+
+  handlers.input({ text: 'pending verification' }, ctx);
+  handlers.input({ text: 'queued behind verification' }, ctx);
+  tasks.shift()();
+  const timed = handlers.session_shutdown({}, {});
+  assert.equal(handlers.session_shutdown({}, {}), timed);
+  assert.equal(timers[1].ms, 750);
+  timers[1].callback(); // No verifier acknowledgment or worker exit ever arrives.
+  await timed;
+  assert.equal(workers[1].killedWith, 'SIGKILL');
+  workers[1].emit('message', 'done');
+  while (tasks.length) tasks.shift()();
+  assert.equal(sent.length, 3, 'expired shutdown discards the pending event and ignores a late acknowledgment');
 });
 
 test('Pi prompt callback returns normally and records sparse attribution when Git metadata is unavailable', t => {
@@ -1196,7 +1274,7 @@ test('Pi prompt callback returns normally and records sparse attribution when Gi
   Object.assign(process.env, env);
   try {
     const handlers = {};
-    piExtension({ on: (event, handler) => { handlers[event] = handler; } });
+    piExtension({ on: (event, handler) => { handlers[event] = handler; } }, inlineFixture);
     const ctx = { cwd: tree, sessionManager: { getSessionId: () => 'pi-sparse' } };
     assert.equal(handlers.input({ text: 'PRIVATE_PROMPT', source: 'interactive' }, ctx), undefined);
   } finally {
@@ -1225,7 +1303,7 @@ test('Pi can report a rewritten final success after the shell failed without par
   Object.assign(process.env, { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' });
   try {
     const handlers = {};
-    piExtension({ on: (event, handler) => { handlers[event] = handler; } });
+    piExtension({ on: (event, handler) => { handlers[event] = handler; } }, inlineFixture);
     const ctx = { cwd: checkoutFixture(), sessionManager: { getSessionId: () => 'caller' } };
     const call = { toolName: 'bash', toolCallId: 'rewrite-1' };
     handlers.tool_call({ ...call, input: { command } }, ctx);
@@ -1952,10 +2030,10 @@ test('unverified collector and Pi probes require explicit consent, including a m
   const target = projectFixture();
   install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT }));
   let shells = 0, extensions = 0;
-  const spies = {
-    run: () => { shells++; return { status: 0, stdout: '', stderr: '' }; },
-    loadExtension: () => { extensions++; return () => {}; },
-  };
+  const spies = { run: program => {
+    if (program === process.execPath) extensions++; else shells++;
+    return { status: 0, stdout: '', stderr: '' };
+  } };
   for (const name of ['claude', 'antigravity', 'pi']) {
     const skipped = install.probe(target, name, spies);
     assert.equal(skipped.consentRequired, true, name);
@@ -2054,6 +2132,90 @@ test('registry reads verify nonblocking regular descriptors and bound actual byt
     }
     assert.deepEqual(calls, [...expected, ['close']]);
   });
+});
+
+test('native settings parse only bounded bytes from the verified descriptor', async t => {
+  const target = projectFixture();
+  const file = path.join(target, '.claude/settings.json');
+  assert.equal(readSettings(file, null), null);
+  const data = Buffer.from('{"inert":true}\n');
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, data);
+  const observed = fs.lstatSync(file, { bigint: true }), max = 1024n * 1024n, fd = 987654;
+  for (const mode of ['normal', 'identity mismatch', 'nonregular', 'large', 'changed size', 'growth', 'parser error']) await t.test(mode, st => {
+    const api = { ...fs }, trace = [];
+    st.mock.method(fs, 'openSync', (path, flags, ...args) => {
+      if (path !== file) return api.openSync(path, flags, ...args);
+      trace.push(['open', flags]);
+      return fd;
+    });
+    st.mock.method(fs, 'fstatSync', (candidate, ...args) => {
+      if (candidate !== fd) return api.fstatSync(candidate, ...args);
+      trace.push(['fstat']);
+      return { ...observed, ino: observed.ino + (mode === 'identity mismatch' ? 1n : 0n), isFile: () => mode !== 'nonregular',
+        size: mode === 'large' ? max + 1n : observed.size + (mode === 'changed size' ? 1n : 0n) };
+    });
+    st.mock.method(fs, 'readSync', (candidate, buffer, offset, length, position) => {
+      if (candidate !== fd) return api.readSync(candidate, buffer, offset, length, position);
+      trace.push(['read', buffer.length, offset, length, position]);
+      return mode === 'growth' ? length : data.copy(buffer);
+    });
+    st.mock.method(fs, 'closeSync', candidate => {
+      if (candidate !== fd) return api.closeSync(candidate);
+      trace.push(['close']);
+    });
+    const parse = contents => {
+      trace.push(['parse']);
+      assert.deepEqual(contents, data);
+      if (mode === 'parser error') throw new Error('inert parser refusal');
+      return { inert: true };
+    };
+    if (mode === 'normal') assert.deepEqual(readSettings(file, {}, parse), { inert: true });
+    else assert.throws(() => readSettings(file, {}, parse), /Unsafe native settings descriptor|settings exceed|settings changed|inert parser refusal/);
+    const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+    const expected = [['open', O_RDONLY | O_NONBLOCK | O_NOFOLLOW], ['fstat']];
+    if (['normal', 'growth', 'parser error'].includes(mode)) expected.push(['read', data.length + 1, 0, data.length + 1, 0]);
+    expected.push(['close']);
+    if (['normal', 'parser error'].includes(mode)) expected.push(['parse']);
+    assert.deepEqual(trace, expected);
+  });
+});
+
+test('pull and dry-run retain the base installer when safe telemetry open flags are unavailable', () => {
+  const target = tmpDir('no-safe-telemetry-open-flags');
+  gitAt(target, 'init', '-qb', 'main');
+  const claude = path.join(target, '.claude/settings.json');
+  writeJson(claude, { theme: 'dark' });
+  const preload = path.join(tmpDir('telemetry-platform-simulation'), 'missing-flags.cjs');
+  fs.writeFileSync(preload, `const Module = require('node:module');
+const fs = require('node:fs');
+const { O_NONBLOCK, O_NOFOLLOW, ...constants } = fs.constants;
+const shim = { ...fs, constants };
+const load = Module._load;
+Module._load = function(name, ...args) { return name === 'fs' || name === 'node:fs' ? shim : load.call(this, name, ...args); };\n`);
+  const run = args => spawnSync(process.execPath, ['--require', preload, path.join(ROOT, 'scripts/agent-brain.js'), ...args, '--target', target], { encoding: 'utf8' });
+  const before = treeSnapshot(target);
+  const dry = run(['pull', '--dry-run']);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /Factory telemetry: would skip registration/);
+  assert.deepEqual(treeSnapshot(target), before);
+  for (const label of ['fresh', 'repeat']) {
+    const pulled = run(['pull']);
+    assert.equal(pulled.status, 0, `${label}: ${pulled.stderr}`);
+    assert.match(pulled.stdout, /Factory telemetry: skipped registration/);
+    assert.equal(readJson(claude).theme, 'dark');
+    assert.ok(readJson(claude).hooks.PreToolUse.some(group => group.hooks.some(hook => /guard\/claude-hook\.cjs/.test(hook.command))));
+    assert.equal(readJson(claude).hooks.PermissionRequest, undefined);
+    assert.ok(fs.existsSync(path.join(target, '.agent-brain/install-state.json')));
+    assert.ok(!fs.existsSync(path.join(target, '.codex/hooks.json')));
+  }
+  for (const args of [['onboard'], ['onboard', '--check']]) {
+    const state = treeSnapshot(target);
+    const refused = run(args);
+    assert.equal(refused.status, 2);
+    assert.match(refused.stderr, /Factory telemetry unavailable: this platform lacks/);
+    assert.deepEqual(treeSnapshot(target), state);
+  }
 });
 
 test('onboard and its read-only check reject an unsupported installed registry before writes or target execution', () => {
@@ -2422,6 +2584,7 @@ test('Pi delivery resolves an aliased native session cwd, not the launch checkou
     handlers.session_start({ reason: 'resume' }, { cwd: process.argv[2], sessionManager });
     handlers.session_start({ reason: 'resume' }, { sessionManager });
     handlers.session_start({ reason: 'resume' }, { cwd: 'not-absolute', sessionManager });
+    handlers.session_shutdown({}, {}); // Drain the valid startup event without adding another event.
   `, entry, nativeCwd], { cwd: launchCwd, encoding: 'utf8', env: { ...process.env, ...env } });
   assert.deepEqual([invoked.status, invoked.stdout, invoked.stderr], [0, '', '']);
   const events = lines(store);
@@ -3196,7 +3359,7 @@ test('a pull installs the runtime, registers every harness, and a second pull ch
   const first = pull();
   assert.equal(first.status, 0, first.stderr);
   assert.match(first.stdout, /Factory telemetry: registered for claude, codex, antigravity, pi; updated \.claude\/settings\.json, \.codex\/hooks\.json, \.agents\/hooks\.json, \.pi\/settings\.json\.\n$/);
-  assert.deepEqual(fs.readdirSync(path.join(target, install.TELEMETRY_PATH)).sort(), ['README.md', 'collect.cjs', 'core.cjs', 'harnesses.json', 'pi.cjs', 'read.cjs']);
+  assert.deepEqual(fs.readdirSync(path.join(target, install.TELEMETRY_PATH)).sort(), ['README.md', 'collect.cjs', 'core.cjs', 'harnesses.json', 'pi-writer.cjs', 'pi.cjs', 'read.cjs']);
   assert.deepEqual(fs.readFileSync(path.join(target, install.TELEMETRY_PATH, 'README.md')),
     fs.readFileSync(path.join(ROOT, 'runtime/telemetry/README.md')), 'pull installs the versioned guide as-is');
   for (const name of ['claude', 'codex', 'antigravity', 'pi']) assert.equal(install.probe(target, name, { allowTargetCode: true }).ok, true, name);
