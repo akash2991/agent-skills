@@ -1073,7 +1073,7 @@
           ""
         ],
         [
-          "Pull the brain into a repository, recording the version and printing the changes, and register the branch guard, artifact sync, and mapped-read freshness notes (Claude Code and Pi) in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (plus `.agent-brain/guard/bin/` PATH shims)",
+          "Pull the brain into a repository, recording the version and printing the changes; register the branch guard (including PATH shims), artifact sync, mapped-read freshness notes (Claude Code and Pi), and factory telemetry. Telemetry also registers .codex/hooks.json",
           "det",
           "scripts/agent-brain.js",
           ""
@@ -1144,6 +1144,30 @@
       "area": "Brain upkeep",
       "summary": "Pi and Claude sessions in an opted-in project become Langfuse observations: bounded local state, then a flushed outbox.",
       "steps": [
+        [
+          "Resolve the Pi profile once (relative to the target, or expand tilde against the home directory); validate that profile and pass the same absolute path to all Pi subprocesses",
+          "det",
+          "scripts/lib/langfuse.js",
+          ""
+        ],
+        [
+          "Recheck the tracing marker and project, local, and user settings (including absent files and inputs with no planned write) after version checks and cache preparation; account for preceding installer stages and stop on drift",
+          "det",
+          "scripts/lib/langfuse.js",
+          ""
+        ],
+        [
+          "Plan managed assets after native version checks and verify installed bytes before recording the install state",
+          "det",
+          "scripts/lib/pull-install.js",
+          ""
+        ],
+        [
+          "Prepare the private SDK and bootstrap cache from invoking release bytes without loading project modules; refuse readiness when the manifests drift",
+          "det",
+          "scripts/lib/langfuse.js",
+          ""
+        ],
         [
           "Admit a checkpoint within the 2,048-file / 32 MiB adapter cap, reclaiming expired unreferenced state first",
           "det",
@@ -1277,6 +1301,152 @@
           "det",
           "runtime/langfuse/claude.cjs",
           null
+        ]
+      ]
+    },
+    {
+      "id": "factory-telemetry",
+      "name": "Factory telemetry",
+      "area": "Brain upkeep",
+      "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
+      "steps": [
+        [
+          "Preserve project hooks and Antigravity's enabled flag, migrate Claude telemetry to PostCompact, keep Codex approval indices stable, and refuse ambiguous Windows command ownership",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Reject Claude local override paths and descendants regardless of case before authoring or loading any custom harness definition",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Reject duplicate members and decoded unpaired surrogates in Codex JSON; keep valid Unicode and exact native numeric spellings",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Set onFailure to continue only for the managed Claude telemetry PermissionRequest command; leave permission decisions and other handlers unchanged",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Verify candidate collector bytes for Codex and other installation-layout hooks against command pins before reading native input; decline if verification fails",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Normalize native events to metadata; classify Git from a verified subcommand slot, count dispatch attempts only, and keep Pi's final reported tool status",
+          "det",
+          "runtime/telemetry/core.cjs",
+          ""
+        ],
+        [
+          "Derive checkout only from supported session location, distinguish detach from an unreadable HEAD, and omit Herdr lookup for pinned adapters and inline Pi callbacks",
+          "det",
+          "runtime/telemetry/core.cjs",
+          ""
+        ],
+        [
+          "Hand off minimized Pi events to an ordered writer with bounded pending work and a shutdown deadline, so inline callbacks never wait for ACL subprocesses",
+          "det",
+          "runtime/telemetry/pi-writer.cjs",
+          ""
+        ],
+        [
+          "Verify ownership, modes and current Darwin ACLs on the directory chain and opened shard; allow verified deny-only ACLs and refuse grants or inconclusive checks",
+          "det",
+          "runtime/telemetry/collect.cjs",
+          ""
+        ],
+        [
+          "Keep owner persona independent of tab fallback and tab tickets independent of Git; preserve attribution across child or sparse events, count continuations and compactions from native evidence, and report only unconfirmed launch matches",
+          "det",
+          "runtime/telemetry/read.cjs",
+          ""
+        ],
+        [
+          "Count Pi completions only from final settlement, time gaps only to idle input, and never promote historical attempt ends to settlement",
+          "det",
+          "runtime/telemetry/read.cjs",
+          ""
+        ],
+        [
+          "Reconcile Antigravity continuations independently from idle gaps; start a gap only when the latest Stop explicitly reports fullyIdle",
+          "det",
+          "runtime/telemetry/read.cjs",
+          ""
+        ],
+        [
+          "Skip telemetry registration when safe reads or ownership checks are unsupported, while leaving base pull available",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Initialize telemetry only for commands that use it; read registries nonblocking through verified regular descriptors and read pins only when needed",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Preflight the serialized UTF-8 bytes of each successive settings write, including optional tracing, before mutating the target",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Use the same size limit for verified reads and writes; leave unchanged inputs untouched and refuse drift from the expected predecessor bytes or absence before replacement",
+          "det",
+          "scripts/lib/native-settings.js",
+          ""
+        ],
+        [
+          "Bind project settings to the selected root and parent directory identities; check before creating directories, staging or replacing, allowing only installer-created directories to advance an absent binding",
+          "det",
+          "scripts/lib/native-settings.js",
+          ""
+        ],
+        [
+          "Preflight settings and installed runtime pins before onboarding writes; compare linked-worktree Codex's main declaration read-only; skip disabled or unconsented unverified probes",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Before defining a new harness, recheck the settings predecessors and the exact source-registry bytes read; refuse a concurrent edit instead of reserving the name or overwriting the registry",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Bind default probe tools before spawning with a minimal environment",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Check history without target execution; require attributable in-scope session cwd even at the Git root, and positive non-Git evidence on both sides",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Trust a project's hooks in Codex, so its events start arriving",
+          "human",
+          null,
+          ""
+        ],
+        [
+          "Update the shipped telemetry guide in its versioned code PR; W12 cannot edit it",
+          "judgment",
+          null,
+          ""
         ]
       ]
     }

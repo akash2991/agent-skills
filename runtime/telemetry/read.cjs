@@ -1,0 +1,334 @@
+'use strict';
+
+// Reading factory telemetry: the events of the last days, and one summary per agent session. Plain arithmetic over
+// the lines core.cjs wrote; anything a harness cannot report stays absent instead of becoming a zero.
+
+const core = require('./core.cjs');
+const { readDay, sessionLocation, hasToolOutcomeSignal, allowedToolMetadata, ticketIn } = core;
+
+const DAY = 24 * 3600 * 1000;
+const SPAWN_LEAD_MS = 10 * 60 * 1000;
+const SPAWN_COMPLETION_MS = 60_000;
+
+function load({ days = 7, env = process.env, now = Date.now() } = {}) {
+  const events = [];
+  const cutoff = now - days * DAY;
+  if (!Number.isFinite(cutoff) || !Number.isFinite(+now) || cutoff > now) return events;
+  for (let shard = Math.floor(cutoff / DAY) * DAY; shard <= now; shard += DAY) {
+    const body = readDay(shard, env);
+    if (!body) continue;
+    for (const line of body.split('\n')) {
+      if (!line) continue;
+      try {
+        const event = JSON.parse(line);
+        const at = Date.parse(event?.t);
+        if (typeof event?.event === 'string' && at >= cutoff && at <= now) events.push(event);
+      } catch { /* a torn or foreign line is skipped */ }
+    }
+  }
+  return events.sort((a, b) => Date.parse(a.t) - Date.parse(b.t));
+}
+
+// Which event kinds a harness reports, so a reader can tell "none happened" from "cannot be seen".
+function reports(harness) {
+  return new Set(Object.values(core.REGISTRY.harnesses[harness]?.events || {}));
+}
+
+// These intervals are only for tentative launch matches. A late event after shutdown may still count
+// toward session totals, but only a native start can reopen a pane's observed occupancy.
+function observeOccupancy(windows, event, at) {
+  let window = windows.at(-1);
+  if (!window || event.event === 'session.start') {
+    if (window && window.closedAt === undefined) window.closedAt = at;
+    const nativeStart = event.event === 'session.start';
+    const reopen = nativeStart && (event.sessionOrigin === 'reopen' || ['resume', 'reload'].includes(event.reason) ||
+      ['resume', 'compact'].includes(event.source));
+    window = { start: at, end: at, origin: !window, fresh: nativeStart && event.sessionOrigin === 'fresh' && !reopen };
+    windows.push(window);
+  }
+  if (window.closedAt !== undefined) return;
+  window.end = at;
+  if (event.event === 'session.end') window.closedAt = at;
+  return window;
+}
+
+// A completion in an observed occupancy must not be reused for a future occupant, even if the current
+// one is too old to be a launch candidate. A recent start is still an ambiguity after shutdown: the
+// tool hook might have arrived late, but that tail cannot nominate a launch match for either occupant.
+function spawnCandidates(link, occupants) {
+  const present = occupants.filter(([window]) => window.start <= link.at &&
+    link.at <= Math.max(window.closedAt ?? window.end, window.start + SPAWN_COMPLETION_MS));
+  if (present.length) {
+    if (present.length !== 1) return present; // Preserve the ambiguity rather than letting age break the tie.
+    return present.filter(([window, session]) => session.session !== link.by && link.at <= window.start + SPAWN_COMPLETION_MS &&
+      (window.closedAt === undefined || link.at < window.closedAt));
+  }
+  return occupants.filter(([window, session]) => session.session !== link.by &&
+    window.start > link.at && window.start <= link.at + SPAWN_LEAD_MS);
+}
+
+function unconfirmedSpawns(launchesByPane, occupancyByPane) {
+  const matches = new Map();
+  for (const [pane, launches] of launchesByPane) {
+    const occupants = [...(occupancyByPane.get(pane) || [])];
+    for (const link of launches) {
+      const candidates = spawnCandidates(link, occupants);
+      for (const [window, session] of candidates) {
+        // All windows constrain matching, but a reopen cannot earn or overwrite an origin candidate.
+        if (!window.origin || !window.fresh || session.harness !== link.launchHarness || session.changedPane || session.childLifecycle) continue;
+        if (matches.has(session.session) || candidates.length !== 1) matches.set(session.session, null);
+        else matches.set(session.session, link.by);
+      }
+    }
+  }
+  return matches;
+}
+
+// Omit cyclic launch guesses instead of favoring an arbitrary caller.
+function discardCycles(candidates) {
+  const seen = new Set();
+  for (const session of candidates.keys()) {
+    const path = new Set();
+    let cursor = session;
+    while (candidates.get(cursor) && !seen.has(cursor) && !path.has(cursor)) {
+      path.add(cursor);
+      cursor = candidates.get(cursor);
+    }
+    if (path.has(cursor)) {
+      const first = cursor;
+      do {
+        const by = candidates.get(cursor);
+        candidates.delete(cursor);
+        cursor = by;
+      } while (cursor !== first);
+    }
+    for (const visited of path) seen.add(visited);
+  }
+}
+
+function updateAttribution(session, event) {
+  const location = sessionLocation(event);
+  // A checkout root does not establish the state of HEAD. Historical records without a branch
+  // or negative evidence are inconclusive, even if they know the physical cwd and project.
+  const outsideCheckout = location?.physicalCwd && event.gitState === 'outside-checkout';
+  const checkoutChanged = location && (event.root || outsideCheckout) && session.root !== event.root;
+  const branchAbsent = outsideCheckout || (location && event.root && event.gitState === 'detached');
+  const branchChanged = location && event.branch && session.branch !== event.branch;
+  const tabChanged = event.tab && session.tab && event.tab !== session.tab;
+  const sameTab = event.tab && event.tab === session.tab;
+  if (tabChanged || (sameTab && event.tabTicketless === true)) delete session.tabTicket;
+  if ((session.ticketFrom === 'branch' && (checkoutChanged || branchAbsent || branchChanged)) ||
+    (session.ticketFrom === 'worktree' && checkoutChanged)) {
+    delete session.ticket;
+    delete session.ticketFrom;
+  }
+  if (tabChanged || (sameTab && event.tabPersonaMissing === true)) delete session.tabPersona;
+  if (!location) return;
+  // A Git winner must not consume the last observation from this tab. Older events supply tab
+  // evidence only if they explicitly named it as the winning source and identified the tab.
+  const tabTicket = event.tabTicket ?? (event.ticketFrom === 'tab' ? event.ticket : undefined);
+  if (event.tab && !event.tabTicketless && tabTicket && ticketIn(tabTicket) === tabTicket) session.tabTicket = tabTicket;
+  for (const key of ['project', 'root', 'branch', 'sessionCwd']) {
+    if (event[key]) session[key] = event[key];
+    else if (checkoutChanged || (key === 'branch' && branchAbsent)) delete session[key];
+  }
+  // A worktree fallback cannot replace a still-valid branch ticket. The tab cache is lower priority than both.
+  if (event.ticket && event.ticketFrom !== 'tab' && (session.ticketFrom !== 'branch' || event.ticketFrom === 'branch')) {
+    session.ticket = event.ticket;
+    if (event.ticketFrom) session.ticketFrom = event.ticketFrom;
+    else delete session.ticketFrom;
+  }
+  if (event.personaFrom === 'tab') {
+    if (event.tab && !event.tabPersonaMissing && event.persona) session.tabPersona = event.persona;
+  } else if (event.persona && (session.personaFrom !== 'agent-type' || event.personaFrom === 'agent-type')) {
+    session.persona = event.persona;
+    if (event.personaFrom) session.personaFrom = event.personaFrom;
+    else delete session.personaFrom;
+  }
+}
+
+function countPrompt(session, at) {
+  if (session.prompts === undefined) return;
+  session.prompts += 1;
+  if (session.idleSince !== null) {
+    if (session.promptGapMs !== undefined) session.promptGapMs += at - session.idleSince;
+    session.idleSince = null;
+  }
+  session.awaitingPrompt = false;
+}
+
+function observePiRun(session, event, at) {
+  if (event.event === 'run.settled') {
+    // A settle reports final idle, not model success. An explicitly aborted run is not a completed turn.
+    if (typeof event.aborted === 'boolean') session.turns = (session.turns ?? 0) + Number(!event.aborted);
+    session.promptGapMs ??= 0;
+    session.idleSince = at;
+  } else if (event.event === 'prompt') {
+    if (event.inputIdle !== true) session.idleSince = null;
+    countPrompt(session, at);
+  } else if (['run.start', 'session.start', 'session.end', 'turn.end'].includes(event.event)) {
+    // Legacy Pi `turn.end` came from agent_end. It can invalidate idle, never establish it.
+    session.idleSince = null;
+  }
+}
+
+// An Antigravity Stop is an execution attempt boundary, not proof that a project hook let the
+// turn end. Only the next Stop tells us whether intervening model calls belong to a continuation.
+function observeExecution(session, event, at) {
+  const state = session.continuations;
+  if (state.unknown) return;
+  if (event.event === 'invoke') {
+    state.firstInvocation ??= at;
+    return;
+  }
+  if (event.event !== 'turn.end') return;
+  const attempt = event.executionNum;
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || event.continuationActive !== (attempt > 0) ||
+    (attempt > 0 && (state.attempt === null || attempt !== state.attempt + 1))) {
+    state.unknown = true;
+    return;
+  }
+  if (attempt === 0) {
+    session.turns += 1;
+    if (state.firstInvocation !== null) countPrompt(session, state.firstInvocation);
+  }
+  state.attempt = attempt;
+  state.firstInvocation = null;
+  // A Stop can leave background work running. Historical records lack idle evidence.
+  session.idleSince = event.fullyIdle === true ? at : null;
+}
+
+function summarize(events) {
+  const { REGISTRY } = core;
+  const sessions = new Map();
+  const occupancyByPane = new Map();
+  const launchesByPane = new Map();
+  for (const event of events) {
+    if (!event.session) continue;
+    const at = Date.parse(event.t);
+    const entry = REGISTRY.harnesses[event.harness];
+    const separateSubagentSessions = entry?.separateSubagentSessions === true;
+    const stopHookContinuations = entry?.stopHookContinuations === true;
+    // Claude's historical `compact` events were PreCompact; never reclassify them as completions.
+    const compaction = entry?.events.PostCompact === 'compact.completed' ? 'compact.completed' : 'compact';
+    const childTurnEnd = separateSubagentSessions && event.event === 'subagent.stop';
+    const subagentEvent = event.event === 'subagent.start' || event.event === 'subagent.stop';
+    const childLifecycle = separateSubagentSessions && subagentEvent;
+    const sharedChild = !separateSubagentSessions && (event.agentId || subagentEvent);
+    let s = sessions.get(event.session);
+    if (!s) {
+      const known = reports(event.harness);
+      s = { session: event.session, harness: event.harness, start: at, end: at,
+        idleSince: null, blockedSince: null, awaitingPrompt: true, occupancy: [] };
+      if (known.has('session.end') && !separateSubagentSessions) s.ended = false;
+      if (known.has('prompt') || known.has('invoke')) s.prompts = 0;
+      if (known.has('turn.end') || (separateSubagentSessions && known.has('subagent.stop'))) s.turns = 0;
+      if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.promptGapMs = 0;
+      if (entry?.stopContinuations === true && known.has('turn.end')) s.continuations = { attempt: null, firstInvocation: null };
+      if (known.has('tool') || known.has('tool.fail')) {
+        Object.assign(s, { tools: 0, acts: {}, skills: [] });
+        if (hasToolOutcomeSignal(entry)) Object.assign(s, { toolFails: 0, testFails: 0 });
+        if (entry?.toolOutcome === 'isError') s.toolOutcomeFrom = 'final-reported-status';
+      }
+      if (known.has('subagent.start') && !separateSubagentSessions) s.subagents = 0;
+      if (known.has('permission')) Object.assign(s, { permissions: 0, blockedMs: 0 });
+      if (known.has(compaction)) s.compactions = 0;
+      if (known.has('turn.fail')) s.failedTurns = 0;
+      sessions.set(event.session, s);
+    }
+    s.end = Math.max(s.end, at);
+    const piRun = event.harness === 'pi';
+    const ownTurnEnd = !piRun && s.turns !== undefined && (childTurnEnd || (event.event === 'turn.end' && !event.agentId));
+    // Codex child hooks use the child's own session ID and never supply SessionEnd. A stream of
+    // only prompts or tools cannot establish root shutdown coverage either.
+    if (childLifecycle) {
+      s.childLifecycle = true;
+      delete s.ended;
+    } else if (separateSubagentSessions && entry.events.SessionEnd === 'session.end' && !s.childLifecycle && s.ended === undefined &&
+      (event.event === 'session.start' || ownTurnEnd || event.event === 'session.end')) {
+      s.ended = false;
+    }
+    const window = observeOccupancy(s.occupancy, event, at);
+    if (event.pane) {
+      if (window) {
+        if (!occupancyByPane.has(event.pane)) occupancyByPane.set(event.pane, new Map());
+        occupancyByPane.get(event.pane).set(window, s);
+      }
+      if (s.pane && s.pane !== event.pane) s.changedPane = true;
+    }
+    // A Claude child can run in a different checkout under the same session ID. Keep its
+    // activity in the totals without having it establish or invalidate the owner's context.
+    if (!sharedChild) {
+      updateAttribution(s, event);
+      for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
+    }
+    if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
+    if (piRun) observePiRun(s, event, at);
+    else if (s.continuations) observeExecution(s, event, at);
+    else if (event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt)) countPrompt(s, at);
+    if (stopHookContinuations && !sharedChild && ['prompt', 'session.start', 'session.end'].includes(event.event)) s.firstStopSeen = false;
+    if (ownTurnEnd && !s.continuations) {
+      if (stopHookContinuations) {
+        // A Claude Stop with an active Stop hook continues an earlier Stop, not a new turn.
+        // Missing evidence affects the turn total, not the timestamp of the observed Stop.
+        if (event.stopHookActive === false) { s.turns += 1; s.firstStopSeen = true; }
+        else if (event.stopHookActive !== true || !s.firstStopSeen) s.unprovenTurns = true;
+      } else if (separateSubagentSessions && typeof event.turn === 'string' && event.turn) {
+        // Codex may redeliver Stop/SubagentStop. Count the ID once per session; ID-less stops still count.
+        s.seenTurns ??= new Set();
+        if (!s.seenTurns.has(event.turn)) s.turns += 1;
+        s.seenTurns.add(event.turn);
+      } else s.turns += 1;
+      s.idleSince = separateSubagentSessions ? Math.max(s.idleSince ?? at, at) : at;
+      s.awaitingPrompt = true;
+    }
+    if (event.event === 'turn.fail' && s.failedTurns !== undefined) { s.failedTurns += 1; s.idleSince = at; s.awaitingPrompt = true; }
+    if (event.event === 'permission' && s.permissions !== undefined) { s.permissions += 1; if (s.blockedSince === null) s.blockedSince = at; }
+    if (event.event === compaction && s.compactions !== undefined) s.compactions += 1;
+    if (event.event === 'subagent.start' && s.subagents !== undefined) s.subagents += 1;
+    if (s.ended !== undefined) {
+      if (event.event === 'session.start') s.ended = false; // Resume or reload keeps the previous activity totals.
+      if (event.event === 'session.end') { s.ended = true; s.idleSince = null; }
+    }
+    if (event.event === 'tool' && s.tools !== undefined) {
+      s.tools += 1;
+      if (typeof event.ok !== 'boolean') delete s.toolFails;
+      else if (event.ok === false && s.toolFails !== undefined) s.toolFails += 1;
+      for (const act of event.acts || []) {
+        s.acts[act] = (s.acts[act] || 0) + 1;
+        if (act === 'test') {
+          if (typeof event.ok !== 'boolean') delete s.testFails;
+          else if (event.ok === false && s.testFails !== undefined) s.testFails += 1;
+        }
+        // Even historical dispatch targets/foreground flags have no reliable receipt or recipient identity.
+        // A reported positive status can support only an unconfirmed spawn match, never a parent edge.
+        if (act === 'spawn' && event.ok === true && event.launchHarness) for (const target of event.targets || []) {
+          if (!launchesByPane.has(target)) launchesByPane.set(target, []);
+          launchesByPane.get(target).push({ at, by: event.session, launchHarness: event.launchHarness });
+        }
+      }
+      if (allowedToolMetadata(REGISTRY.harnesses[event.harness], event.tool)?.skill &&
+          typeof event.skill === 'string' && event.skill && !s.skills.includes(event.skill) && s.skills.length < 64) s.skills.push(event.skill);
+    }
+  }
+  const list = [...sessions.values()];
+  const candidates = unconfirmedSpawns(launchesByPane, occupancyByPane);
+  discardCycles(candidates);
+  for (const s of list) {
+    const candidate = candidates.get(s.session);
+    if (candidate) s.unconfirmedSpawnFrom = candidate;
+    if (s.continuations) {
+      const { unknown, firstInvocation } = s.continuations;
+      if (unknown) delete s.turns;
+      // Do not guess that an invocation still awaiting its Stop is a new prompt.
+      if (unknown || firstInvocation !== null) { delete s.prompts; delete s.promptGapMs; }
+    }
+    if (s.unprovenTurns) delete s.turns;
+    if (!s.ticket && s.tabTicket) { s.ticket = s.tabTicket; s.ticketFrom = 'tab'; }
+    if (!s.persona && s.tabPersona) { s.persona = s.tabPersona; s.personaFrom = 'tab'; }
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations', 'firstStopSeen', 'unprovenTurns', 'tabTicket', 'tabPersona']) delete s[key];
+  }
+  return list.sort((a, b) => b.end - a.end);
+}
+
+module.exports = { load, summarize, reports };

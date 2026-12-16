@@ -8,6 +8,7 @@ const { buildBrain } = require('./build-brain');
 const { lstatIfPresent, isWithin, canonicalPath, validateManagedRelPath } = require('./install-paths');
 const { nativePersona } = require('./persona-tools');
 const { planArtifactSyncSettings, applyArtifactSyncSettings } = require('./artifact-sync-settings');
+const { assertInitialSettings, projectSettingsScope } = require('./native-settings');
 const { parseVersion, readBrainVersion, sectionsBetween, formatSections, describeDrift } = require('./brain-version');
 
 const STATE_DIR = '.agent-brain';
@@ -194,6 +195,10 @@ function collectBuildFiles(buildRoot) {
     }
     if (relative.startsWith('runtime/guard/')) {
       add(`.agent-brain/guard/${relative.slice('runtime/guard/'.length)}`, info);
+      continue;
+    }
+    if (relative.startsWith('runtime/telemetry/')) {
+      add(`.agent-brain/telemetry/${relative.slice('runtime/telemetry/'.length)}`, info);
       continue;
     }
     if (relative.startsWith('skills/')) {
@@ -384,14 +389,14 @@ function writeFileAtomic(destAbs, info) {
   chmodFromMode(destAbs, info.mode);
 }
 
-function applyPlan(targetRoot, plan) {
+function applyPlan(targetRoot, plan, settingsScope) {
   for (const rel of plan.prunes) {
     checkPathComponents(targetRoot, rel);
     fs.unlinkSync(path.join(targetRoot, rel));
     // Remove only empty directories left by previously managed files, never
     // recursively remove a consumer directory or sweep up untracked content.
     let dir = path.dirname(path.join(targetRoot, rel));
-    while (dir !== targetRoot) {
+    while (dir !== targetRoot && !settingsScope.tracksDirectory(dir)) {
       try { fs.rmdirSync(dir); }
       catch (err) { if (['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(err.code)) break; throw err; }
       dir = path.dirname(dir);
@@ -399,11 +404,23 @@ function applyPlan(targetRoot, plan) {
   }
   for (const rel of plan.writes) {
     checkPathComponents(targetRoot, rel);
-    writeFileAtomic(path.join(targetRoot, rel), plan.desired.get(rel));
+    const dest = path.join(targetRoot, rel);
+    settingsScope.ensureManagedParents(dest);
+    writeFileAtomic(dest, plan.desired.get(rel));
   }
   for (const rel of plan.adopts) {
     checkPathComponents(targetRoot, rel);
     chmodFromMode(path.join(targetRoot, rel), plan.desired.get(rel).mode);
+  }
+  settingsScope.ensureManagedParents(path.join(targetRoot, STATE_PATH));
+  // Record only bytes observed in the checkout, including files classified as unchanged.
+  for (const [rel, expected] of plan.nextState) {
+    try {
+      checkPathComponents(targetRoot, rel);
+      const actual = fileInfo(path.join(targetRoot, rel));
+      if (actual.sha256 === expected.sha256 && (process.platform === 'win32' || actual.mode === expected.mode)) continue;
+    } catch { /* Missing, unsafe, or unreadable files cannot be attested. */ }
+    throw Object.assign(new Error(`${rel}: managed file changed or could not be verified before writing install state; retry pull`), { code: 'PULL_CONFLICT' });
   }
   writeStateAtomic(targetRoot, plan.nextState, plan.version);
 }
@@ -445,19 +462,30 @@ function pullInstall(options = {}) {
   try {
     const buildDir = path.join(tmp, 'build');
     buildBrain({ root: sourceRoot, out: buildDir });
+    const settingsScope = projectSettingsScope(targetRoot);
+    let settings, settingsConflict;
+    try { settings = planArtifactSyncSettings(targetRoot, settingsScope); }
+    catch (err) {
+      if (err.code === 'NATIVE_SETTINGS_SIZE') throw err;
+      settingsConflict = `artifact sync hook: ${err.message}`;
+    }
+    // Finish settings preflight (including native version subprocesses) before observing the
+    // managed files. Version checks can overlap edits to previously unchanged files.
+    const additionalSettings = settingsConflict ? undefined : options.planAdditionalSettings?.(targetRoot, settings, settingsScope);
     const plan = planInstall(sourceRoot, targetRoot, buildDir);
-    try { plan.settings = planArtifactSyncSettings(targetRoot); }
-    catch (err) { plan.conflicts.push(`artifact sync hook: ${err.message}`); }
+    plan.settings = settings;
+    if (settingsConflict) plan.conflicts.push(settingsConflict);
     if (plan.conflicts.length) {
       const err = new Error(formatConflicts(plan.conflicts));
       err.code = 'PULL_CONFLICT';
       throw err;
     }
     if (!dryRun) {
-      applyPlan(targetRoot, plan);
+      assertInitialSettings(plan.settings);
+      applyPlan(targetRoot, plan, settingsScope);
       applyArtifactSyncSettings(plan.settings);
     }
-    return { targetRoot, dryRun, plan, message: formatPlan(plan, dryRun) };
+    return { targetRoot, dryRun, plan, additionalSettings, message: formatPlan(plan, dryRun) };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
