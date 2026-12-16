@@ -293,6 +293,10 @@ function shellCommand(payload, shell) {
 
 const nativeCwd = payload => pick(payload, ['cwd', 'workspacePaths.0']);
 
+function hasToolOutcomeSignal(entry) {
+  return ['event', 'isError', 'error-string'].includes(entry?.toolOutcome);
+}
+
 // A native payload, in any registered harness's spelling, as one event. Returns null for an event the harness's
 // entry does not map, so an unknown event is dropped instead of guessed.
 function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
@@ -328,10 +332,12 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
     if (kind !== 'permission') {
       Object.assign(event, classify(shellCommand(payload, entry.shell)));
       event.event = 'tool';
-      // Claude distinguishes the two native events; Pi supplies a boolean tool result. In other formats a
-      // post-tool notification alone does not say whether the tool succeeded. Never inspect output text.
+      // Record only explicit native tool outcomes, never result text or a presumed subprocess exit code.
       if (entry.toolOutcome === 'event') event.ok = kind !== 'tool.fail';
       if (entry.toolOutcome === 'isError' && typeof payload.isError === 'boolean') event.ok = !payload.isError;
+      if (entry.toolOutcome === 'error-string' && kind === 'tool' && Object.hasOwn(payload, 'error') && typeof payload.error === 'string') {
+        event.ok = payload.error === '';
+      }
     }
   }
   return event;
@@ -416,4 +422,4 @@ function record(harness, payload, options = {}) {
   } catch { return null; }
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory };
+module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal };

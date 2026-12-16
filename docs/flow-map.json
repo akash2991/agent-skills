@@ -1263,7 +1263,7 @@
           ""
         ],
         [
-          "Normalize native events to metadata; classify acts and literal targets only from allowlisted native shell tools and arguments, and use only verified outcome signals",
+          "Normalize native events to metadata; classify allowlisted shell calls and literal targets, and use explicit native tool outcomes without reading result text",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1281,13 +1281,13 @@
           ""
         ],
         [
-          "Read the exact time window, total activity across resumes, and infer dispatch lineage only within observed occupancy windows",
+          "Read the exact time window, total activity across resumes, and infer lineage only from unique spawn matches or unambiguous observed dispatch windows",
           "det",
           "runtime/telemetry/read.cjs",
           ""
         ],
         [
-          "Onboard: preflight settings, register and probe hooks, report coverage, and match rolling seven-day delivery to the target's physical location; author definitions only in the brain source",
+          "Onboard: preflight, register and probe hooks, report coverage, and check rolling seven-day delivery by checkout boundary and physical location; author definitions only in the brain source",
           "det",
           "scripts/agent-brain.js",
           ""

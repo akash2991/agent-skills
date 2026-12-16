@@ -3,10 +3,11 @@
 // Reading factory telemetry: the events of the last days, and one summary per agent session. Plain arithmetic over
 // the lines core.cjs wrote; anything a harness cannot report stays absent instead of becoming a zero.
 
-const { REGISTRY, readDay, sessionLocation } = require('./core.cjs');
+const { REGISTRY, readDay, sessionLocation, hasToolOutcomeSignal } = require('./core.cjs');
 
 const DAY = 24 * 3600 * 1000;
-const SPAWN_WINDOW_MS = 10 * 60 * 1000;
+const SPAWN_LEAD_MS = 10 * 60 * 1000;
+const SPAWN_COMPLETION_MS = 60_000;
 const DISPATCH_EARLY_MS = 60_000;
 const DISPATCH_POST_TURN_MS = 5_000;
 
@@ -36,7 +37,7 @@ function reports(harness) {
 
 // These intervals are only for lineage. A late event after shutdown may still count toward session totals,
 // but cannot reopen the pane's observed occupancy. Only a new native start can do that.
-function observeDispatchWindow(windows, event, at, ownTurnEnd) {
+function observeOccupancy(windows, event, at, ownTurnEnd) {
   let window = windows.at(-1);
   if (!window || event.event === 'session.start') {
     if (window && window.closedAt === undefined) window.closedAt = at;
@@ -47,6 +48,39 @@ function observeDispatchWindow(windows, event, at, ownTurnEnd) {
   window.end = at;
   if (ownTurnEnd) window.lastTurnEnd = at;
   if (event.event === 'session.end') window.closedAt = at;
+  return window;
+}
+
+// A completion in an observed occupancy must not be reused for a future occupant, even if the current
+// one is too old to be a launch candidate. A recent start is still an ambiguity after shutdown: the
+// post-tool hook might have arrived late, but that tail cannot establish parentage for either occupant.
+function spawnCandidates(link, occupants) {
+  const present = occupants.filter(([window]) => window.start <= link.at &&
+    link.at <= Math.max(window.closedAt ?? window.end, window.start + SPAWN_COMPLETION_MS));
+  if (present.length) {
+    if (present.length !== 1) return present; // Preserve the ambiguity rather than letting age break the tie.
+    return present.filter(([window, session]) => session.session !== link.by && link.at <= window.start + SPAWN_COMPLETION_MS &&
+      (window.closedAt === undefined || link.at < window.closedAt));
+  }
+  return occupants.filter(([window, session]) => session.session !== link.by &&
+    window.start > link.at && window.start <= link.at + SPAWN_LEAD_MS);
+}
+
+function spawnParents(linksByPane, occupancyByPane) {
+  const matches = new Map();
+  for (const [pane, links] of linksByPane) {
+    const occupants = [...(occupancyByPane.get(pane) || [])];
+    for (const link of links) {
+      if (link.act !== 'spawn') continue;
+      const candidates = spawnCandidates(link, occupants);
+      for (const session of new Set(candidates.map(([, s]) => s))) {
+        // Count ambiguous proposals too: a second possible launch must not turn a guess into a match.
+        if (matches.has(session) || candidates.length !== 1 || session.changedPane) matches.set(session, null);
+        else matches.set(session, link.by);
+      }
+    }
+  }
+  return matches;
 }
 
 // A post-tool timestamp measures completion, not send time. A known-successful dispatch can finish just after
@@ -75,6 +109,7 @@ function dispatchParent(windows, links) {
 function summarize(events) {
   const sessions = new Map();
   const sessionsByPane = new Map();
+  const occupancyByPane = new Map();
   const linksByPane = new Map();
   for (const event of events) {
     if (!event.session) continue;
@@ -83,16 +118,14 @@ function summarize(events) {
     if (!s) {
       const known = reports(event.harness);
       s = { session: event.session, harness: event.harness, start: at, end: at,
-        idleSince: null, blockedSince: null, awaitingPrompt: true, dispatchWindows: [] };
+        idleSince: null, blockedSince: null, awaitingPrompt: true, occupancy: [] };
       if (known.has('session.end')) s.ended = false;
       if (known.has('prompt') || known.has('invoke')) s.prompts = 0;
       if (known.has('turn.end')) s.turns = 0;
-      const entry = REGISTRY.harnesses[event.harness];
       if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.promptGapMs = 0;
       if (known.has('tool') || known.has('tool.fail')) {
         Object.assign(s, { tools: 0, acts: {}, skills: [] });
-        const outcome = entry.toolOutcome;
-        if (outcome === 'event' || outcome === 'isError') Object.assign(s, { toolFails: 0, testFails: 0 });
+        if (hasToolOutcomeSignal(REGISTRY.harnesses[event.harness])) Object.assign(s, { toolFails: 0, testFails: 0 });
       }
       if (known.has('subagent.start')) s.subagents = 0;
       if (known.has('permission')) Object.assign(s, { permissions: 0, blockedMs: 0 });
@@ -102,8 +135,12 @@ function summarize(events) {
     }
     s.end = Math.max(s.end, at);
     const ownTurnEnd = event.event === 'turn.end' && !event.agentId && s.turns !== undefined;
-    observeDispatchWindow(s.dispatchWindows, event, at, ownTurnEnd);
+    const window = observeOccupancy(s.occupancy, event, at, ownTurnEnd);
     if (event.pane) {
+      if (window) {
+        if (!occupancyByPane.has(event.pane)) occupancyByPane.set(event.pane, new Map());
+        occupancyByPane.get(event.pane).set(window, s);
+      }
       if (!sessionsByPane.has(event.pane)) sessionsByPane.set(event.pane, new Set());
       sessionsByPane.get(event.pane).add(event.session);
       if (s.pane && s.pane !== event.pane) s.changedPane = true;
@@ -152,16 +189,17 @@ function summarize(events) {
     }
   }
   const list = [...sessions.values()];
+  const spawnedBy = spawnParents(linksByPane, occupancyByPane);
   for (const s of list) {
-    const mine = (linksByPane.get(s.pane) || []).filter(x => x.by !== s.session);
-    const started = mine.filter(x => x.act === 'spawn' && x.at <= s.start + 60_000 && x.at >= s.start - SPAWN_WINDOW_MS).pop();
-    if (started) { s.parent = started.by; s.parentFrom = 'spawn'; }
+    const spawner = spawnedBy.get(s);
+    if (spawner) { s.parent = spawner; s.parentFrom = 'spawn'; }
     else if (!s.changedPane && sessionsByPane.get(s.pane)?.size === 1) {
       // Without a send timestamp, no dispatch can distinguish successive occupants of an observed pane.
-      const sender = dispatchParent(s.dispatchWindows, mine);
+      const mine = (linksByPane.get(s.pane) || []).filter(x => x.by !== s.session);
+      const sender = dispatchParent(s.occupancy, mine);
       if (sender) { s.parent = sender; s.parentFrom = 'dispatch'; }
     }
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'dispatchWindows', 'changedPane']) delete s[key];
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }

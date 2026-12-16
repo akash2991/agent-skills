@@ -97,7 +97,8 @@ function onboard(opts) {
     const { root } = checkout(target);
     const events = load({ days: 7 }).filter(event => {
       const location = sessionLocation(event, registry.harnesses[event.harness]);
-      if (!location || (root && location.root !== root)) return false;
+      // Checkout boundaries must agree in both directions: a Git child cannot satisfy a non-Git parent.
+      if (!location || location.root !== root) return false;
       if (target === root) return true;
       // A captured physical session cwd survives alias changes. A legacy record can only use its
       // original spelling if it is already physical, not a symlink that may now refer elsewhere.

@@ -160,18 +160,59 @@ test('each harness spelling becomes the same event, and no content survives', ()
     assert.deepEqual(core.normalize('codex', { ...codex, tool_response }), { v: 1, event: 'tool', harness: 'codex', session: 'abc-123', turn: 't-1', model: 'gpt-6-astra', cwd, tool: 'Bash', acts: ['test'] });
   }
   const agy = core.normalize('antigravity', { hookEventName: 'PostToolUse', conversationId: 'abc-123', cwd, modelName: 'auto', lastUserInput: 'a private prompt', error: 'exit status 1', toolCall: { id: 'toolu_1', name: 'run_command', args: { CommandLine: SECRET } } });
-  assert.deepEqual(agy, { v: 1, event: 'tool', harness: 'antigravity', session: 'abc-123', model: 'auto', cwd, tool: 'run_command', toolId: 'toolu_1', acts: ['test'] });
+  assert.deepEqual(agy, { v: 1, event: 'tool', harness: 'antigravity', session: 'abc-123', model: 'auto', cwd, tool: 'run_command', toolId: 'toolu_1', acts: ['test'], ok: false });
   const pi = { event: 'tool_execution_end', sessionId: 'pi-1', toolName: 'bash' };
   assert.equal(core.normalize('pi', { ...pi, isError: false }).ok, true);
   assert.equal(core.normalize('pi', { ...pi, isError: true }).ok, false);
   assert.equal(Object.hasOwn(core.normalize('pi', pi), 'ok'), false);
-  for (const event of [claude, core.normalize('codex', codex), agy]) assert.doesNotMatch(JSON.stringify(event), /hunter2|secret output|private prompt/);
+  for (const event of [claude, core.normalize('codex', codex), agy]) assert.doesNotMatch(JSON.stringify(event), /hunter2|secret output|private prompt|exit status 1/);
 
   assert.equal(core.normalize('claude', { hook_event_name: 'PostToolUseFailure', session_id: 's', tool_name: 'Bash', tool_input: { command: 'pytest' } }).ok, false);
   assert.deepEqual(core.normalize('claude', { hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'do the thing' }), { v: 1, event: 'prompt', harness: 'claude', session: 's', promptChars: 12 });
   assert.deepEqual(core.normalize('claude', { hook_event_name: 'PostToolUse', session_id: 's', tool_name: 'Skill', tool_input: { skill: 'linear' } }), { v: 1, event: 'tool', harness: 'claude', session: 's', tool: 'Skill', skill: 'linear', ok: true });
   assert.deepEqual(core.normalize('claude', { hook_event_name: 'SubagentStart', session_id: 's', agent_id: 'a1', agent_type: 'code-reviewer' }), { v: 1, event: 'subagent.start', harness: 'claude', session: 's', agentId: 'a1', agentType: 'code-reviewer' });
   assert.deepEqual(core.normalize('antigravity', { hookEventName: 'PreInvocation', conversationId: 's', invocationNum: 3 }), { v: 1, event: 'invoke', harness: 'antigravity', session: 's', invocation: 3 });
+});
+
+test('Antigravity uses only its explicit native error string for tool outcomes', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const agy = (seconds, command, fields) => ({ t: at(seconds), ...core.normalize('antigravity', {
+    hookEventName: 'PostToolUse', conversationId: 'agy-caller', toolCall: { name: 'run_command', args: { CommandLine: command } }, ...fields,
+  }) });
+  const failed = agy(100, 'npm test', { error: 'PRIVATE_RUNTIME_ERROR', result: 'PRIVATE_SUCCESS_TEXT' });
+  const succeeded = agy(101, 'npm test', { error: '', result: 'PRIVATE_EXIT_STATUS 1' });
+  assert.deepEqual([failed.ok, succeeded.ok], [false, true]);
+  const [complete] = summarize([failed, succeeded]);
+  assert.deepEqual([complete.tools, complete.toolFails, complete.testFails], [2, 1, 1]);
+  for (const fields of [{}, { error: null }, { error: 0 }, { error: true }, { error: { message: 'PRIVATE_OBJECT' } }]) {
+    const unknown = agy(102, 'npm test', { ...fields, result: 'PRIVATE_FAILURE_TEXT' });
+    assert.equal(Object.hasOwn(unknown, 'ok'), false);
+    assert.doesNotMatch(JSON.stringify(unknown), /PRIVATE/);
+    const [partial] = summarize([failed, succeeded, unknown]);
+    assert.equal(partial.acts.test, 3);
+    for (const count of ['toolFails', 'testFails']) assert.equal(Object.hasOwn(partial, count), false, count);
+  }
+  const [onlyTestOutcomesKnown] = summarize([failed, succeeded, agy(102, 'ls', {})]);
+  assert.equal(Object.hasOwn(onlyTestOutcomesKnown, 'toolFails'), false);
+  assert.equal(onlyTestOutcomesKnown.testFails, 1);
+  assert.doesNotMatch(JSON.stringify([failed, succeeded]), /PRIVATE/);
+  const child = [
+    { t: at(100), harness: 'pi', session: 'child', pane: 'w1:p2', event: 'session.start' },
+    { t: at(110), harness: 'pi', session: 'child', pane: 'w1:p2', event: 'turn.end' },
+  ];
+  for (const [command, act] of [
+    ['herdr agent start child --kind pi --pane w1:p2', 'spawn'],
+    ['herdr agent prompt w1:p2 "fixture"', 'dispatch'],
+  ]) {
+    const broken = agy(101, command, { error: 'PRIVATE_SHELL_ERROR' });
+    assert.deepEqual([broken.acts, broken.targets, broken.ok], [[act], ['w1:p2'], false]);
+    const possible = agy(101, command, { error: '' });
+    const summarizeChild = event => summarize([child[0], event, child[1]]).find(s => s.session === 'child');
+    assert.equal(Object.hasOwn(summarizeChild(broken), 'parent'), false);
+    const confirmed = summarizeChild(possible);
+    assert.deepEqual([confirmed.parent, confirmed.parentFrom], ['agy-caller', act]);
+  }
+  assert.ok(install.coverage(harnesses.antigravity).reports.includes('native tool outcomes'));
 });
 
 test('Codex 0.172 lifecycle payloads reach the store, with one event for a compaction and bounded shutdown', () => {
@@ -432,6 +473,38 @@ test('a session summary counts what happened, times the waits, and leaves out wh
   for (const key of ['permissions', 'blockedMs', 'subagents', 'compactions', 'failedTurns', 'ended']) assert.equal(Object.hasOwn(c, key), false, key);
 });
 
+test('a spawn completion matches one observed pane occupant, never a replacement or competing launch', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const pi = (sec, event, sessionId) => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId }) });
+  const spawn = (sec, caller = 'caller') => ({ t: at(sec), ...core.normalize('claude', {
+    hook_event_name: 'PostToolUse', session_id: caller, tool_name: 'Bash',
+    tool_input: { command: 'herdr agent start child --kind pi --pane w1:p2' },
+  }) });
+  const first = pi(100, 'session_start', 'first');
+  const shutdown = pi(140, 'session_shutdown', 'first');
+  const replacement = pi(240, 'session_start', 'replacement');
+  const summary = (...events) => new Map(summarize(events.sort((a, b) => Date.parse(a.t) - Date.parse(b.t))).map(s => [s.session, s]));
+  const reused = summary(first, spawn(101), shutdown, replacement);
+  assert.deepEqual([reused.get('first').parent, reused.get('first').parentFrom], ['caller', 'spawn']);
+  assert.equal(Object.hasOwn(reused.get('replacement'), 'parent'), false);
+  // Pre-start evidence still works when there is only one compatible future occupant.
+  assert.equal(summary(spawn(99), first, shutdown).get('first').parent, 'caller');
+  const later = summary(first, spawn(101), shutdown, spawn(200, 'next-caller'), replacement);
+  assert.deepEqual([later.get('first').parent, later.get('replacement').parent], ['caller', 'next-caller']);
+  for (const fixture of [
+    [spawn(99), first, shutdown, replacement], // Two possible future starts; don't pick the nearer one.
+    [first, pi(100.5, 'session_start', 'replacement'), spawn(101), shutdown], // Overlapping occupancy.
+    [first, spawn(101), spawn(102, 'competing-caller'), shutdown], // Multiple launch attempts for one child.
+    [first, spawn(180), pi(200, 'session_shutdown', 'first'), replacement], // A late launch can't jump the current occupant.
+    [first, shutdown, spawn(140), replacement], // At the observed boundary, no handoff can be proved.
+    [first, shutdown, spawn(141), replacement], // A late result near a just-closed start cannot transfer forward.
+    [first, shutdown, pi(145, 'session_start', 'replacement'), spawn(146)], // Late old and immediate new completion overlap.
+    [spawn(1), pi(602, 'session_start', 'replacement')], // Prospective start outside the lookback.
+  ]) {
+    for (const session of summary(...fixture).values()) assert.equal(Object.hasOwn(session, 'parent'), false, session.session);
+  }
+});
+
 test('a successful waited dispatch can complete after a child turn without guessing on pane reuse', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const child = (seconds, event, session = 'child', pane = 'w1:p2') => ({ t: at(seconds), harness: 'pi', session, pane, event });
@@ -504,7 +577,7 @@ test('summary distinguishes an observable zero from absent or incomplete coverag
     claude: ['subagents', 'permissions', 'blockedMs', 'toolFails', 'testFails', 'compactions', 'failedTurns', 'ended'],
     pi: ['toolFails', 'testFails', 'compactions', 'ended'],
     codex: ['subagents', 'permissions', 'blockedMs', 'compactions', 'ended'],
-    antigravity: [],
+    antigravity: ['toolFails', 'testFails'],
   };
   for (const [harness, s] of byHarness) {
     assert.deepEqual([s.prompts, s.promptGapMs, s.turns, s.tools], [0, 0, 0, 0], harness);
@@ -521,7 +594,7 @@ test('summary distinguishes an observable zero from absent or incomplete coverag
     assert.equal(Object.hasOwn(s, 'toolFails'), false);
     assert.equal(Object.hasOwn(s, 'testFails'), false);
     const [one] = summarize([{ ...tool, ok: false }]);
-    if (harness !== 'pi') assert.equal(Object.hasOwn(one, 'toolFails'), false, 'do not trust legacy outcome guesses');
+    if (harness === 'codex') assert.equal(Object.hasOwn(one, 'toolFails'), false, 'do not trust legacy outcome guesses');
   }
 });
 
@@ -653,6 +726,8 @@ test('a probe runs each registered hook and proves an event arrives with nothing
     const result = install.probe(target, name);
     assert.equal(result.ok, true, `${name}: ${result.reason}`);
     assert.deepEqual([result.event.harness, result.event.acts], [name, ['test']]);
+    if (name === 'codex') assert.equal(Object.hasOwn(result.event, 'ok'), false);
+    else assert.equal(result.event.ok, true, name);
   }
 });
 
@@ -758,6 +833,36 @@ test('non-Git delivery uses a captured physical directory and does not reassign 
   assert.match(check(target).stdout, /^pi: 2 events from 2 sessions/);
 });
 
+test('a nested Git checkout cannot satisfy delivery for an independently installed non-Git ancestor', () => {
+  const outer = tmpDir('non-git-outer'), store = tmpDir('checkout-boundary-store');
+  const inner = path.join(outer, 'inner'), outsideGit = path.join(outer, 'subdir');
+  fs.mkdirSync(path.join(inner, 'src'), { recursive: true });
+  fs.mkdirSync(outsideGit);
+  gitAt(inner, 'init', '-qb', 'main');
+  for (const target of [outer, inner]) {
+    const pull = cli(ROOT, ['pull', '--target', target]);
+    assert.equal(pull.status, 0, pull.stderr);
+  }
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store };
+  const emit = (cwd, sessionId) => core.record('pi', { event: 'session_start', cwd, sessionId }, { env });
+  assert.equal(emit(path.join(inner, 'src'), 'inside-git').root, inner);
+  const check = target => cli(ROOT, ['onboard', 'pi', '--check', '--target', target], env);
+  const wrong = check(outer);
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stdout, /no event from a real session/);
+  const nested = check(inner);
+  assert.equal(nested.status, 0, nested.stderr);
+  assert.match(nested.stdout, /^pi: 1 events from 1 sessions/);
+  const local = emit(outsideGit, 'non-git-subdir');
+  assert.ok(local);
+  assert.equal(local.root, undefined);
+  for (const target of [outer, outsideGit, inner]) {
+    const result = check(target);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^pi: 1 events from 1 sessions/, target);
+  }
+});
+
 test('onboard --check rejects a stale event even in the oldest selected day shard', () => {
   const target = projectFixture(), store = tmpDir('check-cutoff');
   const env = { AGENT_BRAIN_TELEMETRY_DIR: store };
@@ -785,7 +890,7 @@ test('agent-brain onboard registers, probes and reports a harness, and checks fo
   const target = projectFixture();
   const one = cli(brain, ['onboard', 'codex', '--target', target]);
   assert.equal(one.status, 0, one.stderr);
-  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe: one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; prompts; tool calls; permission prompts; subagents; turn end; compactions; session end\n {2}not recorded by this adapter: tool outcomes \(including failed test runs\); failed turns\n {2}note: Codex runs a project's hooks only after a person trusts them/);
+  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe: one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; prompts; tool calls; permission prompts; subagents; turn end; compactions; session end\n {2}not recorded by this adapter: native tool outcomes; failed turns\n {2}note: Codex runs a project's hooks only after a person trusts them/);
   assert.equal(fs.existsSync(path.join(target, '.claude/settings.json')), false, 'only the named harness is registered');
 
   const all = cli(brain, ['onboard', '--target', target]);

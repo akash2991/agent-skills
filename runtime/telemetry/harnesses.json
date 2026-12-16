@@ -62,7 +62,7 @@
       "layout": "config-dir",
       "stdout": "{}",
       "shell": { "tools": ["run_command"], "name": "toolCall.name", "input": "toolCall.args", "argument": "CommandLine" },
-      "toolOutcome": "unknown",
+      "toolOutcome": "error-string",
       "events": {
         "SessionStart": "session.start",
         "PreInvocation": "invoke",

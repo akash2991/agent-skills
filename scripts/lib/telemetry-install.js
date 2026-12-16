@@ -14,7 +14,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
-const { checkout } = require('../../runtime/telemetry/core.cjs');
+const { checkout, hasToolOutcomeSignal } = require('../../runtime/telemetry/core.cjs');
 
 const TELEMETRY_PATH = '.agent-brain/telemetry';
 const SOURCE_PATH = 'runtime/telemetry';
@@ -219,7 +219,7 @@ function applyTelemetry(plan) {
 
 // A sample payload in a harness's own spelling, for a probe.
 function samplePayload(entry, native, cwd) {
-  if (entry.format === 'antigravity-hooks') return { hookEventName: native, conversationId: 'onboard-probe-0001', cwd, toolCall: { id: 'probe-1', name: 'run_command', args: { CommandLine: 'npm test' } } };
+  if (entry.format === 'antigravity-hooks') return { hookEventName: native, conversationId: 'onboard-probe-0001', cwd, toolCall: { id: 'probe-1', name: 'run_command', args: { CommandLine: 'npm test' } }, error: '' };
   return { hook_event_name: native, session_id: 'onboard-probe-0001', cwd, tool_name: 'Bash', tool_use_id: 'probe-1', tool_input: { command: 'npm test' } };
 }
 
@@ -292,7 +292,7 @@ function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
 }
 
 const CANONICAL = {
-  'session.start': 'session start', prompt: 'prompts', tool: 'tool calls', toolOutcome: 'tool outcomes (including failed test runs)', permission: 'permission prompts',
+  'session.start': 'session start', prompt: 'prompts', tool: 'tool calls', toolOutcome: 'native tool outcomes', permission: 'permission prompts',
   'subagent.start': 'subagents', 'turn.end': 'turn end', 'turn.fail': 'failed turns', compact: 'compactions', 'session.end': 'session end',
 };
 
@@ -300,7 +300,7 @@ function coverage(entry) {
   const kinds = new Set(Object.values(entry.events));
   if (kinds.has('invoke')) kinds.add('prompt');
   if (kinds.has('tool.fail')) kinds.add('tool');
-  if (kinds.has('tool') && ['event', 'isError'].includes(entry.toolOutcome)) kinds.add('toolOutcome');
+  if (kinds.has('tool') && hasToolOutcomeSignal(entry)) kinds.add('toolOutcome');
   return {
     reports: Object.keys(CANONICAL).filter(kind => kinds.has(kind)).map(kind => CANONICAL[kind]),
     missing: Object.keys(CANONICAL).filter(kind => !kinds.has(kind)).map(kind => CANONICAL[kind]),
