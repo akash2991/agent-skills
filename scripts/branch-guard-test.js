@@ -501,11 +501,20 @@ exit "\${W12_GH_STATUS:-0}"
   return { root, guard, env, run, git, hook, state };
 }
 
+async function waitFor(file, count = 1) {
+  for (let i = 0; i < 250; i++) {
+    if (fs.existsSync(file) && fs.readFileSync(file, 'utf8').trim().split('\n').length >= count) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.fail(`Timed out waiting for ${count} record(s) in ${file}`);
+}
+
 test('W12 dispatch binds the hook to the shim checkout, origin, and published current branch', () => {
   const { root, guard, run, git, hook } = prFixture();
-  const scope = (repo = 'owner/repo', head = 'topic', cwd = root) => {
+  const published = git('rev-parse', 'HEAD');
+  const scope = (repo = 'owner/repo', head = 'topic', cwd = root, pin = published) => {
     const src = `process.stdout.write(JSON.stringify(require(${JSON.stringify(path.join(guard, 'exec-guard.cjs'))}).createdPRHook(...process.argv.slice(1)) || null))`;
-    const res = run(process.execPath, ['-e', src, repo, head], { cwd });
+    const res = run(process.execPath, ['-e', src, repo, head, ...(pin ? [pin] : [])], { cwd });
     assert.equal(res.status, 0, res.stderr);
     return JSON.parse(res.stdout);
   };
@@ -514,7 +523,9 @@ test('W12 dispatch binds the hook to the shim checkout, origin, and published cu
   assert.equal(scope(), null, 'symlinked hook');
   fs.unlinkSync(hook);
   fs.writeFileSync(hook, '// fixture');
-  assert.deepEqual(scope('owner/repo', 'topic', path.dirname(hook)), { root, hook, published: git('rev-parse', 'HEAD') }, 'subdirectory in the same checkout');
+  assert.deepEqual(scope('owner/repo', 'topic', path.dirname(hook)), { root, hook, published }, 'subdirectory in the same checkout');
+  assert.equal(scope('owner/repo', 'topic', root, null), null, 'no pinned SHA');
+  assert.equal(scope('owner/repo', 'topic', root, git('rev-parse', 'main')), null, 'a different pinned SHA');
   assert.equal(scope('other/repo'), null, 'other repository');
   assert.equal(scope('owner/repo', 'main'), null, 'other branch');
   assert.equal(scope('owner/repo', 'topic', ROOT), null, 'different checkout');
@@ -551,13 +562,6 @@ const timer = setInterval(() => {
 }, 20);
 `);
   const call = extra => run('gh', createArgs, { input: 'from stdin\n', env: { ...env, ...extra } });
-  const waitFor = async (file, count) => {
-    for (let i = 0; i < 250; i++) {
-      if (fs.existsSync(file) && fs.readFileSync(file, 'utf8').trim().split('\n').length >= count) return;
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    assert.fail(`Timed out waiting for ${count} record(s) in ${file}`);
-  };
   assert.equal(call({ W12_GH_STATUS: '23' }).status, 23);
   assert.equal(call({ W12_GH_SIGNAL: '1' }).signal, 'SIGTERM');
   assert.equal(call({ BRAIN_ARTIFACT_SYNC: '1' }).status, 0);
@@ -576,6 +580,39 @@ const timer = setInterval(() => {
   assert.deepEqual(fs.readFileSync(started, 'utf8').trim().split('\n'), ['started', 'started']);
   assert.match(fs.readFileSync(finished, 'utf8'), /^no artifact is due\n[0-9a-f]+ already synced or attempted\n$/);
   assert.equal(fs.statSync(stateFile).mtimeMs, first, 'second notification does not rewrite sync state for the same tip');
+});
+
+test('a successful gh create at A does not dispatch W12 after the checkout and tracking ref advance to B', async () => {
+  const { root, env, run, git, hook } = prFixture();
+  const a = git('rev-parse', 'HEAD');
+  const b = git('commit-tree', 'HEAD^{tree}', '-p', a, '-m', 'later pushed tip');
+  const trace = path.join(root, 'handoff-trace');
+  const preload = path.join(root, 'advance-before-helper.cjs');
+  fs.writeFileSync(hook, '// The preload records any attempt to dispatch this hook.');
+  fs.writeFileSync(preload, `
+if (process.argv[2] === 'w12-pr-created') {
+  const fs = require('node:fs');
+  const cp = require('node:child_process');
+  const record = line => fs.appendFileSync(${JSON.stringify(trace)}, line + '\\n');
+  process.once('exit', () => record('helper exited'));
+  // The real shim has returned from gh but has not yet made its first helper lookup.
+  for (const ref of ['refs/heads/topic', 'refs/remotes/origin/topic']) {
+    cp.execFileSync('git', ['update-ref', ref, ${JSON.stringify(b)}, ${JSON.stringify(a)}]);
+  }
+  record('advanced to B');
+  const spawn = cp.spawn;
+  cp.spawn = (cmd, args, options) => {
+    record('dispatched ' + args.at(-1));
+    return spawn(cmd, args, options);
+  };
+}
+`);
+  const nodeOptions = [env.NODE_OPTIONS, `--require=${JSON.stringify(preload)}`].filter(Boolean).join(' ');
+  const result = run('gh', createArgs, { input: 'body\n', env: { ...env, NODE_OPTIONS: nodeOptions } });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+  await waitFor(trace, 2);
+  assert.equal(git('rev-parse', 'HEAD', 'refs/remotes/origin/topic'), `${b}\n${b}`);
+  assert.equal(fs.readFileSync(trace, 'utf8'), 'advanced to B\nhelper exited\n');
 });
 
 test('unsafe or invalid settings are refused', () => {

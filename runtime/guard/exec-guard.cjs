@@ -12,7 +12,8 @@
 // harnesses, shell scripts, and inline interpreters rather than pre-configured `.git/config` aliases.
 // Verified cleanup scripts (merge-pr.js, agent-env.js, artifact-sync.js) strip `.../guard/bin` from
 // their own child PATH. A supported gh pr create also notifies W12 after success, via the
-// same checkout's installed hook; the PR command never waits for the scope checks or sync.
+// same checkout's installed hook. The shim pins the candidate with local Git checks before create;
+// it never waits for the detached revalidation or sync.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -104,7 +105,7 @@ function detach(args, options = {}) {
   child.unref();
 }
 
-function createdPRHook(repo, head) {
+function localCreateTarget(repo, head) {
   // Only the checkout to which this shim belongs. Don't look for executable hooks in another repo on PATH or cwd.
   const layout = path.dirname(__dirname);
   const root = path.dirname(layout);
@@ -115,7 +116,10 @@ function createdPRHook(repo, head) {
   const gitBin = findRealBinary('git');
   if (!gitBin) return;
   const git = (...args) => {
-    const res = spawnSync(gitBin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
+    const res = spawnSync(gitBin, args, {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000,
+      env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
+    });
     return res.status === 0 ? res.stdout.trim() : null;
   };
   const top = git('rev-parse', '--show-toplevel');
@@ -127,6 +131,12 @@ function createdPRHook(repo, head) {
   if (!published || published !== git('rev-parse', '--verify', 'HEAD^{commit}')) return;
   if (git('symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${head}`) return;
   return { root, hook, published };
+}
+
+function createdPRHook(repo, head, expectedHead) {
+  if (!expectedHead) return;
+  const target = localCreateTarget(repo, head);
+  if (target?.published === expectedHead) return target;
 }
 
 function main(argv) {
@@ -149,6 +159,15 @@ function main(argv) {
     process.stderr.write(`exec-guard: cannot find real ${program} on PATH\n`);
     return 127;
   }
+  let handoff;
+  if (program === 'gh') {
+    try {
+      const scope = createScope(args);
+      const target = scope && localCreateTarget(...scope);
+      // A later push must not become the revision for this create, even if the helper starts late.
+      if (target) handoff = [...scope, target.published];
+    } catch { /* W12 is best effort and never changes gh's result. */ }
+  }
   const res = spawnSync(real, args, { stdio: 'inherit', env: process.env });
   if (res.error) {
     process.stderr.write(`exec-guard: failed to run ${real}: ${res.error.message}\n`);
@@ -158,11 +177,9 @@ function main(argv) {
     process.kill(process.pid, res.signal);
     return 128;
   }
-  if (program === 'gh' && res.status === 0) {
-    try {
-      const scope = createScope(args);
-      if (scope) detach([__filename, 'w12-pr-created', ...scope]);
-    } catch { /* W12 is best effort and never changes gh's result. */ }
+  if (handoff && res.status === 0) {
+    try { detach([__filename, 'w12-pr-created', ...handoff]); }
+    catch { /* W12 is best effort and never changes gh's result. */ }
   }
   return res.status ?? 1;
 }
@@ -171,9 +188,10 @@ if (require.main === module) {
   const [program, ...args] = process.argv.slice(2);
   if (program === 'w12-pr-created') {
     try {
-      const target = createdPRHook(...args);
+      const [repo, head, expectedHead] = args;
+      const target = createdPRHook(repo, head, expectedHead);
       // W12 owns planning, published-tip checks, the lock, and once-per-head state (including Stop hooks).
-      if (target) detach([target.hook, 'hook', '--cwd', target.root, '--expect-branch', args[1], '--expect-head', target.published], { cwd: target.root });
+      if (target) detach([target.hook, 'hook', '--cwd', target.root, '--expect-branch', head, '--expect-head', expectedHead], { cwd: target.root });
     } catch { /* Best effort, like W12's native hooks. */ }
   } else {
     process.exitCode = main([program, ...args]);
