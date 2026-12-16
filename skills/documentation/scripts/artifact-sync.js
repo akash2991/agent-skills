@@ -390,11 +390,11 @@ function freshWorktree(root, head) {
   return { dir, remove: () => { tryGit(['worktree', 'remove', '--force', dir], root); fs.rmSync(holder, { recursive: true, force: true }); tryGit(['worktree', 'prune'], root); } };
 }
 
-// The commit to be pushed, checked as an object: one parent, <head>; only the allowed paths; each one an added or
-// modified regular file. Whatever the agent or a commit hook did, nothing else can be published.
-function checkPublication(cwd, head, commit, allowed) {
+// A publication must have exactly one parent (<head>) and only add or modify allowed regular files.
+// Return a reason for a commit that fails these checks; let Git read failures propagate.
+function publicationViolation(cwd, head, commit, allowed) {
   const parents = git(['rev-list', '--parents', '-n', '1', commit], cwd).split(' ').slice(1);
-  if (parents.length !== 1 || parents[0] !== head) throw new Error(`the artifact commit's parent is not ${head.slice(0, 7)}; not pushed`);
+  if (parents.length !== 1 || parents[0] !== head) return `the artifact commit's parent is not ${head.slice(0, 7)}; not pushed`;
   const raw = execFileSync('git', ['diff-tree', '-r', '--no-renames', '-z', head, commit], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
   const bad = [];
   for (let i = 0; i + 1 < raw.length; i += 2) {
@@ -404,7 +404,13 @@ function checkPublication(cwd, head, commit, allowed) {
     const ok = allowed.has(file) && regular.includes(newMode) && (status === 'A' ? oldMode === '000000' : status === 'M' && oldMode === newMode);
     if (!ok) bad.push(`${file} (${status} ${oldMode}->${newMode})`);
   }
-  if (bad.length) throw new Error(`the artifact commit changes more than its artifacts; not pushed: ${bad.join(', ')}`);
+  return bad.length ? `the artifact commit changes more than its artifacts; not pushed: ${bad.join(', ')}` : null;
+}
+
+// Refuse to push a commit that violates these checks, even if it was changed by a commit hook.
+function checkPublication(cwd, head, commit, allowed) {
+  const violation = publicationViolation(cwd, head, commit, allowed);
+  if (violation) throw new Error(violation);
 }
 
 // Read-side evidence only. Never use commit text to authorize a push, review exemption, or merge.
@@ -534,7 +540,7 @@ function inspection(root, artifact) {
     const mapped = config?.artifacts.filter(a => proof.artifacts.includes(a.path)) || [];
     const entry = mapped.find(a => a.path === artifact.path);
     if (!entry || mapped.length !== proof.artifacts.length) continue;
-    checkPublication(root, parent, commit, ownedPaths(mapped));
+    if (publicationViolation(root, parent, commit, ownedPaths(mapped))) continue;
     const paths = ownedPaths([entry]);
     if (!changedFiles([parent, commit], root).some(f => paths.has(f))) continue;
     return { commit, source: parent, entry };

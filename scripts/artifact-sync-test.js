@@ -2,8 +2,8 @@
 'use strict';
 
 // skills/documentation/scripts/artifact-sync.js: which artifacts are due, the hook's guards, the sync run, and the
-// review exemption for an artifact PR. Git and the push are real (a temporary repository with a bare origin); only
-// the agent and gh are faked.
+// review exemption for an artifact PR. Git and the push use temporary repositories with a bare origin; the agent
+// and gh are faked.
 
 const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('node:child_process');
@@ -362,8 +362,12 @@ test('a commit-time change outside the artifacts is caught on the commit itself'
   const r = repo();
   // A pre-commit hook that slips a code file into the commit.
   fs.writeFileSync(path.join(r.root, '.git/hooks/pre-commit'), '#!/bin/sh\necho sneaky > src/hook.js && git add src/hook.js\n', { mode: 0o755 });
-  assert.throws(() => runIt(r), /the artifact commit changes more than its artifacts; not pushed: src\/hook\.js/);
+  const calls = [];
+  const rejection = /the artifact commit changes more than its artifacts; not pushed: src\/hook\.js/;
+  assert.throws(() => runIt(r, { calls }), rejection);
+  assert.deepEqual(calls.map(c => c.cmd), ['claude'], 'the rejected commit never reaches PR creation');
   assert.equal(remote(r.root, `${BRANCH}-artifacts`), '');
+  assert.match(readState(r.root).error, rejection);
 });
 
 test('run refuses when the code branch moved on origin, or the artifact branch holds commits it did not publish', () => {
@@ -703,6 +707,85 @@ test('old receipts cannot establish freshness or narrow a new inspection; remapp
   assert.deepEqual(full.scopes[0].present, ['src/a.js', 'src/b.js', 'web/app.js'], 'includes newly mapped but unchanged source');
   land(r);
   assert.equal(context(r.root, 'docs/map.html').status, 'current');
+});
+
+// Recreate a landed v2 receipt with the right parent, tree, and mapping but an invalid publication diff.
+function landMalformedReceipt(r) {
+  const entry = CONFIG.artifacts[0], extra = 'outside.txt';
+  const parent = git(['rev-parse', 'HEAD'], r.root);
+  edit(r.root);
+  fs.writeFileSync(path.join(r.root, extra), 'not an artifact\n');
+  git(['add', entry.path, extra], r.root);
+  const tree = git(['write-tree'], r.root);
+  git(['commit', '-qm', sync.commitMessage({ due: [entry], head: parent, branch: BRANCH, tree,
+    touched: [entry.path, extra], sync: CONFIG['artifact-sync'] })], r.root);
+}
+
+test('a malformed landed receipt does not hide older evidence of source and artifact drift or block the next run', () => {
+  const r = repo();
+  runIt(r);
+  land(r);
+  pushChange(r.root);
+  landMalformedReceipt(r);
+  const report = context(r.root);
+  assert.equal(report.status, 'stale');
+  assert.equal(report.inspectedSourceCommit, r.head);
+  assert.deepEqual(report.changedSources, ['src/a.js']);
+  assert.deepEqual(report.changedArtifacts, ['docs/map.md']);
+
+  const nextHead = pushChange(r.root, 'src/b.js');
+  const next = promptedRun(r, 'claude', nextHead);
+  assert.equal(next.scopes[0].since, null, 'the artifact drift requires full coverage');
+  assert.deepEqual(next.scopes[0].present, ['src/a.js', 'src/b.js']);
+  land(r);
+  assert.equal(context(r.root).status, 'current');
+  assert.equal(context(r.root).inspectedSourceCommit, nextHead);
+});
+
+test('a malformed receipt with no valid predecessor leaves freshness unknown and requires full inspection', () => {
+  const r = repo();
+  landMalformedReceipt(r);
+  const report = context(r.root);
+  assert.equal(report.status, 'unknown');
+  assert.equal(report.inspectedSourceCommit, null);
+  assert.match(report.reason, /no landed W12 inspection/);
+  const next = promptedRun(r, 'claude', pushChange(r.root, 'src/b.js'));
+  assert.equal(next.scopes[0].since, null);
+  assert.deepEqual(next.scopes[0].present, ['src/a.js', 'src/b.js']);
+});
+
+test('an unreadable historical publication diff fails closed instead of falling back to an older receipt', t => {
+  const r = repo();
+  runIt(r);
+  land(r);
+  const published = readState(r.root).published;
+  landMalformedReceipt(r);
+  const candidate = git(['rev-parse', 'HEAD'], r.root);
+  const head = pushChange(r.root);
+  // Fault only the candidate's diff read, so the test exercises publication validation and not log traversal.
+  const bin = path.join(r.top, 'bin'), originalPath = process.env.PATH;
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'diff-tree' && args.includes(${JSON.stringify(candidate)})) {
+  console.error('fatal: fixture I/O error reading publication diff');
+  process.exit(128);
+}
+const run = require('node:child_process').spawnSync('git', args, {
+  env: { ...process.env, PATH: ${JSON.stringify(originalPath)} }, stdio: 'inherit'
+});
+process.exitCode = run.status ?? 1;
+`, { mode: 0o755 });
+  process.env.PATH = bin + path.delimiter + originalPath;
+  t.after(() => { process.env.PATH = originalPath; });
+  const report = context(r.root);
+  assert.equal(report.status, 'unknown');
+  assert.equal(report.inspectedSourceCommit, null);
+  assert.match(report.reason, /cannot establish freshness: .*git diff-tree.*\n.*fixture I\/O error/);
+  const calls = [];
+  assert.throws(() => runIt(r, { head, calls }), /fixture I\/O error reading publication diff/);
+  assert.deepEqual(calls, []);
+  assert.equal(remote(r.root, `${BRANCH}-artifacts`), published);
 });
 
 test('a pending or failed successor keeps the exact last landed source revision for the reader', () => {
