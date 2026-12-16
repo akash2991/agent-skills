@@ -1293,7 +1293,7 @@
           ""
         ],
         [
-          "Normalize native events to metadata using allowlisted arguments and explicit outcomes; keep lineage targets only for recognized, standalone launches and dispatches, never for generic pane commands",
+          "Normalize native events to metadata; validate standalone launcher forms and keep only the literal pane and intended harness, not command text or output",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Read the exact time window, total activity across resumes, and infer acyclic lineage; only unique spawn matches with a native start take precedence over dispatch",
+          "Total activity across lifecycles; report unique, successful launch matches to compatible fresh starts as unconfirmed only, separately from first-lifecycle dispatch inference",
           "det",
           "runtime/telemetry/read.cjs",
           ""

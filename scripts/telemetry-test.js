@@ -69,9 +69,9 @@ test('a shell command is reduced to the kinds of act in it and the panes it addr
   assert.deepEqual(core.classify('git -C ../x commit -m "npm test"').acts, ['commit']);
   assert.deepEqual(core.classify('git add -A && git commit -m x && git push -u origin HEAD && gh pr create --fill').acts, ['commit', 'push', 'pr.create']);
   assert.deepEqual(core.classify('node skills/git/scripts/merge-pr.js --pr 4').acts, ['pr.merge']);
-  assert.deepEqual(core.classify('herdr agent start fac-1-a --kind claude --pane wB:p9'), { acts: ['spawn'], targets: ['wB:p9'] });
+  assert.deepEqual(core.classify('herdr agent start fac-1-a --kind claude --pane wB:p9'), { acts: ['spawn'], targets: ['wB:p9'], launchHarness: 'claude' });
   assert.deepEqual(core.classify('herdr agent prompt wB:p10 "review this"'), { acts: ['dispatch'], targets: ['wB:p10'] });
-  assert.deepEqual(core.classify('node "$HOME/.cache/agent-brain/bootstrap/brain-trace.cjs" launch --pane w1:p2 --harness pi --name a'), { acts: ['spawn'], targets: ['w1:p2'] });
+  assert.deepEqual(core.classify('node "$HOME/.cache/agent-brain/bootstrap/brain-trace.cjs" launch --pane w1:p2 --harness pi --name a'), { acts: ['spawn'], targets: ['w1:p2'], launchHarness: 'pi' });
   for (const quiet of ['ls -la', 'echo git commit', 'cat testing.md', 'git log --oneline', '', undefined, 42]) assert.deepEqual(core.classify(quiet), {}, String(quiet));
 });
 
@@ -79,7 +79,8 @@ test('shell arguments never turn prompts, comments, or unrelated options into ac
   const cases = [
     ['herdr agent prompt w1:p2 "please document --pane PRIVATE_MARKER; git push | npm test"', { acts: ['dispatch'], targets: ['w1:p2'] }],
     ['echo --pane PRIVATE_MARKER && herdr agent prompt --wait "w1:p2" "review this"', { acts: ['dispatch'] }],
-    ['herdr agent start worker --kind pi --pane=w1:p2 -- --pane PRIVATE_MARKER', { acts: ['spawn'], targets: ['w1:p2'] }],
+    ['herdr agent start worker --kind=pi --pane=w1:p2', { acts: ['spawn'], targets: ['w1:p2'], launchHarness: 'pi' }],
+    ['herdr agent start worker --kind pi --pane=w1:p2 -- --pane PRIVATE_MARKER', { acts: ['spawn'] }],
     ['herdr pane run w1:p2 echo --pane PRIVATE_MARKER', {}],
     ['herdr pane run w1:p2 "echo herdr agent start child --kind pi"', {}],
     ['herdr agent start worker --kind pi --pane w1:p2 --pane PRIVATE_MARKER', { acts: ['spawn'] }],
@@ -106,7 +107,7 @@ test('a successful aggregate shell call cannot give ancestry to a skipped or unc
   fs.writeFileSync(path.join(bin, 'herdr'), '#!/bin/sh\nprintf "called\\n"\n', { mode: 0o700 });
   const run = command => spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
   const time = seconds => new Date(seconds * 1000).toISOString();
-  const child = (seconds, event) => ({ t: time(seconds), event, harness: 'pi', session: 'child', pane: 'w1:p2' });
+  const child = (seconds, event) => ({ t: time(seconds), event, harness: 'pi', session: 'child', pane: 'w1:p2', sessionOrigin: 'fresh' });
   const lineage = command => {
     const tool = core.normalize('claude', { hook_event_name: 'PostToolUse', session_id: 'caller', tool_name: 'Bash', tool_input: { command } });
     const summary = summarize([child(100, 'session.start'), { t: time(101), ...tool }, child(110, 'turn.end')]).find(s => s.session === 'child');
@@ -119,7 +120,9 @@ test('a successful aggregate shell call cannot give ancestry to a skipped or unc
     const direct = run(command);
     assert.deepEqual([direct.status, direct.stdout], [0, 'called\n']);
     const [directTool, directSummary] = lineage(command);
-    assert.deepEqual([directTool.acts, directTool.targets, directSummary.parent, directSummary.parentFrom], [[kind], ['w1:p2'], 'caller', kind]);
+    assert.deepEqual([directTool.acts, directTool.targets], [[kind], ['w1:p2']]);
+    assert.deepEqual([directSummary.parent, directSummary.parentFrom, directSummary.unconfirmedSpawnFrom], kind === 'spawn'
+      ? [undefined, undefined, 'caller'] : ['caller', 'dispatch', undefined]);
     for (const skipped of [`true || ${command}`, `false && ${command} || true`]) {
       const result = run(skipped);
       assert.deepEqual([result.status, result.stdout], [0, '']);
@@ -127,13 +130,13 @@ test('a successful aggregate shell call cannot give ancestry to a skipped or unc
       assert.equal(tool.ok, true);
       assert.deepEqual(tool.acts, [kind]);
       assert.equal(Object.hasOwn(tool, 'targets'), false);
-      assert.equal(Object.hasOwn(summary, 'parent'), false);
+      assert.equal(Object.hasOwn(summary, 'parent') || Object.hasOwn(summary, 'unconfirmedSpawnFrom'), false);
     }
     for (const uncertain of [`${command} | true`, `${command} &`, `${command}; true`, `true\n${command}`, `command ${command}`]) {
       const [tool, summary] = lineage(uncertain);
       assert.deepEqual(tool.acts, [kind]);
       assert.equal(Object.hasOwn(tool, 'targets'), false, uncertain);
-      assert.equal(Object.hasOwn(summary, 'parent'), false, uncertain);
+      assert.equal(Object.hasOwn(summary, 'parent') || Object.hasOwn(summary, 'unconfirmedSpawnFrom'), false, uncertain);
     }
   }
 });
@@ -276,7 +279,7 @@ test('Antigravity uses only its explicit native error string for tool outcomes',
   assert.equal(onlyTestOutcomesKnown.testFails, 1);
   assert.doesNotMatch(JSON.stringify([failed, succeeded]), /PRIVATE/);
   const child = [
-    { t: at(100), harness: 'pi', session: 'child', pane: 'w1:p2', event: 'session.start' },
+    { t: at(100), harness: 'pi', session: 'child', pane: 'w1:p2', event: 'session.start', sessionOrigin: 'fresh' },
     { t: at(110), harness: 'pi', session: 'child', pane: 'w1:p2', event: 'turn.end' },
   ];
   for (const [command, act] of [
@@ -288,8 +291,10 @@ test('Antigravity uses only its explicit native error string for tool outcomes',
     const possible = agy(101, command, { error: '' });
     const summarizeChild = event => summarize([child[0], event, child[1]]).find(s => s.session === 'child');
     assert.equal(Object.hasOwn(summarizeChild(broken), 'parent'), false);
-    const confirmed = summarizeChild(possible);
-    assert.deepEqual([confirmed.parent, confirmed.parentFrom], ['agy-caller', act]);
+    assert.equal(Object.hasOwn(summarizeChild(broken), 'unconfirmedSpawnFrom'), false);
+    const inferred = summarizeChild(possible);
+    assert.deepEqual([inferred.parent, inferred.parentFrom, inferred.unconfirmedSpawnFrom], act === 'spawn'
+      ? [undefined, undefined, 'agy-caller'] : ['agy-caller', 'dispatch', undefined]);
   }
   assert.ok(install.coverage(harnesses.antigravity).reports.includes('native tool outcomes'));
 });
@@ -548,13 +553,14 @@ test('a session summary counts what happened, times the waits, and leaves out wh
     { prompts: 2, turns: 1, tools: 4, toolFails: 1, acts: { spawn: 1, test: 2, commit: 1 }, testFails: 1, skills: ['linear'], subagents: 1, permissions: 1, compactions: 1, failedTurns: 1, promptGapMs: 60_000, blockedMs: 30_000, persona: 'orchestrator', ticket: 'FAC-1', ended: false, parent: undefined });
   // Antigravity has no prompt event: the first model call after a turn ends counts. It has no permission or
   // compaction event, so those are absent, not zero.
-  assert.deepEqual({ prompts: c.prompts, turns: c.turns, promptGapMs: c.promptGapMs, parent: c.parent, parentFrom: c.parentFrom }, { prompts: 2, turns: 1, promptGapMs: 10_000, parent: 'parent', parentFrom: 'spawn' });
+  // Old spawn records lacked a validated target harness, and this start is not known to be fresh.
+  assert.deepEqual([c.prompts, c.turns, c.promptGapMs, c.parent, c.unconfirmedSpawnFrom], [2, 1, 10_000, undefined, undefined]);
   for (const key of ['permissions', 'blockedMs', 'subagents', 'compactions', 'failedTurns', 'ended']) assert.equal(Object.hasOwn(c, key), false, key);
 });
 
-test('a spawn completion matches one observed pane occupant, never a replacement or competing launch', () => {
+test('an unconfirmed spawn match needs one observed pane occupant and no competing launch', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
-  const pi = (sec, event, sessionId) => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId }) });
+  const pi = (sec, event, sessionId) => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId, reason: 'new' }) });
   const spawn = (sec, caller = 'caller') => ({ t: at(sec), ...core.normalize('claude', {
     hook_event_name: 'PostToolUse', session_id: caller, tool_name: 'Bash',
     tool_input: { command: 'herdr agent start child --kind pi --pane w1:p2' },
@@ -564,12 +570,12 @@ test('a spawn completion matches one observed pane occupant, never a replacement
   const replacement = pi(240, 'session_start', 'replacement');
   const summary = (...events) => new Map(summarize(events.sort((a, b) => Date.parse(a.t) - Date.parse(b.t))).map(s => [s.session, s]));
   const reused = summary(first, spawn(101), shutdown, replacement);
-  assert.deepEqual([reused.get('first').parent, reused.get('first').parentFrom], ['caller', 'spawn']);
-  assert.equal(Object.hasOwn(reused.get('replacement'), 'parent'), false);
+  assert.deepEqual([reused.get('first').parent, reused.get('first').unconfirmedSpawnFrom], [undefined, 'caller']);
+  assert.equal(Object.hasOwn(reused.get('replacement'), 'unconfirmedSpawnFrom'), false);
   // Pre-start evidence still works when there is only one compatible future occupant.
-  assert.equal(summary(spawn(99), first, shutdown).get('first').parent, 'caller');
+  assert.equal(summary(spawn(99), first, shutdown).get('first').unconfirmedSpawnFrom, 'caller');
   const later = summary(first, spawn(101), shutdown, spawn(200, 'next-caller'), replacement);
-  assert.deepEqual([later.get('first').parent, later.get('replacement').parent], ['caller', 'next-caller']);
+  assert.deepEqual([later.get('first').unconfirmedSpawnFrom, later.get('replacement').unconfirmedSpawnFrom], ['caller', 'next-caller']);
   for (const fixture of [
     [spawn(99), first, shutdown, replacement], // Two possible future starts; don't pick the nearer one.
     [first, pi(100.5, 'session_start', 'replacement'), spawn(101), shutdown], // Overlapping occupancy.
@@ -580,13 +586,13 @@ test('a spawn completion matches one observed pane occupant, never a replacement
     [first, shutdown, pi(145, 'session_start', 'replacement'), spawn(146)], // Late old and immediate new completion overlap.
     [spawn(1), pi(602, 'session_start', 'replacement')], // Prospective start outside the lookback.
   ]) {
-    for (const session of summary(...fixture).values()) assert.equal(Object.hasOwn(session, 'parent'), false, session.session);
+    for (const session of summary(...fixture).values()) assert.equal(Object.hasOwn(session, 'unconfirmedSpawnFrom'), false, session.session);
   }
 });
 
 test('a generic pane command cannot take parentage from a native start or an independent dispatch', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
-  const pi = (seconds, event) => ({ t: at(seconds), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId: 'child' }) });
+  const pi = (seconds, event) => ({ t: at(seconds), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId: 'child', reason: 'new' }) });
   const called = (seconds, caller, command) => ({ t: at(seconds), ...core.normalize('claude', {
     hook_event_name: 'PostToolUse', session_id: caller, tool_name: 'Bash', tool_input: { command },
   }) });
@@ -594,24 +600,102 @@ test('a generic pane command cannot take parentage from a native start or an ind
   const dispatch = called(305, 'dispatcher', 'herdr agent prompt w1:p2 "review this"');
   const parent = events => {
     const child = summarize(events).find(session => session.session === 'child');
-    return [child.parent, child.parentFrom];
+    return [child.parent, child.parentFrom, child.unconfirmedSpawnFrom];
   };
   const generic = called(0, 'pane-caller', 'herdr pane run w1:p2 pwd');
   assert.deepEqual([generic.ok, generic.acts, generic.targets], [true, undefined, undefined]);
-  assert.deepEqual(parent([generic, start, turn]), [undefined, undefined]);
-  assert.deepEqual(parent([generic, start, dispatch, turn]), ['dispatcher', 'dispatch']);
+  assert.deepEqual(parent([generic, start, turn]), [undefined, undefined, undefined]);
+  assert.deepEqual(parent([generic, start, dispatch, turn]), ['dispatcher', 'dispatch', undefined]);
   for (const command of ['herdr agent start child --kind pi --pane w1:p2',
     'node "$HOME/.cache/agent-brain/bootstrap/brain-trace.cjs" launch --pane w1:p2 --harness pi --name child']) {
     const launch = called(0, 'launcher', command);
-    assert.deepEqual([launch.acts, launch.targets], [['spawn'], ['w1:p2']]);
-    assert.deepEqual(parent([launch, start, turn]), ['launcher', 'spawn']);
-    assert.deepEqual(parent([launch, start, dispatch, turn]), ['launcher', 'spawn']);
+    assert.deepEqual([launch.acts, launch.targets, launch.launchHarness], [['spawn'], ['w1:p2'], 'pi']);
+    assert.deepEqual(parent([launch, start, turn]), [undefined, undefined, 'launcher']);
+    assert.deepEqual(parent([launch, start, dispatch, turn]), ['dispatcher', 'dispatch', 'launcher']);
   }
 });
 
-test('first-seen occupancy blocks an ambiguous replacement but cannot establish a spawn parent', () => {
+test('only a statically valid, successful, compatible launch can be an unconfirmed candidate', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
-  const pi = (sec, event, sessionId = 'first') => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId }) });
+  const called = (harness, command, event = 'PostToolUse') => ({ t: at(100), ...core.normalize(harness, {
+    hook_event_name: event, session_id: 'launcher', tool_name: 'Bash', tool_input: { command },
+    tool_response: { childSessionId: 'PRIVATE_UNTRUSTED_RECEIPT' },
+  }) });
+  const child = { t: at(101), pane: 'w1:p2', ...core.normalize('pi', { event: 'session_start', sessionId: 'child', reason: 'new' }) };
+  const pair = event => {
+    const s = summarize([event, child]).find(row => row.session === 'child');
+    return [s.parent, s.unconfirmedSpawnFrom];
+  };
+  const parseTrace = require('../runtime/langfuse/launch.cjs').parse;
+  const trace = 'node runtime/langfuse/brain-trace.cjs launch --pane w1:p2';
+  const herdr = 'herdr agent start child --pane w1:p2';
+  for (const invalid of [herdr, `${herdr} --kind pi --kind claude`, `${herdr} --kind bogus`,
+    `${herdr} --kind pi --timeout invalid`, `${herdr} --kind pi -- --resume`,
+    trace, `${trace} --harness pi`, `${trace} --name child`, `${trace} --harness codex --name child`,
+    `${trace} --harness pi --name BAD`, `${trace} --harness=pi --name child`, `${trace} --harness pi --name child --effort bogus`]) {
+    if (invalid.startsWith(trace)) assert.throws(() => parseTrace(invalid.split(' ').slice(3)), undefined, invalid);
+    const attempt = called('claude', invalid);
+    assert.deepEqual([attempt.acts, attempt.targets, attempt.launchHarness], [['spawn'], undefined, undefined], invalid);
+    assert.deepEqual(pair(attempt), [undefined, undefined], invalid);
+  }
+  for (const command of [`${herdr} --kind claude`, `${trace} --harness claude --name child`]) {
+    const wrongHarness = called('claude', command);
+    assert.deepEqual([wrongHarness.ok, wrongHarness.launchHarness], [true, 'claude']);
+    assert.deepEqual(pair(wrongHarness), [undefined, undefined]);
+  }
+  for (const command of [`${herdr} --kind pi`, `${trace} --harness pi --name child`]) {
+    if (command.startsWith(trace)) assert.equal(parseTrace(command.split(' ').slice(3))['--harness'], 'pi');
+    const unknown = called('codex', command);
+    assert.deepEqual([unknown.ok, unknown.launchHarness], [undefined, 'pi']);
+    assert.deepEqual(pair(unknown), [undefined, undefined]);
+    assert.deepEqual(pair(called('claude', command, 'PostToolUseFailure')), [undefined, undefined]);
+    const plausible = called('claude', command);
+    assert.deepEqual(pair(plausible), [undefined, 'launcher']);
+    assert.doesNotMatch(JSON.stringify(plausible), /PRIVATE_UNTRUSTED_RECEIPT|--pane|--name|--kind/);
+  }
+});
+
+test('a later lifecycle cannot establish or overwrite session origin', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const pi = (seconds, event, reason, sessionId = 'saved') => ({ t: at(seconds), pane: 'w1:p2',
+    ...core.normalize('pi', { event, sessionId, reason }) });
+  const call = (seconds, session, command) => ({ t: at(seconds), ...core.normalize('claude', {
+    hook_event_name: 'PostToolUse', session_id: session, tool_name: 'Bash', tool_input: { command },
+  }) });
+  const launch = (seconds, caller) => call(seconds, caller, 'herdr agent start child --kind pi --pane w1:p2');
+  const saved = events => summarize(events).find(s => s.session === 'saved');
+  const prior = [pi(10, 'session_start', 'new'), pi(50, 'agent_end'), pi(90, 'session_shutdown')];
+  const dispatch = call(203, 'late-prompt', 'herdr agent prompt w1:p2 "follow-up"');
+  const reopened = [launch(170, 'late-launch'), pi(200, 'session_start', 'resume'), dispatch, pi(210, 'agent_end')];
+  const session = saved([...prior, ...reopened]);
+  assert.deepEqual([session.start, session.turns, session.ended, session.parent, session.unconfirmedSpawnFrom],
+    [10_000, 2, false, undefined, undefined]);
+  const unmarkedRepeat = saved([...prior, launch(170, 'late-launch'), pi(200, 'session_start', 'new')]);
+  assert.equal(Object.hasOwn(unmarkedRepeat, 'unconfirmedSpawnFrom'), false, 'even a later new marker cannot rewrite session origin');
+  const originallyMatched = saved([prior[0], launch(11, 'original'), ...prior.slice(1), ...reopened]);
+  assert.deepEqual([originallyMatched.parent, originallyMatched.unconfirmedSpawnFrom], [undefined, 'original']);
+  for (const reason of ['resume', 'reload', 'startup', undefined]) {
+    const laterOnly = saved([launch(170, 'late-launch'), pi(200, 'session_start', reason)]);
+    assert.deepEqual([laterOnly.parent, laterOnly.unconfirmedSpawnFrom], [undefined, undefined], String(reason));
+  }
+  for (const reason of ['resume', 'reload']) {
+    const occupied = summarize([launch(170, 'late-launch'), pi(200, 'session_start', reason),
+      pi(210, 'session_shutdown'), pi(220, 'session_start', 'new', 'replacement')]);
+    assert.ok(occupied.every(s => s.unconfirmedSpawnFrom === undefined), 'reopen still constrains competing pane occupancy');
+  }
+  const fresh = saved([launch(170, 'launcher'), pi(200, 'session_start', 'new')]);
+  assert.deepEqual([fresh.parent, fresh.unconfirmedSpawnFrom], [undefined, 'launcher']);
+  for (const harness of ['claude', 'codex']) {
+    const startup = fields => core.normalize(harness, { hook_event_name: 'SessionStart', session_id: 'child', ...fields });
+    assert.equal(startup({ source: 'startup' }).sessionOrigin, 'fresh');
+    assert.equal(startup({ source: 'resume' }).sessionOrigin, 'reopen');
+    assert.equal(startup({ reason: 'startup' }).sessionOrigin, undefined, 'alternate fields are not native fresh signals');
+  }
+});
+
+test('first-seen occupancy blocks an ambiguous replacement but cannot nominate a launch', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const pi = (sec, event, sessionId = 'first') => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId, reason: 'new' }) });
   const spawn = { t: at(100), ...core.normalize('claude', {
     hook_event_name: 'PostToolUse', session_id: 'launcher', tool_name: 'Bash',
     tool_input: { command: 'herdr agent start first --kind pi --pane w1:p2' },
@@ -619,23 +703,23 @@ test('first-seen occupancy blocks an ambiguous replacement but cannot establish 
   const summary = (...events) => new Map(summarize(events.sort((a, b) => Date.parse(a.t) - Date.parse(b.t))).map(s => [s.session, s]));
   const firstSeen = summary(spawn, pi(105, 'input'), pi(115, 'agent_end')).get('first');
   assert.deepEqual([firstSeen.prompts, firstSeen.turns], [1, 1]);
-  assert.equal(Object.hasOwn(firstSeen, 'parent'), false);
+  assert.equal(Object.hasOwn(firstSeen, 'unconfirmedSpawnFrom'), false);
   const started = summary(spawn, pi(105, 'session_start'), pi(110, 'input'), pi(115, 'agent_end')).get('first');
-  assert.deepEqual([started.parent, started.parentFrom], ['launcher', 'spawn']);
+  assert.deepEqual([started.parent, started.unconfirmedSpawnFrom], [undefined, 'launcher']);
   const ambiguous = summary(pi(95, 'session_start', 'native'), pi(99, 'input'), spawn,
     pi(115, 'agent_end'), pi(116, 'agent_end', 'native'));
-  for (const session of ambiguous.values()) assert.equal(Object.hasOwn(session, 'parent'), false);
+  for (const session of ambiguous.values()) assert.equal(Object.hasOwn(session, 'unconfirmedSpawnFrom'), false);
   for (const firstAt of [99, 105]) {
     const occupants = summary(spawn, pi(firstAt, 'input'), pi(115, 'agent_end'), pi(120, 'session_shutdown'),
       pi(240, 'session_start', 'replacement'));
-    for (const id of ['first', 'replacement']) assert.equal(Object.hasOwn(occupants.get(id), 'parent'), false, `${id} first seen at ${firstAt}`);
+    for (const id of ['first', 'replacement']) assert.equal(Object.hasOwn(occupants.get(id), 'unconfirmedSpawnFrom'), false, `${id} first seen at ${firstAt}`);
   }
 });
 
-test('spawn parents take precedence over reply dispatches and no kind of lineage can form a cycle', () => {
+test('unconfirmed launches cannot defeat dispatch and cycles are omitted within each evidence type', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const pane = { A: 'w1:p1', B: 'w1:p2', C: 'w1:p3', D: 'w1:p4' };
-  const session = (id, event, seconds) => ({ t: at(seconds), pane: pane[id], harness: 'claude', session: id, event });
+  const session = (id, event, seconds) => ({ t: at(seconds), pane: pane[id], harness: 'claude', session: id, event, sessionOrigin: 'fresh' });
   const tool = (by, target, act, seconds) => ({ t: at(seconds), pane: pane[by], ...core.normalize('claude', {
     hook_event_name: 'PostToolUse', session_id: by, tool_name: 'Bash', tool_input: { command: act === 'spawn'
       ? `herdr agent start worker --kind claude --pane ${pane[target]}` : `herdr agent prompt ${pane[target]} "fixture"` },
@@ -649,18 +733,16 @@ test('spawn parents take precedence over reply dispatches and no kind of lineage
     const list = summarize(events);
     return occupants.map(id => {
       const s = list.find(s => s.session === id);
-      return [s.parent, s.parentFrom];
+      return [s.parent, s.parentFrom, s.unconfirmedSpawnFrom];
     });
   };
-  const absent = [undefined, undefined];
-  // A starts B and B replies to A during A's turn: the reply is not lineage.
-  assert.deepEqual(get(['A', 'B'], tool('A', 'B', 'spawn', 105), tool('B', 'A', 'dispatch', 106)), [absent, ['A', 'spawn']]);
+  const absent = [undefined, undefined, undefined];
+  assert.deepEqual(get(['A', 'B'], tool('A', 'B', 'spawn', 105), tool('B', 'A', 'dispatch', 106)),
+    [['B', 'dispatch', undefined], [undefined, undefined, 'A']]);
   assert.deepEqual(get(['A', 'B'], tool('A', 'B', 'dispatch', 105), tool('B', 'A', 'dispatch', 106)), [absent, absent]);
-  assert.deepEqual(get(['A', 'B', 'C'], tool('A', 'B', 'spawn', 105), tool('B', 'C', 'spawn', 106), tool('C', 'A', 'dispatch', 107)),
-    [absent, ['A', 'spawn'], ['B', 'spawn']]);
   for (const act of ['spawn', 'dispatch']) {
     assert.deepEqual(get(['A', 'B', 'C', 'D'], tool('A', 'B', act, 105), tool('B', 'C', act, 106), tool('C', 'A', act, 107), tool('A', 'D', act, 108)),
-      [absent, absent, absent, ['A', act]], `omit the ${act} cycle but keep its independent child edge`);
+      [absent, absent, absent, act === 'spawn' ? [undefined, undefined, 'A'] : ['A', 'dispatch', undefined]], `omit the ${act} cycle but keep the independent match`);
   }
 });
 
@@ -709,8 +791,8 @@ test('dispatch inference does not treat a shutdown/resume gap as occupied', () =
   }
   assert.equal(Object.hasOwn(summarizeChild([...before.slice(0, -1), ...resumed, sent(300, 'codex')]), 'parent'), false);
   const waited = summarizeChild([...before, ...resumed, sent(604, 'claude')]);
-  assert.deepEqual([waited.parent, waited.parentFrom, waited.prompts, waited.turns], ['caller', 'dispatch', 2, 2]);
-  assert.equal(Object.hasOwn(summarizeChild([...before, ...resumed, sent(604, 'claude'), sent(115, 'claude', 'other')]), 'parent'), false);
+  assert.deepEqual([waited.parent, waited.parentFrom, waited.prompts, waited.turns], [undefined, undefined, 2, 2]);
+  assert.equal(summarizeChild([...before, ...resumed, sent(604, 'claude'), sent(115, 'claude', 'other')]).parent, 'other');
   const reused = [...before, pi(300, 'session_start', 'replacement'), pi(599, 'session_shutdown', 'replacement'), ...resumed];
   assert.equal(Object.hasOwn(summarizeChild([...reused, sent(604, 'claude')]), 'parent'), false);
 });
@@ -960,6 +1042,7 @@ test('Git revert restores the separately committed telemetry upgrade for the pin
 
   ok(source, 'pull');
   const before = commit('Pin consumer at 2.0.0 with its own hooks');
+  assert.match(ok(source, 'status', '--check'), /installed: 2\.0\.0/);
   const stateBefore = readJson(path.join(target, state));
   assert.equal(stateBefore.brain.version, '2.0.0');
   const tracked = new Set(gitAt(target, 'ls-files').trim().split('\n'));
@@ -971,8 +1054,10 @@ test('Git revert restores the separately committed telemetry upgrade for the pin
   assert.equal(readJson(path.join(target, state)).brain.version, readJson(path.join(ROOT, 'package.json')).version);
   assert.ok(fs.existsSync(path.join(target, install.TELEMETRY_PATH, 'collect.cjs')));
   for (const [i, bytes] of snapshot().entries()) assert.notDeepEqual(bytes, bytesBefore[i], 'upgrade should change state and each settings file');
-  const upgrade = commit('Upgrade the brain to 2.1.0');
-  for (const args of [['status'], ['pull', '--dry-run'], ['pull']]) {
+  const upgrade = commit('Upgrade the brain to 3.0.0');
+  assert.match(ok(ROOT, 'status', '--check'), /installed: 3\.0\.0/);
+  clean();
+  for (const args of [['status', '--check'], ['pull', '--dry-run'], ['pull']]) {
     const result = cliIn(source, ...args);
     assert.equal(result.status, 2, args.join(' '));
     assert.match(result.stderr, /invalid state path: reserved state path: \.agent-brain\/telemetry\/collect\.cjs/);

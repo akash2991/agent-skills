@@ -2,10 +2,13 @@
 
 Every version of the brain a project can install, newest first. The version is `version` in `package.json` and follows semver: major when a project must act, minor when something is added, patch for fixes and rewording. The rules are in the brain repository's `AGENTS.md`, under "Versioning and changelog".
 
-## 2.1.0 - 2026-12-16
+## 3.0.0 - 2026-12-16
+
+### Changed
+- FAC-57 — **Upgrade:** update CI and scheduled `agent-brain status --check` invocations pinned to 2.0.0 when you pull 3.0.0. The unmodified 2.0.0 reader rejects the new managed telemetry paths before comparing versions. To **roll back** instead, revert the standalone upgrade commit containing managed files, install state, and all four native settings, then use the 2.0.0 CLI again.
 
 ### Added
-- FAC-57 — `agent-brain pull` installs factory telemetry for Claude Code, Codex, Antigravity and Pi without replacing project-owned settings. Hooks record session activity as metadata in a private local store without keeping prompts, commands or tool output. Failure counts require a reported outcome, and prompt gaps do not imply human input. Codex launchers travel with Git checkouts and attribute work to the session directory, not the tool directory; a person still must trust the hooks in Codex. Set `AGENT_BRAIN_TELEMETRY=off` to disable recording. To return to 2.0.0, revert a standalone upgrade commit including managed files, install state, and native settings; the pinned 2.0.0 CLI cannot read state that lists telemetry paths.
+- FAC-57 — `agent-brain pull` installs factory telemetry for Claude Code, Codex, Antigravity and Pi without replacing project-owned settings. Hooks record session activity as metadata in a private local store without keeping prompts, commands or tool output. Failure counts require a reported outcome, and prompt gaps do not imply human input. Codex launchers travel with Git checkouts and attribute work to the session directory, not the tool directory; a person still must trust the hooks in Codex. Set `AGENT_BRAIN_TELEMETRY=off` to disable recording. Pane and timing matches are unconfirmed launch candidates, never proof of parentage.
 - FAC-57 — `agent-brain onboard [<harness>]` preflights and registers hooks, probes delivery, and lists what each harness can report. Use `--check` to check real-session delivery and `--like <harness> --config <path>` in the brain source to define a harness with dedicated settings that future pulls will distribute. Reserved installer paths and managed files cannot be used as harness settings.
 
 ## 2.0.0 - 2026-12-16

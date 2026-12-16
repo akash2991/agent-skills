@@ -18,6 +18,7 @@
         "tools": { "Skill": { "skill": "skill" }, "Agent": { "subagent": "subagent_type" }, "Task": { "subagent": "subagent_type" } }
       },
       "toolOutcome": "event",
+      "sessionStart": { "field": "source", "fresh": ["startup"], "reopen": ["resume", "compact"] },
       "events": {
         "SessionStart": "session.start",
         "UserPromptSubmit": "prompt",
@@ -45,6 +46,7 @@
       "sessionEndTimeout": 3,
       "shell": { "tools": ["Bash"], "name": "tool_name", "input": "tool_input", "argument": "command" },
       "toolOutcome": "unknown",
+      "sessionStart": { "field": "source", "fresh": ["startup"], "reopen": ["resume", "compact"] },
       "events": {
         "SessionStart": "session.start",
         "UserPromptSubmit": "prompt",
@@ -87,6 +89,7 @@
       "shell": { "tools": ["bash"], "name": "toolName", "input": "input", "argument": "command" },
       "toolOutcome": "isError",
       "promptSource": "pi-input",
+      "sessionStart": { "field": "reason", "fresh": ["new"], "reopen": ["resume", "reload", "fork"] },
       "events": {
         "session_start": "session.start",
         "input": "prompt",

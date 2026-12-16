@@ -41,7 +41,10 @@ function observeOccupancy(windows, event, at, ownTurnEnd) {
   let window = windows.at(-1);
   if (!window || event.event === 'session.start') {
     if (window && window.closedAt === undefined) window.closedAt = at;
-    window = { start: at, end: at, observedStart: event.event === 'session.start' };
+    const nativeStart = event.event === 'session.start';
+    const reopen = nativeStart && (event.sessionOrigin === 'reopen' || ['resume', 'reload'].includes(event.reason) ||
+      ['resume', 'compact'].includes(event.source));
+    window = { start: at, end: at, origin: !window, fresh: nativeStart && event.sessionOrigin === 'fresh' && !reopen, reopen };
     windows.push(window);
   }
   if (window.closedAt !== undefined) return;
@@ -66,64 +69,60 @@ function spawnCandidates(link, occupants) {
     window.start > link.at && window.start <= link.at + SPAWN_LEAD_MS);
 }
 
-function spawnParents(linksByPane, occupancyByPane) {
+function unconfirmedSpawns(linksByPane, occupancyByPane) {
   const matches = new Map();
   for (const [pane, links] of linksByPane) {
     const occupants = [...(occupancyByPane.get(pane) || [])];
     for (const link of links) {
       if (link.act !== 'spawn') continue;
       const candidates = spawnCandidates(link, occupants);
-      for (const session of new Set(candidates.map(([, s]) => s))) {
-        // First-seen occupants still constrain a match, including against later starts, but only a
-        // native start establishes that a candidate could have begun as a result of this spawn.
-        if (matches.has(session) || candidates.length !== 1 || !candidates[0][0].observedStart || session.changedPane) matches.set(session, null);
-        else matches.set(session, link.by);
+      for (const [window, session] of candidates) {
+        // All windows constrain matching, but a reopen cannot earn or overwrite an origin candidate.
+        if (!window.origin || !window.fresh || session.harness !== link.launchHarness || session.changedPane) continue;
+        if (matches.has(session.session) || candidates.length !== 1) matches.set(session.session, null);
+        else matches.set(session.session, link.by);
       }
     }
   }
   return matches;
 }
 
-// A post-tool timestamp measures completion, not send time. A known-successful dispatch can finish just after
-// a turn, but neither that tail nor an early-start allowance can bridge an observed shutdown or restart.
-function dispatchParent(windows, links) {
+// A post-tool timestamp measures completion, not send time. Only the first observed lifecycle can
+// acquire a session-level inference; a message to a reopened session cannot parent its earlier work.
+function dispatchParent(window, links) {
+  if (!window || window.reopen) return undefined;
+  const earliest = window.start - DISPATCH_EARLY_MS;
   const callers = new Set();
   let witnessed = false;
   for (const link of links) {
-    if (link.act !== 'dispatch') continue;
-    let possible = false;
-    for (const [index, window] of windows.entries()) {
-      const earliest = window.start - (index === 0 ? DISPATCH_EARLY_MS : 0);
-      if (link.at < earliest || (window.closedAt !== undefined && link.at >= window.closedAt)) continue;
-      const inWindow = link.at <= window.end;
-      const afterTurn = window.lastTurnEnd !== undefined && link.at <= window.lastTurnEnd + DISPATCH_POST_TURN_MS;
-      if (!inWindow && !afterTurn) continue;
-      possible = true;
-      witnessed ||= inWindow || link.ok === true;
-    }
-    if (possible) callers.add(link.by);
+    if (link.act !== 'dispatch' || link.at < earliest || (window.closedAt !== undefined && link.at >= window.closedAt)) continue;
+    const inWindow = link.at <= window.end;
+    const afterTurn = window.lastTurnEnd !== undefined && link.at <= window.lastTurnEnd + DISPATCH_POST_TURN_MS;
+    if (!inWindow && !afterTurn) continue;
+    witnessed ||= inWindow || link.ok === true;
+    callers.add(link.by);
     if (callers.size > 1) return undefined;
   }
   return witnessed ? callers.values().next().value : undefined;
 }
 
-// Each session has at most one parent candidate. Drop all edges of the given evidence type on each
-// cycle rather than letting iteration order decide which equally plausible claim survives.
-function discardParentCycles(parents, from) {
+// Analyze each evidence type separately. Unconfirmed launches neither compete with dispatch nor
+// establish a parent. Within each set, discard cycles instead of favoring an arbitrary caller.
+function discardCycles(parents) {
   const seen = new Set();
   for (const session of parents.keys()) {
     const path = new Set();
     let cursor = session;
-    while (parents.has(cursor) && !seen.has(cursor) && !path.has(cursor)) {
+    while (parents.get(cursor) && !seen.has(cursor) && !path.has(cursor)) {
       path.add(cursor);
-      cursor = parents.get(cursor).by;
+      cursor = parents.get(cursor);
     }
     if (path.has(cursor)) {
       const first = cursor;
       do {
-        const edge = parents.get(cursor);
-        if (edge.from === from) parents.delete(cursor);
-        cursor = edge.by;
+        const by = parents.get(cursor);
+        parents.delete(cursor);
+        cursor = by;
       } while (cursor !== first);
     }
     for (const visited of path) seen.add(visited);
@@ -204,9 +203,10 @@ function summarize(events) {
           if (typeof event.ok !== 'boolean') delete s.testFails;
           else if (event.ok === false && s.testFails !== undefined) s.testFails += 1;
         }
-        if ((act === 'spawn' || act === 'dispatch') && event.ok !== false) for (const target of event.targets || []) {
+        const eligible = act === 'dispatch' ? event.ok !== false : act === 'spawn' && event.ok === true && event.launchHarness;
+        if (eligible) for (const target of event.targets || []) {
           if (!linksByPane.has(target)) linksByPane.set(target, []);
-          linksByPane.get(target).push({ at, act, by: event.session, ok: event.ok });
+          linksByPane.get(target).push({ at, act, by: event.session, ok: event.ok, launchHarness: event.launchHarness });
         }
       }
       if (allowedToolMetadata(REGISTRY.harnesses[event.harness], event.tool)?.skill &&
@@ -214,22 +214,21 @@ function summarize(events) {
     }
   }
   const list = [...sessions.values()];
-  const spawnedBy = spawnParents(linksByPane, occupancyByPane);
+  const candidates = unconfirmedSpawns(linksByPane, occupancyByPane);
   const parents = new Map();
-  for (const [child, by] of spawnedBy) if (by) parents.set(child.session, { by, from: 'spawn' });
-  discardParentCycles(parents, 'spawn');
   for (const s of list) {
-    // Do not replace spawn evidence dropped as cyclic with a weaker inference.
-    if (spawnedBy.get(s) || s.changedPane || sessionsByPane.get(s.pane)?.size !== 1) continue;
+    if (s.changedPane || sessionsByPane.get(s.pane)?.size !== 1) continue;
     const mine = (linksByPane.get(s.pane) || []).filter(x => x.by !== s.session);
-    const by = dispatchParent(s.occupancy, mine);
-    if (by) parents.set(s.session, { by, from: 'dispatch' });
+    const by = dispatchParent(s.occupancy[0], mine);
+    if (by) parents.set(s.session, by);
   }
-  // The spawn graph is already acyclic. Any remaining cycle includes dispatch; drop its dispatch edges only.
-  discardParentCycles(parents, 'dispatch');
+  discardCycles(candidates);
+  discardCycles(parents);
   for (const s of list) {
-    const edge = parents.get(s.session);
-    if (edge) { s.parent = edge.by; s.parentFrom = edge.from; }
+    const candidate = candidates.get(s.session);
+    if (candidate) s.unconfirmedSpawnFrom = candidate;
+    const by = parents.get(s.session);
+    if (by) { s.parent = by; s.parentFrom = 'dispatch'; }
     for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);

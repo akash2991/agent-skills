@@ -81,6 +81,7 @@ const ACTS = [
   ['pr.merge', act(String.raw`gh pr merge|node \S*merge-pr\.js`)],
 ];
 const WRAPPERS = new Set(['sudo', 'time', 'exec', 'command', 'env', 'nice']);
+const HERDR_KINDS = new Map([['pi', 'pi'], ['claude', 'claude'], ['codex', 'codex'], ['agy', 'antigravity']]);
 const START_OPTIONS = new Set(['--pane', '--kind', '--timeout']);
 const TRACE_OPTIONS = new Set(['--pane', '--actor', '--harness', '--name', '--cwd', '--model', '--effort', '--persona', '--ticket', '--timeout']);
 const PROMPT_OPTIONS = new Set(['--timeout', '--until']);
@@ -89,27 +90,38 @@ function destination(arg) {
   return arg && !arg.dynamic && !arg.value.startsWith('-') && PANE.test(arg.value) ? arg.value : undefined;
 }
 
-// Read only the option or positional slots owned by each matched command. Unknown options, argv expansion
-// that may change slot boundaries, duplicate panes, and a missing prompt/command all leave the target unknown.
-function paneOption(args, options, positionals, passthrough) {
-  let pane, seen = false, count = 0;
+// Validate only the supported static CLI shapes; a valid shape is not evidence of a native session ID.
+// Herdr accepts --flag=value. Brain trace's launch parser accepts only separate option/value pairs.
+// Forwarded native argv is opaque (it could reopen a saved session), so don't extract a target from it.
+function launchTarget(args, trace) {
+  const options = trace ? TRACE_OPTIONS : START_OPTIONS;
+  const flags = new Map(), names = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (!arg.dynamic && arg.value === '--' && passthrough) break;
-    if (arg.split || (arg.dynamic && arg.value.startsWith('-'))) return undefined;
-    if (!arg.value.startsWith('-')) { count += 1; continue; }
+    if (arg.dynamic || arg.split) return undefined;
+    if (!arg.value.startsWith('-')) { names.push(arg.value); continue; }
     const eq = arg.value.indexOf('=');
+    if (trace && eq !== -1) return undefined;
     const flag = eq < 0 ? arg.value : arg.value.slice(0, eq);
-    if (!options.has(flag)) return undefined;
-    const slot = eq < 0 ? args[++i] : { value: arg.value.slice(eq + 1), dynamic: arg.dynamic };
-    if (!slot || slot.split || slot.value.startsWith('-')) return undefined;
-    if (flag === '--pane') {
-      if (seen) return undefined;
-      seen = true;
-      pane = destination(slot);
-    }
+    if (!options.has(flag) || flags.has(flag)) return undefined;
+    const slot = eq < 0 ? args[++i] : { value: arg.value.slice(eq + 1) };
+    if (!slot?.value || slot.dynamic || slot.split || slot.value.startsWith('--')) return undefined;
+    flags.set(flag, slot.value);
   }
-  return count === positionals ? pane : undefined;
+  const pane = destination({ value: flags.get('--pane') || '' });
+  const timeout = flags.get('--timeout');
+  if (!pane || (timeout && (!/^\d+$/.test(timeout) || +timeout < (trace ? 1000 : 1) || +timeout > (trace ? 60000 : 300000)))) return undefined;
+  if (!trace) {
+    const harness = HERDR_KINDS.get(flags.get('--kind'));
+    return harness && names.length === 1 && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(names[0]) ? { pane, harness } : undefined;
+  }
+  const harness = flags.get('--harness');
+  if (names.length || !['pi', 'claude'].includes(harness) || !/^[a-z][a-z0-9_-]{0,31}$/.test(flags.get('--name') || '')) return undefined;
+  const matches = (flag, regex) => !flags.has(flag) || regex.test(flags.get(flag));
+  if (!matches('--actor', /^[A-Za-z0-9_-]{32,128}$/) || !matches('--persona', /^[a-z][a-z0-9-]{0,79}$/) ||
+    !matches('--ticket', /^[A-Z][A-Z0-9]{1,15}-[1-9]\d*$/) || !matches('--effort', /^(off|minimal|low|medium|high|xhigh|max)$/) ||
+    !matches('--model', /^(?!.*(?:[sp]k-|:\/\/))[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/)) return undefined;
+  return { pane, harness };
 }
 
 function promptTarget(args) {
@@ -150,6 +162,7 @@ function classify(command) {
   if (!shell) return {};
   const acts = new Set();
   const targets = new Set();
+  let launchHarness;
   for (const words of shell.commands) {
     let start = 0;
     while (start < words.length && ((!words[start].dynamic && WRAPPERS.has(words[start].value)) || /^[A-Za-z_]\w*=/.test(words[start].value))) start += 1;
@@ -159,24 +172,28 @@ function classify(command) {
     const shape = argv.map(arg => arg.value.replace(/\s/g, '\0')).join(' ');
     for (const [kind, pattern] of ACTS) if (pattern.test(shape)) acts.add(kind);
     const [cmd, sub, verb, ...rest] = argv;
-    let kind, target;
+    let kind, target, launch;
     if (cmd.value === 'herdr' && !sub?.dynamic && !verb?.dynamic) {
       // A generic `pane run` sends shell text, not evidence of a native agent launch.
-      if (sub?.value === 'agent' && verb?.value === 'start') { kind = 'spawn'; target = paneOption(rest, START_OPTIONS, 1, true); }
+      if (sub?.value === 'agent' && verb?.value === 'start') { kind = 'spawn'; launch = launchTarget(rest, false); }
       if (sub?.value === 'agent' && verb?.value === 'prompt') { kind = 'dispatch'; target = promptTarget(rest); }
     } else if (cmd.value === 'node' && /(?:^|\/)brain-trace\.cjs$/.test(sub?.value || '') && !sub.split && !verb?.dynamic && verb?.value === 'launch') {
-      kind = 'spawn'; target = paneOption(rest, TRACE_OPTIONS, 0, false);
+      kind = 'spawn'; launch = launchTarget(rest, true);
     }
     if (kind) acts.add(kind);
     // A whole-tool result cannot establish execution or success for a segment of a list, pipeline,
     // background job, or wrapper. Keep static act kinds, but no lineage destination in those cases.
-    if (target && shell.direct && start === 0) targets.add(target);
+    if (shell.direct && start === 0) {
+      if (launch) { targets.add(launch.pane); launchHarness = launch.harness; }
+      else if (target) targets.add(target);
+    }
   }
   const ordered = [...ACTS.map(([kind]) => kind), 'spawn', 'dispatch'].filter(kind => acts.has(kind));
   return {
     ...(ordered.length ? { acts: ordered } : {}),
     // The event has one target list, so do not attach it to two different kinds of act.
     ...(targets.size && !(acts.has('spawn') && acts.has('dispatch')) ? { targets: [...targets].slice(0, 8) } : {}),
+    ...(launchHarness ? { launchHarness } : {}),
   };
 }
 
@@ -333,6 +350,12 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
     if (PI_INPUT_SOURCES.has(payload.source)) event.source = payload.source;
   } else set('source', payload.source, NAME);
   set('reason', pick(payload, ['reason']), NAME);
+  if (kind === 'session.start' && entry.sessionStart) {
+    const { field, fresh, reopen } = entry.sessionStart;
+    const signal = nativeField(payload, field);
+    if (fresh.includes(signal)) event.sessionOrigin = 'fresh';
+    else if (reopen.includes(signal)) event.sessionOrigin = 'reopen';
+  }
   set('notice', pick(payload, ['notification_type', 'notificationType']), NAME);
   const cwd = nativeCwd(payload);
   if (typeof cwd === 'string' && path.isAbsolute(cwd)) event.cwd = cwd.slice(0, 1024);
