@@ -460,6 +460,29 @@ test('a successful waited dispatch can complete after a child turn without guess
   for (const session of summaries(reuse)) assert.equal(Object.hasOwn(session, 'parent'), false, session.session);
 });
 
+test('dispatch inference does not treat a shutdown/resume gap as occupied', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const pi = (seconds, event, sessionId = 'child') => ({ t: at(seconds), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId }) });
+  const sent = (seconds, harness, id = 'caller') => ({ t: at(seconds), ...core.normalize(harness, {
+    hook_event_name: 'PostToolUse', session_id: id, tool_name: 'Bash',
+    tool_input: { command: 'herdr agent prompt w1:p2 "fixture" --wait' },
+  }) });
+  const before = [pi(100, 'session_start'), pi(110, 'input'), pi(119, 'agent_end'), pi(120, 'session_shutdown')];
+  const resumed = [pi(600, 'session_start'), pi(601, 'input'), pi(602, 'agent_end')];
+  const summarizeChild = events => summarize(events.slice().sort((a, b) => Date.parse(a.t) - Date.parse(b.t))).find(s => s.session === 'child');
+  for (const completion of [sent(120, 'claude'), sent(121, 'claude'), sent(300, 'codex'), sent(580, 'claude')]) {
+    const s = summarizeChild([...before, pi(301, 'input'), ...resumed, completion]);
+    assert.equal(Object.hasOwn(s, 'parent'), false, completion.t);
+    assert.deepEqual([s.ended, s.prompts, s.turns], [false, 3, 2], 'counts still span both lifecycles');
+  }
+  assert.equal(Object.hasOwn(summarizeChild([...before.slice(0, -1), ...resumed, sent(300, 'codex')]), 'parent'), false);
+  const waited = summarizeChild([...before, ...resumed, sent(604, 'claude')]);
+  assert.deepEqual([waited.parent, waited.parentFrom, waited.prompts, waited.turns], ['caller', 'dispatch', 2, 2]);
+  assert.equal(Object.hasOwn(summarizeChild([...before, ...resumed, sent(604, 'claude'), sent(115, 'claude', 'other')]), 'parent'), false);
+  const reused = [...before, pi(300, 'session_start', 'replacement'), pi(599, 'session_shutdown', 'replacement'), ...resumed];
+  assert.equal(Object.hasOwn(summarizeChild([...reused, sent(604, 'claude')]), 'parent'), false);
+});
+
 test('a resumed Pi session reopens, keeps earlier counts, and can end again', () => {
   const timeline = [
     ['session_start', {}], ['input', { text: 'first' }],
@@ -664,10 +687,20 @@ function brainFixture({ pull = false } = {}) {
 }
 const cli = (brain, args, env = {}) => spawnSync(process.execPath, [path.join(brain, 'scripts/agent-brain.js'), ...args], { encoding: 'utf8', env: { ...process.env, HERDR_ENV: '0', ...env } });
 
-test('Pi extension handlers attribute delivery to the native session cwd, not the process cwd', () => {
-  const launchCwd = projectFixture(), sessionCwd = projectFixture(), store = tmpDir('pi-session-cwd');
+test('Pi delivery resolves an aliased native session cwd, not the launch checkout or a sibling worktree', () => {
+  const launchCwd = projectFixture(), sessionRoot = projectFixture(), store = tmpDir('pi-session-cwd');
+  const sibling = path.join(tmpDir('pi-sibling'), 'worktree');
+  const alias = path.join(tmpDir('pi-alias'), 'checkout');
   gitAt(launchCwd, 'symbolic-ref', 'HEAD', 'refs/heads/FAC-1-launch');
-  gitAt(sessionCwd, 'symbolic-ref', 'HEAD', 'refs/heads/FAC-2-session');
+  gitAt(sessionRoot, 'symbolic-ref', 'HEAD', 'refs/heads/FAC-2-session');
+  gitAt(sessionRoot, 'commit', '--allow-empty', '-qm', 'Create Pi session worktree fixture');
+  gitAt(sessionRoot, 'worktree', 'add', '-qb', 'sibling', sibling);
+  assert.equal(core.checkout(sibling).project, sessionRoot, 'sibling shares the project, not the checkout');
+  const sessionCwd = path.join(sessionRoot, 'pkg'), siblingCwd = path.join(sibling, 'pkg');
+  fs.mkdirSync(sessionCwd);
+  fs.mkdirSync(siblingCwd);
+  fs.symlinkSync(sessionRoot, alias);
+  const nativeCwd = path.join(alias, 'pkg');
   const entry = path.join(launchCwd, install.TELEMETRY_PATH, 'pi.cjs');
   const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' };
   const invoked = spawnSync(process.execPath, ['-e', `
@@ -677,17 +710,52 @@ test('Pi extension handlers attribute delivery to the native session cwd, not th
     handlers.session_start({ reason: 'resume' }, { cwd: process.argv[2], sessionManager });
     handlers.session_start({ reason: 'resume' }, { sessionManager });
     handlers.session_start({ reason: 'resume' }, { cwd: 'not-absolute', sessionManager });
-  `, entry, sessionCwd], { cwd: launchCwd, encoding: 'utf8', env: { ...process.env, ...env } });
+  `, entry, nativeCwd], { cwd: launchCwd, encoding: 'utf8', env: { ...process.env, ...env } });
   assert.deepEqual([invoked.status, invoked.stdout, invoked.stderr], [0, '', '']);
   const events = lines(store);
   assert.equal(events.length, 1, 'invalid native cwd must not fall back to the launch checkout');
   const [event] = events;
-  assert.deepEqual([event.session, event.cwd, event.root, event.project, event.ticket], ['restored-pi-session', sessionCwd, sessionCwd, sessionCwd, 'FAC-2']);
+  assert.deepEqual([event.session, event.cwd, event.physicalCwd, event.root, event.project, event.ticket],
+    ['restored-pi-session', nativeCwd, sessionCwd, sessionRoot, sessionRoot, 'FAC-2']);
   const check = target => cli(ROOT, ['onboard', 'pi', '--check', '--target', target], env);
-  const wrong = check(launchCwd), right = check(sessionCwd);
-  assert.deepEqual([wrong.status, right.status], [1, 0]);
-  assert.match(wrong.stdout, /no event from a real session/);
-  assert.match(right.stdout, /^pi: 1 events from 1 sessions in the last 7 days \(session\.start 1\)/);
+  for (const target of [launchCwd, sibling, siblingCwd]) {
+    const wrong = check(target);
+    assert.equal(wrong.status, 1, target);
+    assert.match(wrong.stdout, /no event from a real session/);
+  }
+  for (const target of [sessionRoot, sessionCwd, nativeCwd]) {
+    const right = check(target);
+    assert.equal(right.status, 0, right.stderr);
+    assert.match(right.stdout, /^pi: 1 events from 1 sessions in the last 7 days \(session\.start 1\)/);
+  }
+  fs.unlinkSync(alias);
+  fs.symlinkSync(sibling, alias);
+  assert.equal(check(sessionCwd).status, 0, 'uses the physical cwd captured at collection');
+  assert.equal(check(nativeCwd).status, 1, 'retargeting the alias cannot move earlier delivery');
+});
+
+test('non-Git delivery uses a captured physical directory and does not reassign legacy aliases', () => {
+  const parent = tmpDir('physical-non-git'), store = tmpDir('physical-store');
+  const target = path.join(parent, 'pkg'), sibling = path.join(parent, 'pkg-other'), alias = path.join(parent, 'alias');
+  fs.mkdirSync(target);
+  fs.mkdirSync(sibling);
+  fs.symlinkSync(target, alias);
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store };
+  const event = core.record('pi', { event: 'session_start', sessionId: 'recorded', cwd: alias }, { env });
+  assert.deepEqual([event.cwd, event.physicalCwd, event.root], [alias, target, undefined]);
+  assert.ok(core.append({ event: 'session.start', harness: 'pi', session: 'legacy-direct', cwd: target }, { env }));
+  assert.ok(core.append({ event: 'session.start', harness: 'pi', session: 'legacy-alias', cwd: alias }, { env }));
+  const check = dir => cli(ROOT, ['onboard', 'pi', '--check', '--target', dir], env);
+  for (const dir of [target, alias]) {
+    const right = check(dir);
+    assert.equal(right.status, 0, right.stderr);
+    assert.match(right.stdout, /^pi: 2 events from 2 sessions/);
+  }
+  assert.equal(check(sibling).status, 1);
+  fs.unlinkSync(alias);
+  fs.symlinkSync(sibling, alias);
+  assert.equal(check(alias).status, 1, 'a legacy alias cannot prove delivery to its new target');
+  assert.match(check(target).stdout, /^pi: 2 events from 2 sessions/);
 });
 
 test('onboard --check rejects a stale event even in the oldest selected day shard', () => {
@@ -906,7 +974,7 @@ test('Codex keeps a tool’s cwd as context, not session attribution or delivery
   }
   const events = lines(store);
   const tool = events.find(event => event.event === 'tool');
-  assert.deepEqual([tool.cwd, tool.sessionCwd, tool.project, tool.root, tool.branch], [b, a, a, a, 'main']);
+  assert.deepEqual([tool.cwd, tool.sessionCwd, tool.physicalCwd, tool.project, tool.root, tool.branch], [b, a, a, a, a, 'main']);
   assert.equal(Object.hasOwn(tool, 'ticket'), false);
   const legacy = { ...tool, sessionCwd: undefined, root: b, project: b, branch: 'FAC-987-other', ticket: 'FAC-987', ticketFrom: 'branch' };
   assert.equal(core.append(legacy, { env: { AGENT_BRAIN_TELEMETRY_DIR: store } }), true);

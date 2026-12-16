@@ -93,14 +93,16 @@ function onboard(opts) {
   const names = opts.harness ? [opts.harness] : Object.keys(registry.harnesses);
   if (opts.check) {
     const { load } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'read.cjs'));
-    const { checkout, sessionLocation } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'core.cjs'));
+    const { checkout, sessionLocation, physicalDirectory } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'core.cjs'));
     const { root } = checkout(target);
     const events = load({ days: 7 }).filter(event => {
       const location = sessionLocation(event, registry.harnesses[event.harness]);
       if (!location || (root && location.root !== root)) return false;
       if (target === root) return true;
-      // Nested and non-Git targets also need a session cwd below the target, never a Codex tool's cwd.
-      return typeof location.cwd === 'string' && path.isAbsolute(location.cwd) && isWithin(target, location.cwd);
+      // A captured physical session cwd survives alias changes. A legacy record can only use its
+      // original spelling if it is already physical, not a symlink that may now refer elsewhere.
+      const cwd = location.physicalCwd ?? (physicalDirectory(location.cwd) === location.cwd ? location.cwd : undefined);
+      return typeof cwd === 'string' && path.isAbsolute(cwd) && isWithin(target, cwd);
     });
     let silent = 0;
     for (const name of names) {

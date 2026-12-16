@@ -174,11 +174,22 @@ function classify(command) {
   };
 }
 
+function physicalDirectory(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return undefined;
+  try {
+    const resolved = fs.realpathSync.native(cwd);
+    return fs.statSync(resolved).isDirectory() ? resolved : undefined;
+  } catch { return undefined; }
+}
+
 // The checkout a directory belongs to, read from the files git keeps, without starting git.
 function checkout(cwd) {
-  let dir;
-  try { dir = fs.realpathSync(cwd); } catch { return {}; }
-  for (let depth = 0; depth < 40; depth += 1) {
+  if (typeof cwd !== 'string' || !cwd) return {};
+  return checkoutAt(physicalDirectory(path.isAbsolute(cwd) ? cwd : path.resolve(cwd)));
+}
+
+function checkoutAt(dir) {
+  for (let depth = 0; dir && depth < 40; depth += 1) {
     const dot = path.join(dir, '.git');
     let stat;
     try { stat = fs.lstatSync(dot); } catch { stat = null; }
@@ -239,16 +250,15 @@ function tabLabel(env, run = execFileSync) {
 
 // Older Codex records conflated tool cwd and session cwd. They still count as activity but cannot prove location.
 function sessionLocation(event, entry) {
-  if (entry?.sessionCwd === 'process' || REGISTRY.harnesses[event.harness]?.sessionCwd === 'process') {
-    if (typeof event.sessionCwd !== 'string' || !path.isAbsolute(event.sessionCwd)) return null;
-    return { cwd: event.sessionCwd, root: event.root };
-  }
-  return { cwd: event.cwd, root: event.root };
+  const fromProcess = entry?.sessionCwd === 'process' || REGISTRY.harnesses[event.harness]?.sessionCwd === 'process';
+  const cwd = fromProcess ? event.sessionCwd : event.cwd;
+  if (fromProcess && (typeof cwd !== 'string' || !path.isAbsolute(cwd))) return null;
+  return { cwd, root: event.root, physicalCwd: event.physicalCwd };
 }
 
 function derive(event, { env = process.env, run } = {}) {
   const out = {};
-  const place = checkout(event.sessionCwd || event.cwd || process.cwd());
+  const place = event.physicalCwd ? checkoutAt(event.physicalCwd) : checkout(event.sessionCwd || event.cwd || process.cwd());
   if (place.root) out.root = place.root;
   if (place.project) out.project = place.project;
   if (place.branch) out.branch = place.branch;
@@ -281,6 +291,8 @@ function shellCommand(payload, shell) {
   return args[shell.argument];
 }
 
+const nativeCwd = payload => pick(payload, ['cwd', 'workspacePaths.0']);
+
 // A native payload, in any registered harness's spelling, as one event. Returns null for an event the harness's
 // entry does not map, so an unknown event is dropped instead of guessed.
 function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
@@ -300,7 +312,7 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
   } else set('source', payload.source, NAME);
   set('reason', pick(payload, ['reason']), NAME);
   set('notice', pick(payload, ['notification_type', 'notificationType']), NAME);
-  const cwd = pick(payload, ['cwd', 'workspacePaths.0']);
+  const cwd = nativeCwd(payload);
   if (typeof cwd === 'string' && path.isAbsolute(cwd)) event.cwd = cwd.slice(0, 1024);
   const prompt = pick(payload, ['prompt', 'text', 'lastUserInput']);
   if (kind === 'prompt' && typeof prompt === 'string') event.promptChars = prompt.length;
@@ -397,9 +409,11 @@ function record(harness, payload, options = {}) {
     if (!event) return null;
     // In Codex the hook process runs in the session cwd; stdin cwd may be the tool's execution directory.
     if (entry.sessionCwd === 'process') event.sessionCwd = process.cwd();
+    const physicalCwd = physicalDirectory(event.sessionCwd || nativeCwd(payload));
+    if (physicalCwd) event.physicalCwd = physicalCwd;
     Object.assign(event, derive(event, options));
     return append(event, options) ? event : null;
   } catch { return null; }
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation };
+module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory };

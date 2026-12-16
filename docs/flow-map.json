@@ -1269,7 +1269,7 @@
           ""
         ],
         [
-          "Derive checkout, ticket, persona and pane from native session context; ignore Codex tool cwd and Pi launch cwd for session attribution",
+          "Capture the physical directory from each adapter's location signal and derive checkout, ticket, persona and pane",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1281,13 +1281,13 @@
           ""
         ],
         [
-          "Read the exact time window, summarize activity and resumes, and infer dispatch lineage only when pane occupancy, caller and completion time agree",
+          "Read the exact time window, total activity across resumes, and infer dispatch lineage only within observed occupancy windows",
           "det",
           "runtime/telemetry/read.cjs",
           ""
         ],
         [
-          "Onboard: preflight settings, register and probe hooks, report coverage, and check the target checkout's rolling seven-day delivery; author definitions only in the brain source",
+          "Onboard: preflight settings, register and probe hooks, report coverage, and match rolling seven-day delivery to the target's physical location; author definitions only in the brain source",
           "det",
           "scripts/agent-brain.js",
           ""

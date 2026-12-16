@@ -34,19 +34,40 @@ function reports(harness) {
   return new Set(Object.values(REGISTRY.harnesses[harness]?.events || {}));
 }
 
+// These intervals are only for lineage. A late event after shutdown may still count toward session totals,
+// but cannot reopen the pane's observed occupancy. Only a new native start can do that.
+function observeDispatchWindow(windows, event, at, ownTurnEnd) {
+  let window = windows.at(-1);
+  if (!window || event.event === 'session.start') {
+    if (window && window.closedAt === undefined) window.closedAt = at;
+    window = { start: at, end: at };
+    windows.push(window);
+  }
+  if (window.closedAt !== undefined) return;
+  window.end = at;
+  if (ownTurnEnd) window.lastTurnEnd = at;
+  if (event.event === 'session.end') window.closedAt = at;
+}
+
 // A post-tool timestamp measures completion, not send time. A known-successful dispatch can finish just after
-// an observed child turn, for example after `herdr agent prompt --wait`. Never disambiguate competing callers.
-function dispatchParent(session, links) {
+// a turn, but neither that tail nor an early-start allowance can bridge an observed shutdown or restart.
+function dispatchParent(windows, links) {
   const callers = new Set();
   let witnessed = false;
   for (const link of links) {
-    if (link.act !== 'dispatch' || link.at < session.start - DISPATCH_EARLY_MS) continue;
-    const inWindow = link.at <= session.end;
-    const afterTurn = session.lastTurnEnd !== undefined && link.at <= session.lastTurnEnd + DISPATCH_POST_TURN_MS;
-    if (!inWindow && !afterTurn) continue;
-    callers.add(link.by);
+    if (link.act !== 'dispatch') continue;
+    let possible = false;
+    for (const [index, window] of windows.entries()) {
+      const earliest = window.start - (index === 0 ? DISPATCH_EARLY_MS : 0);
+      if (link.at < earliest || (window.closedAt !== undefined && link.at >= window.closedAt)) continue;
+      const inWindow = link.at <= window.end;
+      const afterTurn = window.lastTurnEnd !== undefined && link.at <= window.lastTurnEnd + DISPATCH_POST_TURN_MS;
+      if (!inWindow && !afterTurn) continue;
+      possible = true;
+      witnessed ||= inWindow || link.ok === true;
+    }
+    if (possible) callers.add(link.by);
     if (callers.size > 1) return undefined;
-    witnessed ||= inWindow || link.ok === true;
   }
   return witnessed ? callers.values().next().value : undefined;
 }
@@ -62,7 +83,7 @@ function summarize(events) {
     if (!s) {
       const known = reports(event.harness);
       s = { session: event.session, harness: event.harness, start: at, end: at,
-        idleSince: null, blockedSince: null, awaitingPrompt: true };
+        idleSince: null, blockedSince: null, awaitingPrompt: true, dispatchWindows: [] };
       if (known.has('session.end')) s.ended = false;
       if (known.has('prompt') || known.has('invoke')) s.prompts = 0;
       if (known.has('turn.end')) s.turns = 0;
@@ -80,6 +101,8 @@ function summarize(events) {
       sessions.set(event.session, s);
     }
     s.end = Math.max(s.end, at);
+    const ownTurnEnd = event.event === 'turn.end' && !event.agentId && s.turns !== undefined;
+    observeDispatchWindow(s.dispatchWindows, event, at, ownTurnEnd);
     if (event.pane) {
       if (!sessionsByPane.has(event.pane)) sessionsByPane.set(event.pane, new Set());
       sessionsByPane.get(event.pane).add(event.session);
@@ -101,9 +124,7 @@ function summarize(events) {
       }
       s.awaitingPrompt = false;
     }
-    if (event.event === 'turn.end' && !event.agentId && s.turns !== undefined) {
-      s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; s.lastTurnEnd = at;
-    }
+    if (ownTurnEnd) { s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; }
     if (event.event === 'turn.fail' && s.failedTurns !== undefined) { s.failedTurns += 1; s.idleSince = at; s.awaitingPrompt = true; }
     if (event.event === 'permission' && s.permissions !== undefined) { s.permissions += 1; if (s.blockedSince === null) s.blockedSince = at; }
     if (event.event === 'compact' && s.compactions !== undefined) s.compactions += 1;
@@ -137,10 +158,10 @@ function summarize(events) {
     if (started) { s.parent = started.by; s.parentFrom = 'spawn'; }
     else if (!s.changedPane && sessionsByPane.get(s.pane)?.size === 1) {
       // Without a send timestamp, no dispatch can distinguish successive occupants of an observed pane.
-      const sender = dispatchParent(s, mine);
+      const sender = dispatchParent(s.dispatchWindows, mine);
       if (sender) { s.parent = sender; s.parentFrom = 'dispatch'; }
     }
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'lastTurnEnd', 'changedPane']) delete s[key];
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'dispatchWindows', 'changedPane']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }
