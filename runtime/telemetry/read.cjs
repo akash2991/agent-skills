@@ -127,6 +127,33 @@ function discardCycles(parents) {
   }
 }
 
+function updateAttribution(session, event) {
+  const location = sessionLocation(event);
+  // A physical cwd can prove a move out of Git; an event with neither a checkout nor a physical cwd
+  // is sparse, not proof that the prior checkout disappeared. Legacy Codex events supply no location.
+  const checkoutObserved = location && (event.root || location.physicalCwd);
+  const checkoutChanged = checkoutObserved && session.root !== event.root;
+  const branchChanged = location && (checkoutObserved || event.branch) && session.branch !== event.branch;
+  const tabChanged = event.tab && session.tab && event.tab !== session.tab;
+  if ((session.ticketFrom === 'branch' && (checkoutChanged || branchChanged)) ||
+    (session.ticketFrom === 'worktree' && checkoutChanged) || (session.ticketFrom === 'tab' && tabChanged)) {
+    delete session.ticket;
+    delete session.ticketFrom;
+  }
+  if (!location) return;
+  for (const key of ['project', 'root', 'branch', 'sessionCwd']) {
+    if (event[key]) session[key] = event[key];
+    else if (checkoutChanged || (key === 'branch' && checkoutObserved)) delete session[key];
+  }
+  if (event.ticket) {
+    session.ticket = event.ticket;
+    if (event.ticketFrom) session.ticketFrom = event.ticketFrom;
+    else delete session.ticketFrom;
+  }
+  // A subagent shares its parent's session; only the session's own events name its persona.
+  if (event.persona && !event.agentId) { session.persona = event.persona; session.personaFrom = event.personaFrom; }
+}
+
 function summarize(events) {
   const sessions = new Map();
   const sessionsByPane = new Map();
@@ -166,12 +193,8 @@ function summarize(events) {
       sessionsByPane.get(event.pane).add(event.session);
       if (s.pane && s.pane !== event.pane) s.changedPane = true;
     }
+    updateAttribution(s, event);
     for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
-    if (sessionLocation(event)) {
-      for (const key of ['project', 'root', 'branch', 'ticket', 'ticketFrom', 'sessionCwd']) if (event[key]) s[key] = event[key];
-      // A subagent shares its parent's session; only the session's own events name its persona.
-      if (event.persona && !event.agentId) { s.persona = event.persona; s.personaFrom = event.personaFrom; }
-    }
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
     const prompt = event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt);
     if (prompt && s.prompts !== undefined) {

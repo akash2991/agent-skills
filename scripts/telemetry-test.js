@@ -558,6 +558,57 @@ test('a session summary counts what happened, times the waits, and leaves out wh
   for (const key of ['permissions', 'blockedMs', 'subagents', 'compactions', 'failedTurns', 'ended']) assert.equal(Object.hasOwn(c, key), false, key);
 });
 
+test('Pi summaries invalidate checkout-derived tickets without dropping independent tab evidence', () => {
+  const parent = tmpDir('attribution');
+  const store = tmpDir('attribution-store');
+  const prepare = (name, branch) => {
+    const root = path.join(parent, name);
+    fs.mkdirSync(root);
+    gitAt(root, 'init', '-q', '-b', branch);
+    return root;
+  };
+  let now = Date.parse('2026-12-16T10:00:00Z');
+  let tabLookups = 0;
+  const record = (sessionId, event, cwd, tab) => {
+    const result = core.record('pi', { sessionId, event, cwd }, {
+      now: now++, env: { AGENT_BRAIN_TELEMETRY_DIR: store, HERDR_ENV: tab ? '1' : '0', HERDR_TAB_ID: tab },
+      run: () => { tabLookups += 1; return JSON.stringify({ result: { tab: { label: 'FAC-99 Tab evidence (tester)' } } }); },
+    });
+    assert.ok(result);
+    return result;
+  };
+  const attribution = ({ root, project, branch, ticket, ticketFrom }) => [root, project, branch, ticket, ticketFrom];
+  const branchRoot = prepare('checkout', 'FAC-57-review');
+  const branchStart = record('branch-change', 'session_start', branchRoot);
+  assert.deepEqual(attribution(branchStart), [branchRoot, branchRoot, 'FAC-57-review', 'FAC-57', 'branch']);
+  gitAt(branchRoot, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  const branchEnd = record('branch-change', 'agent_end', branchRoot);
+  assert.deepEqual(attribution(branchEnd), [branchRoot, branchRoot, 'main', undefined, undefined]);
+  const [switched] = summarize([branchStart, branchEnd]);
+  assert.deepEqual(attribution(switched), attribution(branchEnd));
+  assert.equal(switched.turns, 1);
+
+  const original = prepare('FAC-57-review', 'main');
+  const sibling = path.join(parent, 'sibling');
+  gitAt(original, 'commit', '--allow-empty', '-qm', 'Worktree fixture');
+  gitAt(original, 'worktree', 'add', '-qb', 'handoff', sibling);
+  const worktreeStart = record('worktree-change', 'session_start', original);
+  assert.deepEqual(attribution(worktreeStart), [original, original, 'main', 'FAC-57', 'worktree']);
+  const worktreeEnd = record('worktree-change', 'agent_end', sibling);
+  assert.deepEqual(attribution(worktreeEnd), [sibling, original, 'handoff', undefined, undefined]);
+  assert.deepEqual(attribution(summarize([worktreeStart, worktreeEnd])[0]), attribution(worktreeEnd));
+  const nonGit = record('worktree-change', 'agent_end', parent);
+  assert.deepEqual(attribution(summarize([worktreeStart, nonGit])[0]), attribution(nonGit));
+
+  const tabStart = record('tab-evidence', 'session_start', branchRoot, 'w1:t3');
+  const tabEnd = record('tab-evidence', 'agent_end', sibling, 'w1:t3');
+  assert.equal(tabLookups, 1, 'the second event did not query the tab');
+  assert.equal(tabEnd.ticket, undefined);
+  const [tabSummary] = summarize([tabStart, tabEnd]);
+  assert.deepEqual(attribution(tabSummary), [sibling, original, 'handoff', 'FAC-99', 'tab']);
+  assert.deepEqual([tabSummary.persona, tabSummary.personaFrom], ['tester', 'tab']);
+});
+
 test('an unconfirmed spawn match needs one observed pane occupant and no competing launch', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const pi = (sec, event, sessionId) => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId, reason: 'new' }) });
@@ -1209,36 +1260,42 @@ test('Codex preflight rejects malformed native handlers before pull or onboard w
 test('Codex preserves native project approval keys in a shared matcher group or when appending a separate group', () => {
   const project = name => ({ type: 'command', command: `echo project-${name}` });
   const first = project('before'), after = project('after'), following = project('following');
-  for (const [label, matcher, separate] of [['null', { matcher: null }, false], ['omitted', {}, false], ['tool-specific', { matcher: 'Bash' }, true]]) {
+  for (const [label, matcher, separate] of [['null', { matcher: null }, false], ['omitted', {}, false],
+    ['wildcard', { matcher: '*' }, false], ['empty', { matcher: '' }, false], ['tool-specific', { matcher: 'Bash' }, true]]) {
     const target = projectFixture();
     const entry = harnesses.codex;
     const file = path.join(target, entry.config);
     const old = { type: 'command', command: install.hookCommand('codex', entry, install.SOURCE_PATH, target), timeout: 2 };
+    const managed = { type: 'command', command: install.hookCommand('codex', entry, install.TELEMETRY_PATH, target), timeout: 5 };
+    // The reported counterexample has the already-current telemetry handler immediately before a foreign one.
+    const currentMatchAll = matcher.matcher === '*' || matcher.matcher === '';
     const groups = separate
       ? [{ ...matcher, hooks: [first, old] }, { ...matcher, hooks: [old] }, { matcher: 'Read', hooks: [following] }]
-      : [{ ...matcher, hooks: [first, old, after] }, { matcher: 'Read', hooks: [following] }];
+      : [{ ...matcher, hooks: currentMatchAll ? [managed, after] : [first, old, after] }, { matcher: 'Read', hooks: [following] }];
     writeJson(file, { hooks: { PostToolUse: groups } });
     // Native Codex keys approval by config source + event + group index + handler index.
     const approvals = list => list.flatMap((group, i) => group.hooks.flatMap((hook, j) =>
       hook.command.startsWith('echo project-') ? [[`${file}:post_tool_use:${i}:${j}`, group.matcher, hook]] : []));
     const before = approvals(groups);
     const pull = () => cli(ROOT, ['pull', '--target', target]);
-    const result = pull();
+    const onboard = () => cli(ROOT, ['onboard', 'codex', '--target', target]);
+    const result = currentMatchAll ? onboard() : pull();
     assert.equal(result.status, 0, `${label}: ${result.stderr}`);
     const next = readJson(file).hooks.PostToolUse;
     assert.deepEqual(approvals(next), before, label);
-    const managed = { type: 'command', command: install.hookCommand('codex', entry, install.TELEMETRY_PATH, target), timeout: 5 };
     assert.deepEqual(next, separate
       ? [{ ...matcher, hooks: [first] }, { ...matcher, hooks: [] }, groups[2], { hooks: [managed] }]
-      : [{ ...matcher, hooks: [first, managed, after] }, groups[1]], label);
+      : [{ ...matcher, hooks: currentMatchAll ? [managed, after] : [first, managed, after] }, groups[1]], label);
     const stamp = new Date('2001-01-01T00:00:00Z');
     fs.utimesSync(file, stamp, stamp);
     const bytes = fs.readFileSync(file);
-    const repeated = pull();
-    assert.equal(repeated.status, 0, `${label}: ${repeated.stderr}`);
-    assert.deepEqual(approvals(readJson(file).hooks.PostToolUse), before);
-    assert.deepEqual(fs.readFileSync(file), bytes);
-    assert.equal(fs.statSync(file).mtimeMs, stamp.getTime());
+    for (const run of [pull, onboard, pull]) {
+      const repeated = run();
+      assert.equal(repeated.status, 0, `${label}: ${repeated.stderr}`);
+      assert.deepEqual(approvals(readJson(file).hooks.PostToolUse), before);
+      assert.deepEqual(fs.readFileSync(file), bytes);
+      assert.equal(fs.statSync(file).mtimeMs, stamp.getTime());
+    }
   }
 });
 
@@ -1529,6 +1586,40 @@ test('reserved and managed paths are rejected in authored and hand-edited defini
       assert.deepEqual(readJson(originalFile), registry);
     }
     fs.writeFileSync(originalFile, original);
+  }
+});
+
+test('shared settings remain reserved even when their built-in telemetry entry is missing', () => {
+  const brain = brainFixture({ pull: true });
+  const file = path.join(brain, 'runtime/telemetry/harnesses.json');
+  const original = readJson(file);
+  for (const [owner, config] of [['claude', '.claude/settings.json'], ['antigravity', '.agents/hooks.json'], ['pi', '.pi/settings.json'], ['pi', '.PI/settings.json']]) {
+    const registry = structuredClone(original);
+    delete registry.harnesses[owner];
+    writeJson(file, registry);
+    const before = treeSnapshot(brain);
+    const authored = cli(brain, ['onboard', 'newcli', '--like', 'codex', '--config', config, '--target', brain]);
+    assert.equal(authored.status, 2, config);
+    assert.match(authored.stderr, /reserved or managed path/);
+    assert.deepEqual(treeSnapshot(brain), before, 'authoring must not change the registry or create settings');
+
+    registry.harnesses.codex.config = config;
+    writeJson(file, registry);
+    assert.throws(() => install.readRegistry(brain), /reserved or managed path/);
+    const target = tmpDir('no-shared-settings-writes');
+    const empty = fs.statSync(target).mtimeMs;
+    for (const flags of [['--dry-run'], []]) {
+      const refused = cli(brain, ['pull', '--target', target, ...flags]);
+      assert.equal(refused.status, 2, `${config}: ${refused.stderr}`);
+      assert.match(refused.stderr, /reserved or managed path/);
+      assert.deepEqual(fs.readdirSync(target), [], 'refuse before writing managed files, state or native settings');
+      assert.equal(fs.statSync(target).mtimeMs, empty);
+    }
+    // The built-in name is not sufficient: the declaration must also use the intended format/layout.
+    registry.harnesses[owner] = { ...registry.harnesses.codex, config: original.harnesses[owner].config };
+    registry.harnesses.codex = original.harnesses.codex;
+    writeJson(file, registry);
+    assert.throws(() => install.readRegistry(brain), /reserved or managed path/);
   }
 });
 

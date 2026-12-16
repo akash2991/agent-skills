@@ -28,8 +28,12 @@ const LAYOUTS = new Set(['claude-project', 'config-dir', 'installation']);
 const SOURCE_GIT_ROOT = '"$(git rev-parse --show-toplevel 2>/dev/null)"';
 // Include the case-folded names of managed root files whose canonical install paths use uppercase.
 const RESERVED_ROOT_FILES = new Set(['agents.md', 'soul.md', 'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'manifest.json', 'plugin.json']);
-// These files are also written by the guard/artifact installer even if a telemetry entry is removed.
-const SHARED_SETTINGS_FILES = new Set(['.claude/settings.json', '.pi/settings.json', '.agents/hooks.json']);
+// Pull's guard and artifact sync write these files even if the matching telemetry entry is absent.
+const SHARED_SETTINGS_FILES = new Map([
+  ['.claude/settings.json', ['claude', 'claude-hooks', 'claude-project']],
+  ['.pi/settings.json', ['pi', 'pi-extension']],
+  ['.agents/hooks.json', ['antigravity', 'antigravity-hooks', 'config-dir']],
+]);
 const RESERVED_DIR = /^(?:\.agent-brain|\.git|\.hg|\.svn|node_modules|\.claude-plugin)$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const usesCodexSchema = (name, entry) => name === 'codex' || entry.hookSchema === 'codex-0.172.0';
@@ -39,7 +43,7 @@ const U64_MAX = (1n << 64n) - 1n;
 const I64_MAX = (1n << 63n) - 1n;
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
-function validateConfigPath(config, label) {
+function validateConfigPath(config, label, name, entry) {
   if (typeof config !== 'string' || !config.endsWith('.json') || !config.split('/').every(part => /^[A-Za-z0-9_.-]+$/.test(part) && !part.endsWith('.') && !WINDOWS_DEVICE.test(part))) {
     throw new Error(`${label} must be a JSON file path inside the project, such as .foo/hooks.json`);
   }
@@ -53,7 +57,10 @@ function validateConfigPath(config, label) {
     const prefix = parts.slice(0, i).join('/');
     let managed = false;
     try { validateManagedRelPath(prefix, 'state path'); managed = true; } catch { /* outside the install allowlist */ }
-    if (managed || RESERVED_ROOT_FILES.has(prefix) || (i < parts.length && SHARED_SETTINGS_FILES.has(prefix))) {
+    const shared = SHARED_SETTINGS_FILES.get(prefix);
+    const compatible = shared && i === parts.length && config === prefix && name === shared[0] &&
+      entry.format === shared[1] && (!shared[2] || entry.layout === shared[2]) && !usesCodexSchema(name, entry);
+    if (managed || RESERVED_ROOT_FILES.has(prefix) || (shared && !compatible)) {
       throw new Error(`${label} cannot use reserved or managed path ${prefix} (in ${config})`);
     }
   }
@@ -77,7 +84,7 @@ function readRegistry(root, dir = SOURCE_PATH) {
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (!HARNESS_NAME.test(name)) throw new Error(`Invalid harness name in the registry: ${name}`);
     if (!Object.hasOwn(registry.formats, entry.format)) throw new Error(`Harness ${name} names an unknown hook format: ${entry.format}`);
-    validateConfigPath(entry.config, `Harness ${name} config`);
+    validateConfigPath(entry.config, `Harness ${name} config`, name, entry);
     if (entry.format !== 'pi-extension' && (!LAYOUTS.has(entry.layout) || !['', '{}'].includes(entry.stdout)
       || (entry.format === 'antigravity-hooks') !== (entry.layout === 'config-dir'))) throw new Error(`Invalid launcher layout for ${name}`);
     assertDistinctConfig(entry.config, configs);
@@ -249,8 +256,8 @@ function mergeCodexHookGroups(groups, isOwned, wanted, label) {
         hooks.push(hook);
       } else {
         changed = true;
-        // Null and omitted both mean match-all. Preserve the exact original group settings.
-        if (pending && group.matcher == null) {
+        // Codex 0.172.0 treats all these spellings as match-all but keeps their original identity.
+        if (pending && (group.matcher == null || group.matcher === '*' || group.matcher === '')) {
           hooks.push(pending.hooks[0]);
           pending = undefined;
         }
@@ -425,11 +432,12 @@ function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
   if (!Object.hasOwn(registry.harnesses, like)) throw new Error(`--like must name a known harness: ${Object.keys(registry.harnesses).join(', ')}`);
   const base = registry.harnesses[like];
   if (base.format === 'pi-extension') throw new Error('A Pi-style harness needs its own extension; add it to runtime/telemetry by hand');
-  validateConfigPath(config, '--config');
-  assertDistinctConfig(config, Object.values(registry.harnesses).map(entry => entry.config));
   const layout = base.format === 'antigravity-hooks' ? 'config-dir' : 'installation';
-  registry.harnesses[name] = { ...structuredClone(base), label: label || name, config, layout,
+  const entry = { ...structuredClone(base), label: label || name, config, layout,
     notes: [`Defined from ${like}'s hook format and not yet seen running: confirm with a real session and \`agent-brain onboard ${name} --check\`.`] };
+  validateConfigPath(config, '--config', name, entry);
+  assertDistinctConfig(config, Object.values(registry.harnesses).map(other => other.config));
+  registry.harnesses[name] = entry;
   return { file, registry };
 }
 
