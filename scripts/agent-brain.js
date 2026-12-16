@@ -82,18 +82,18 @@ function parse(argv) {
 
 // Registers telemetry hooks for one harness (or all), probes each, and prints what it reports. Returns the exit code.
 function onboard(opts) {
-  const fs = require('fs');
-  const target = fs.realpathSync(opts.target);
-  const source = target === fs.realpathSync(SOURCE_ROOT);
+  const target = telemetry.resolveTargetDirectory(opts.target);
+  const sourceRoot = telemetry.resolveTargetDirectory(SOURCE_ROOT);
+  const source = target === sourceRoot;
   if (opts.like && !source) throw new Error('--like is only supported in the brain source checkout; define the harness there, commit the registry, and distribute it with agent-brain pull');
   const dir = telemetry.telemetryDir(target, { source });
   if (!dir && !opts.check) throw new Error(`No telemetry runtime in ${target}: run \`agent-brain pull --target ${target}\` first`);
-  const definition = opts.like ? telemetry.planHarnessDefinition(SOURCE_ROOT, opts.harness, opts) : null;
-  const { registry } = definition || (dir ? telemetry.readRegistry(target, dir) : telemetry.readRegistry(SOURCE_ROOT));
+  const definition = opts.like ? telemetry.planHarnessDefinition(sourceRoot, opts.harness, opts) : null;
+  const { registry } = definition || (dir ? telemetry.readRegistry(target, dir) : telemetry.readRegistry(sourceRoot));
   const names = opts.harness ? [opts.harness] : Object.keys(registry.harnesses);
   if (opts.check) {
-    const { load } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'read.cjs'));
-    const { checkout, sessionLocation, physicalDirectory } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'core.cjs'));
+    const { load } = require(path.join(sourceRoot, telemetry.SOURCE_PATH, 'read.cjs'));
+    const { checkout, sessionLocation, physicalDirectory } = require(path.join(sourceRoot, telemetry.SOURCE_PATH, 'core.cjs'));
     const { root } = checkout(target);
     const events = load({ days: 7 }).filter(event => {
       const location = sessionLocation(event, registry.harnesses[event.harness]);

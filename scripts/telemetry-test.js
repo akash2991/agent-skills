@@ -70,14 +70,14 @@ test('a shell command is reduced to the kinds of act in it and the panes it addr
   assert.deepEqual(core.classify('git add -A && git commit -m x && git push -u origin HEAD && gh pr create --fill').acts, ['commit', 'push', 'pr.create']);
   assert.deepEqual(core.classify('node skills/git/scripts/merge-pr.js --pr 4').acts, ['pr.merge']);
   assert.deepEqual(core.classify('herdr agent start fac-1-a --kind claude --pane wB:p9'), { acts: ['spawn'], targets: ['wB:p9'], launchHarness: 'claude' });
-  assert.deepEqual(core.classify('herdr agent prompt wB:p10 "review this"'), { acts: ['dispatch'], targets: ['wB:p10'] });
+  assert.deepEqual(core.classify('herdr agent prompt wB:p10 "review this"'), { acts: ['dispatch'], targets: ['wB:p10'], dispatchValidated: true });
   assert.deepEqual(core.classify('node "$HOME/.cache/agent-brain/bootstrap/brain-trace.cjs" launch --pane w1:p2 --harness pi --name a'), { acts: ['spawn'], targets: ['w1:p2'], launchHarness: 'pi' });
   for (const quiet of ['ls -la', 'echo git commit', 'cat testing.md', 'git log --oneline', '', undefined, 42]) assert.deepEqual(core.classify(quiet), {}, String(quiet));
 });
 
 test('shell arguments never turn prompts, comments, or unrelated options into acts or targets', () => {
   const cases = [
-    ['herdr agent prompt w1:p2 "please document --pane PRIVATE_MARKER; git push | npm test"', { acts: ['dispatch'], targets: ['w1:p2'] }],
+    ['herdr agent prompt w1:p2 "please document --pane PRIVATE_MARKER; git push | npm test"', { acts: ['dispatch'], targets: ['w1:p2'], dispatchValidated: true }],
     ['echo --pane PRIVATE_MARKER && herdr agent prompt --wait "w1:p2" "review this"', { acts: ['dispatch'] }],
     ['herdr agent start worker --kind=pi --pane=w1:p2', { acts: ['spawn'], targets: ['w1:p2'], launchHarness: 'pi' }],
     ['herdr agent start worker --kind pi --pane=w1:p2 -- --pane PRIVATE_MARKER', { acts: ['spawn'] }],
@@ -98,8 +98,8 @@ test('shell arguments never turn prompts, comments, or unrelated options into ac
   const options = { env: { AGENT_BRAIN_TELEMETRY_DIR: store }, now: Date.parse('2026-12-06T10:00:00Z') };
   assert.ok(core.record('claude', { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: cases[0][0] } }, options));
   assert.doesNotMatch(fs.readFileSync(core.storeFile(options.now, options.env), 'utf8'), /PRIVATE_MARKER|please document/);
-  const [{ acts, targets }] = lines(store);
-  assert.deepEqual({ acts, targets }, cases[0][1]);
+  const [{ acts, targets, dispatchValidated }] = lines(store);
+  assert.deepEqual({ acts, targets, dispatchValidated }, cases[0][1]);
 });
 
 test('a successful aggregate shell call cannot give ancestry to a skipped or uncertain segment', () => {
@@ -774,6 +774,38 @@ test('a successful waited dispatch can complete after a child turn without guess
   for (const session of summaries(reuse)) assert.equal(Object.hasOwn(session, 'parent'), false, session.session);
 });
 
+test('rejected, unresolved or outcome-unknown prompt attempts cannot parent a session', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const prompt = 'herdr agent prompt w1:p2 "review this"';
+  const call = (harness, flags, hook_event_name = 'PostToolUse') => ({ t: at(102), ...core.normalize(harness, {
+    hook_event_name, session_id: 'caller', tool_name: 'Bash', tool_input: { command: `${prompt} ${flags}` },
+    tool_response: 'PRIVATE_TOOL_OUTPUT: successful submission',
+  }) });
+  const pi = (seconds, event) => ({ t: at(seconds), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId: 'child' }) });
+  const summary = tool => summarize([pi(100, 'session_start'), tool, pi(103, 'input'), pi(120, 'agent_end')]);
+  const child = tool => summary(tool).find(s => s.session === 'child');
+  for (const flags of ['--timeout invalid', '--until invalid', '--wait --until invalid', '--timeout "$MAX_MS"', '--wait --until="$STATE"',
+    '--timeout=', '--timeout 18446744073709551616', '--timeout 1500 --timeout 2000', '--wait --wait', '--until done', '--wait --until']) {
+    for (const harness of ['codex', 'claude']) {
+      const tool = call(harness, flags);
+      assert.deepEqual([tool.acts, tool.targets, tool.dispatchValidated], [['dispatch'], undefined, undefined], `${harness} ${flags}`);
+      assert.equal(child(tool).parent, undefined, `${harness} ${flags}`);
+      assert.equal(summary(tool).find(s => s.session === 'caller').acts.dispatch, 1);
+      assert.doesNotMatch(JSON.stringify(tool), /PRIVATE_TOOL_OUTPUT|review this/);
+    }
+  }
+  for (const flags of ['', '--wait --timeout 300000 --until done --until=idle']) {
+    const unknown = call('codex', flags);
+    assert.deepEqual([unknown.ok, unknown.targets, unknown.dispatchValidated], [undefined, ['w1:p2'], true]);
+    assert.equal(child(unknown).parent, undefined);
+    const succeeded = call('claude', flags);
+    assert.deepEqual([child(succeeded).parent, child(succeeded).parentFrom], ['caller', 'dispatch']);
+    assert.equal(child(call('claude', flags, 'PostToolUseFailure')).parent, undefined);
+    const { dispatchValidated: _marker, ...legacy } = succeeded;
+    assert.equal(child(legacy).parent, undefined, 'legacy successful calls did not attest option validation');
+  }
+});
+
 test('dispatch inference does not treat a shutdown/resume gap as occupied', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const pi = (seconds, event, sessionId = 'child') => ({ t: at(seconds), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId }) });
@@ -1003,6 +1035,65 @@ function brainFixture({ pull = false } = {}) {
   return root;
 }
 const cli = (brain, args, env = {}) => spawnSync(process.execPath, [path.join(brain, 'scripts/agent-brain.js'), ...args], { encoding: 'utf8', env: { ...process.env, HERDR_ENV: '0', ...env } });
+
+test('target aliases share physical registration, source detection and delivery without rewriting hooks', t => {
+  const parent = tmpDir('directory-identity');
+  const target = path.join(parent, 'CaseFixture');
+  const caseAlias = path.join(parent, 'casefixture');
+  fs.mkdirSync(target);
+  gitAt(target, 'init', '-q', '-b', 'main');
+  const storage = path.join(target, install.TELEMETRY_PATH);
+  fs.cpSync(path.join(ROOT, 'runtime/telemetry'), storage, { recursive: true });
+  const store = tmpDir('identity-store');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on' };
+  const onboard = (dir, harness, ...extra) => cli(ROOT, ['onboard', harness, '--target', dir, ...extra], env);
+
+  let alias = caseAlias;
+  if (!fs.existsSync(caseAlias)) {
+    t.diagnostic('case-sensitive volume: verify distinct case spellings and use a symlink for the same-directory control');
+    fs.mkdirSync(caseAlias);
+    gitAt(caseAlias, 'init', '-q', '-b', 'main');
+    assert.notEqual(install.resolveTargetDirectory(target), install.resolveTargetDirectory(caseAlias));
+    alias = path.join(parent, 'LinkedFixture');
+    fs.symlinkSync(target, alias);
+  }
+  const physical = fs.realpathSync.native(target);
+  assert.equal(install.resolveTargetDirectory(alias), physical);
+  const initial = onboard(target, 'codex');
+  assert.equal(initial.status, 0, initial.stderr || initial.stdout);
+  const file = path.join(target, '.codex/hooks.json');
+  const contents = fs.readFileSync(file, 'utf8');
+  assert.match(contents, /agent-brain-telemetry:codex:git; p='\.'/);
+  const stamp = new Date('2001-01-01T00:00:00Z');
+  fs.utimesSync(file, stamp, stamp);
+  const repeated = onboard(alias, 'codex');
+  assert.equal(repeated.status, 0, repeated.stderr || repeated.stdout);
+  assert.match(repeated.stdout, /hooks: \.codex\/hooks\.json already registered/);
+  assert.equal(fs.readFileSync(file, 'utf8'), contents);
+  assert.equal(fs.statSync(file).mtimeMs, stamp.getTime());
+  assert.equal(install.planTelemetry(alias, { sourceRoot: ROOT, only: 'codex' })[0].changed, false);
+  assert.equal(install.probe(alias, 'codex').ok, true);
+
+  const event = core.record('pi', { event: 'session_start', sessionId: 'case-session', cwd: alias }, { env });
+  assert.deepEqual([event.root, event.physicalCwd], [physical, physical]);
+  for (const spelling of [target, alias]) {
+    const result = onboard(spelling, 'pi', '--check');
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /pi: 1 events from 1 sessions/);
+  }
+  if (alias !== caseAlias) assert.equal(onboard(caseAlias, 'pi', '--check').status, 1);
+
+  const brain = brainFixture();
+  let sourceAlias = path.join(path.dirname(brain), path.basename(brain).toUpperCase());
+  if (!fs.existsSync(sourceAlias)) {
+    sourceAlias = path.join(parent, 'LinkedBrain');
+    fs.symlinkSync(brain, sourceAlias);
+  }
+  const source = cli(brain, ['onboard', 'codex', '--target', sourceAlias]);
+  assert.equal(source.status, 0, source.stderr || source.stdout);
+  assert.match(registered(brain, 'codex', 'PostToolUse').command, /\/runtime\/telemetry\/collect\.cjs/);
+  assert.equal(fs.existsSync(path.join(brain, install.TELEMETRY_PATH)), false, 'the alias is the authoring source, not a consumer');
+});
 
 test('Git revert restores the separately committed telemetry upgrade for the pinned 2.0.0 CLI', t => {
   const base = '1e51a0d46082fd8424dbdfae48b458f8e5da1722';

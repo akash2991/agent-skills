@@ -93,17 +93,15 @@ function dispatchParent(window, links) {
   if (!window || window.reopen) return undefined;
   const earliest = window.start - DISPATCH_EARLY_MS;
   const callers = new Set();
-  let witnessed = false;
   for (const link of links) {
     if (link.act !== 'dispatch' || link.at < earliest || (window.closedAt !== undefined && link.at >= window.closedAt)) continue;
     const inWindow = link.at <= window.end;
     const afterTurn = window.lastTurnEnd !== undefined && link.at <= window.lastTurnEnd + DISPATCH_POST_TURN_MS;
     if (!inWindow && !afterTurn) continue;
-    witnessed ||= inWindow || link.ok === true;
     callers.add(link.by);
     if (callers.size > 1) return undefined;
   }
-  return witnessed ? callers.values().next().value : undefined;
+  return callers.values().next().value;
 }
 
 // Analyze each evidence type separately. Unconfirmed launches neither compete with dispatch nor
@@ -203,10 +201,11 @@ function summarize(events) {
           if (typeof event.ok !== 'boolean') delete s.testFails;
           else if (event.ok === false && s.testFails !== undefined) s.testFails += 1;
         }
-        const eligible = act === 'dispatch' ? event.ok !== false : act === 'spawn' && event.ok === true && event.launchHarness;
-        if (eligible) for (const target of event.targets || []) {
+        // Legacy dispatch targets lack option-validation evidence; command text is not available to recheck.
+        const validated = act === 'dispatch' ? event.dispatchValidated === true : act === 'spawn' && event.launchHarness;
+        if (event.ok === true && validated) for (const target of event.targets || []) {
           if (!linksByPane.has(target)) linksByPane.set(target, []);
-          linksByPane.get(target).push({ at, act, by: event.session, ok: event.ok, launchHarness: event.launchHarness });
+          linksByPane.get(target).push({ at, act, by: event.session, launchHarness: event.launchHarness });
         }
       }
       if (allowedToolMetadata(REGISTRY.harnesses[event.harness], event.tool)?.skill &&

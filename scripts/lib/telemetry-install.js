@@ -14,7 +14,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
-const { checkout, hasToolOutcomeSignal } = require('../../runtime/telemetry/core.cjs');
+const { checkout, hasToolOutcomeSignal, physicalDirectory } = require('../../runtime/telemetry/core.cjs');
 
 const TELEMETRY_PATH = '.agent-brain/telemetry';
 const SOURCE_PATH = 'runtime/telemetry';
@@ -87,6 +87,13 @@ function readRegistry(root, dir = SOURCE_PATH) {
   return { file, registry };
 }
 
+// Use the same filesystem identity as the collector, including native case and symlink resolution.
+function resolveTargetDirectory(target) {
+  const resolved = physicalDirectory(path.resolve(target));
+  if (!resolved) throw new Error(`Cannot resolve telemetry target directory: ${target}`);
+  return resolved;
+}
+
 // A project uses its installed registry, not an unrelated source checkout's newer definitions.
 function telemetryDir(target, { source = false } = {}) {
   const dir = source ? SOURCE_PATH : TELEMETRY_PATH;
@@ -122,8 +129,9 @@ function hookCommand(name, entry, dir, target) {
   if (entry.layout === 'installation' && dir === TELEMETRY_PATH) {
     // Codex launches from the session cwd, not the hook file. Bind to a checkout-relative placement so
     // root and nested installs use different commands but a clone or linked worktree uses identical settings.
-    const gitRoot = checkout(target).root;
-    const relative = gitRoot && (path.relative(gitRoot, target).split(path.sep).join('/') || '.');
+    const installRoot = resolveTargetDirectory(target);
+    const gitRoot = checkout(installRoot).root;
+    const relative = gitRoot && (path.relative(gitRoot, installRoot).split(path.sep).join('/') || '.');
     return relative ? gitPrefix(name) + shellQuote(relative) + gitSuffix(name, entry) : nonGitCommand(name, entry);
   }
   if (entry.layout === 'config-dir') return `f=${configRoot(entry)}/${dir}/collect.cjs; ${runCollector(name)}; ${noOp(entry)}`;
@@ -271,14 +279,14 @@ const MERGE = { 'claude-hooks': mergeClaudeHooks, 'antigravity-hooks': mergeAnti
 // Reads and merges without writing, so a pull can refuse before it changes anything.
 function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registry = readRegistry(sourceRoot).registry } = {}) {
   const plan = [];
-  const installRoot = fs.realpathSync(target);
+  const installRoot = resolveTargetDirectory(target);
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (only && name !== only) continue;
-    const file = path.join(target, entry.config);
-    for (let parent = path.dirname(file); parent.startsWith(target) && parent !== target; parent = path.dirname(parent)) {
+    const file = path.join(installRoot, entry.config);
+    for (let parent = path.dirname(file); parent.startsWith(installRoot) && parent !== installRoot; parent = path.dirname(parent)) {
       try {
         const stat = fs.lstatSync(parent);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe harness settings path: ${path.relative(target, parent)}`);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe harness settings path: ${path.relative(installRoot, parent)}`);
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     const current = readSettings(file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
@@ -304,6 +312,7 @@ function samplePayload(entry, native, cwd) {
 // Runs the registered command (or loads the registered extension) once with a sample payload and a private store,
 // and reports what reached the store and what reached the agent-visible channel.
 function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
+  target = resolveTargetDirectory(target);
   const { registry } = readRegistry(target, dir);
   const entry = registry.harnesses[name];
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-brain-telemetry-probe-'));
@@ -331,7 +340,7 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
       const settings = readSettings(configFile);
       const agy = entry.format === 'antigravity-hooks';
       const groups = (agy ? settings[ANTIGRAVITY_NAME] : settings.hooks)?.[native] || [];
-      const expectedCommand = hookCommand(name, entry, dir, fs.realpathSync(target));
+      const expectedCommand = hookCommand(name, entry, dir, target);
       const launcher = groups.flatMap(group => group.hooks || [group]).find(hook => hook?.command === expectedCommand);
       if (!launcher) return { ok: false, reason: `no registered tool hook in ${entry.config}` };
       const cwd = agy ? path.dirname(configFile) : target;
@@ -385,4 +394,4 @@ function coverage(entry) {
   };
 }
 
-module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, planHarnessDefinition, coverage };
+module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, planHarnessDefinition, coverage };

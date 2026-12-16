@@ -84,7 +84,8 @@ const WRAPPERS = new Set(['sudo', 'time', 'exec', 'command', 'env', 'nice']);
 const HERDR_KINDS = new Map([['pi', 'pi'], ['claude', 'claude'], ['codex', 'codex'], ['agy', 'antigravity']]);
 const START_OPTIONS = new Set(['--pane', '--kind', '--timeout']);
 const TRACE_OPTIONS = new Set(['--pane', '--actor', '--harness', '--name', '--cwd', '--model', '--effort', '--persona', '--ticket', '--timeout']);
-const PROMPT_OPTIONS = new Set(['--timeout', '--until']);
+const PROMPT_STATES = new Set(['idle', 'working', 'blocked', 'done', 'unknown']);
+const MAX_PROMPT_TIMEOUT = (1n << 64n) - 1n; // Herdr's millisecond option is an unsigned 64-bit integer.
 
 function destination(arg) {
   return arg && !arg.dynamic && !arg.value.startsWith('-') && PANE.test(arg.value) ? arg.value : undefined;
@@ -126,23 +127,31 @@ function launchTarget(args, trace) {
 
 function promptTarget(args) {
   const positional = [];
-  let literal = false;
+  let literal = false, wait = false, timeout = false, until = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg.split) return undefined;
+    if (arg.dynamic || arg.split) return undefined;
     if (literal || !arg.value.startsWith('-')) positional.push(arg);
-    else if (!arg.dynamic && arg.value === '--') literal = true;
-    else if (!arg.dynamic && arg.value === '--wait') continue;
-    else {
-      const flag = arg.value.split('=', 1)[0];
-      if (arg.dynamic || !PROMPT_OPTIONS.has(flag)) return undefined;
-      if (!arg.value.includes('=')) {
-        const slot = args[++i];
-        if (!slot || slot.split || slot.value.startsWith('-')) return undefined;
+    else if (arg.value === '--') literal = true;
+    else if (arg.value === '--wait') {
+      if (wait) return undefined;
+      wait = true;
+    } else {
+      const eq = arg.value.indexOf('=');
+      const flag = eq < 0 ? arg.value : arg.value.slice(0, eq);
+      if (flag !== '--timeout' && flag !== '--until') return undefined;
+      const slot = eq < 0 ? args[++i] : { value: arg.value.slice(eq + 1) };
+      if (!slot || slot.dynamic || slot.split) return undefined;
+      if (flag === '--timeout') {
+        if (timeout || !/^\d{1,20}$/.test(slot.value) || BigInt(slot.value) > MAX_PROMPT_TIMEOUT || BigInt(slot.value) === 0n) return undefined;
+        timeout = true;
+      } else {
+        if (!PROMPT_STATES.has(slot.value)) return undefined;
+        until = true;
       }
     }
   }
-  return positional.length === 2 ? destination(positional[0]) : undefined;
+  return positional.length === 2 && positional[1].value.trim() && (!until || wait) ? destination(positional[0]) : undefined;
 }
 
 function pick(object, keys, accept = value => value !== undefined && value !== null && value !== '') {
@@ -162,7 +171,7 @@ function classify(command) {
   if (!shell) return {};
   const acts = new Set();
   const targets = new Set();
-  let launchHarness;
+  let launchHarness, dispatchValidated;
   for (const words of shell.commands) {
     let start = 0;
     while (start < words.length && ((!words[start].dynamic && WRAPPERS.has(words[start].value)) || /^[A-Za-z_]\w*=/.test(words[start].value))) start += 1;
@@ -185,7 +194,7 @@ function classify(command) {
     // background job, or wrapper. Keep static act kinds, but no lineage destination in those cases.
     if (shell.direct && start === 0) {
       if (launch) { targets.add(launch.pane); launchHarness = launch.harness; }
-      else if (target) targets.add(target);
+      else if (target) { targets.add(target); dispatchValidated = true; }
     }
   }
   const ordered = [...ACTS.map(([kind]) => kind), 'spawn', 'dispatch'].filter(kind => acts.has(kind));
@@ -194,6 +203,7 @@ function classify(command) {
     // The event has one target list, so do not attach it to two different kinds of act.
     ...(targets.size && !(acts.has('spawn') && acts.has('dispatch')) ? { targets: [...targets].slice(0, 8) } : {}),
     ...(launchHarness ? { launchHarness } : {}),
+    ...(dispatchValidated ? { dispatchValidated } : {}),
   };
 }
 

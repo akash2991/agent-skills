@@ -1311,13 +1311,13 @@
           ""
         ],
         [
-          "Total activity across lifecycles; report unique, successful launch matches to compatible fresh starts as unconfirmed only, separately from first-lifecycle dispatch inference",
+          "Total activity across lifecycles; report compatible launch matches as unconfirmed only; infer first-lifecycle dispatch only from validated commands with native tool success",
           "det",
           "runtime/telemetry/read.cjs",
           ""
         ],
         [
-          "Preflight native settings before pull or onboarding writes, including Codex handler shapes; onboard probes hooks and checks rolling seven-day delivery by checkout and physical location; author definitions only in the brain source",
+          "Preflight native settings (including Codex handler shapes) before writing; use the same physical directory for registration, probes and rolling seven-day delivery checks; author definitions only in the brain source",
           "det",
           "scripts/agent-brain.js",
           ""
