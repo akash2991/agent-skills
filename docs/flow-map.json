@@ -571,6 +571,12 @@
           "W12"
         ],
         [
+          "If an older sync holds the branch lock, retry the detached PR handoff only while its branch and pushed tip still match; agent-finish hooks never wait",
+          "det",
+          "skills/documentation/scripts/artifact-sync.js",
+          "W12"
+        ],
+        [
           "Start the artifact-sync model in the background, in a fresh worktree at the pushed tip",
           "det",
           "skills/documentation/scripts/artifact-sync.js",

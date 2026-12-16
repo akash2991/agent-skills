@@ -71,7 +71,7 @@ function repo({ change = 'src/a.js' } = {}) {
 let counter = 0;
 // Commit a code change on the branch and push it; returns the new head.
 function pushChange(root, file = 'src/a.js') {
-  fs.writeFileSync(path.join(root, file), `${++counter}\n`);
+  fs.writeFileSync(path.join(root, file), `// fixture change ${++counter}\n`);
   git(['commit', '-qam', `change ${file}`], root);
   git(['push', '-q', 'origin', BRANCH], root);
   return git(['rev-parse', 'HEAD'], root);
@@ -80,7 +80,7 @@ function pushChange(root, file = 'src/a.js') {
 const stateFile = (root, ext) => path.join(root, '.git/agent-brain/artifact-sync', `${sync.safeName(BRANCH)}.${ext}`);
 const readState = root => JSON.parse(fs.readFileSync(stateFile(root, 'json'), 'utf8'));
 const remote = (root, ref) => git(['ls-remote', 'origin', `refs/heads/${ref}`], root).split(/\s/)[0];
-const fakeLaunch = calls => (cmd, args, opts) => { calls.push({ cmd, args, opts }); return { pid: process.pid, unref() {} }; };
+const fakeLaunch = calls => (cmd, args, opts) => { calls.push({ cmd, args, opts }); return { pid: process.pid, once() {}, unref() {} }; };
 
 // The fake agent edits files in its cwd, the sync worktree; gh answers list (no PR) and create (a URL).
 function fakeExec(calls, edit, gh = {}) {
@@ -172,6 +172,135 @@ test('an unpushed branch, a running sync, or a stale lock start nothing; a stale
   fs.rmSync(lock);
   assert.match(sync.hook(r.root, {}, fakeLaunch([])), /started/);
   assert.match(fs.readFileSync(lock, 'utf8'), /^starting:[0-9a-f]{16}$/);
+});
+
+const SYNC_CLI = require.resolve('../skills/documentation/scripts/artifact-sync');
+
+// The real guard must see a GitHub origin, while every upload/receive uses the fixture's bare repository.
+function guardedHandoff(r) {
+  const bin = path.join(r.top, 'bin');
+  fs.mkdirSync(bin);
+  const put = (name, script) => {
+    const file = path.join(bin, name);
+    fs.writeFileSync(file, `#!/usr/bin/env node\n${script}`, { mode: 0o755 });
+    return file;
+  };
+  const ssh = put('fixture-ssh', `
+const args = /^(git-upload-pack|git-receive-pack) 'Owner\\/Repo\\.git'$/.exec(process.argv.at(-1));
+process.exitCode = args ? require('node:child_process').spawnSync(args[1], [${JSON.stringify(r.origin)}], { stdio: 'inherit' }).status : 1;
+`);
+  git(['remote', 'set-url', 'origin', 'git@github.com:Owner/Repo.git'], r.root);
+  const calls = path.join(r.top, 'agent-calls');
+  put('claude', `
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+assert.equal(process.env.BRAIN_ARTIFACT_SYNC, '1');
+const head = require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' });
+fs.appendFileSync(${JSON.stringify(calls)}, head);
+fs.writeFileSync('docs/map.md', 'updated by fake agent\\n');
+`);
+  put('gh', `console.log(process.argv[3] === 'list' ? '[]' : 'https://github.com/Owner/Repo/pull/1');\n`);
+  const guard = path.join(r.root, '.agent-brain/guard');
+  fs.cpSync(path.resolve(__dirname, '../runtime/guard'), guard, { recursive: true });
+  const installed = path.join(r.root, '.agents/skills/documentation/scripts/artifact-sync.js');
+  const trace = path.join(r.top, 'handoffs');
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  // Test-only observation of the detached invocation: record contention and completion without replacing the CLI.
+  fs.writeFileSync(installed, `
+const fs = require('node:fs');
+const log = fs.openSync(${JSON.stringify(trace)}, 'a');
+const result = require('node:child_process').spawnSync(process.execPath, [${JSON.stringify(SYNC_CLI)}, ...process.argv.slice(2)],
+  { stdio: ['ignore', log, log], timeout: 15000 });
+fs.writeSync(log, 'handoff exited: ' + result.status + '\\n');
+fs.closeSync(log);
+process.exitCode = result.status ?? 1;
+`);
+  const env = { ...process.env, BRAIN_ARTIFACT_SYNC: '', GH_PROMPT_DISABLED: '1', GIT_SSH_COMMAND: `"${ssh}"`, GIT_SSH_VARIANT: 'simple',
+    PATH: [path.join(guard, 'bin'), bin, process.env.PATH].join(path.delimiter) };
+  const exec = (cmd, args, opts = {}) => spawnSync(cmd, args, { cwd: r.root, env, encoding: 'utf8', timeout: 5000, ...opts });
+  const create = () => {
+    const result = exec('gh', ['pr', 'create', '--repo', 'github.com/Owner/Repo', '--head', BRANCH, '--base', 'main', '--title', 'Code PR', '--body', 'Body']);
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.equal(result.stdout.trim(), 'https://github.com/Owner/Repo/pull/1');
+    assert.equal(result.stderr, '');
+  };
+  return { exec, create, trace, calls };
+}
+
+function readIfExists(file) {
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+}
+
+async function waitFor(description, condition) {
+  const deadline = Date.now() + 10000;
+  do {
+    if (condition()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } while (Date.now() < deadline);
+  assert.fail(`Timed out waiting for ${description}`);
+}
+
+test('duplicate scoped gh handoffs for B survive A’s reservation and process B once after A fails obsolete', async () => {
+  const r = repo();
+  const launches = [];
+  assert.match(sync.hook(r.root, {}, fakeLaunch(launches)), /started/);
+  const lock = stateFile(r.root, 'lock');
+  const aReservation = fs.readFileSync(lock, 'utf8');
+  const b = pushChange(r.root);
+  const { exec, create, trace, calls } = guardedHandoff(r);
+  create();
+  create();
+  await waitFor('both detached B handoffs to see contention', () => (readIfExists(trace).match(/waiting for the active sync/g) || []).length === 2);
+  assert.doesNotMatch(readIfExists(trace), /handoff exited/, 'gh already returned, but both helpers still wait');
+  assert.equal(fs.readFileSync(lock, 'utf8'), aReservation);
+  assert.equal(readState(r.root).attempted, r.head, 'B is not attempted until it owns the lock');
+  assert.equal(readIfExists(calls), '');
+
+  const old = exec(process.execPath, launches[0].args);
+  assert.equal(old.status, 1, old.error?.message || old.stderr);
+  assert.match(old.stderr, new RegExp(`is at ${b.slice(0, 7)} on origin, not ${r.head.slice(0, 7)}`));
+  // Nothing triggers B after this release: the detached B helpers already have all the information they need.
+  await waitFor('both handoffs to exit and B to finish', () =>
+    (readIfExists(trace).match(/handoff exited: 0/g) || []).length === 2 &&
+    readState(r.root).synced === b && !fs.existsSync(lock));
+  assert.deepEqual(readIfExists(calls).trim().split('\n'), [b]);
+  assert.equal(readState(r.root).attempted, b);
+  const published = readState(r.root).published;
+  assert.equal(git(['rev-parse', `${published}^`], r.root), b);
+  assert.equal(git(['rev-parse', `refs/heads/${BRANCH}-artifacts`], r.origin), published);
+});
+
+test('only scoped helpers wait, and they exit on a newer head, a different checkout, or a stale reservation', async () => {
+  for (const why of ['tip', 'branch', 'stale']) {
+    const r = repo();
+    sync.hook(r.root, {}, fakeLaunch([]));
+    const lock = stateFile(r.root, 'lock');
+    const reservation = fs.readFileSync(lock, 'utf8');
+    pushChange(r.root);
+    const { exec, create, trace, calls } = guardedHandoff(r);
+    const stop = exec(process.execPath, [SYNC_CLI, 'hook', '--cwd', r.root, '--json']);
+    assert.equal(stop.status, 0, stop.error?.message);
+    assert.equal(stop.stdout, '{}\n');
+    assert.match(stop.stderr, /already running/);
+    create();
+    await waitFor('the scoped helper to wait', () => readIfExists(trace).includes('waiting for the active sync'));
+    if (why === 'tip') git(['update-ref', `refs/remotes/origin/${BRANCH}`, r.head], r.root);
+    if (why === 'branch') git(['checkout', '-q', 'main'], r.root);
+    if (why === 'stale') fs.utimesSync(lock, new Date(0), new Date(0));
+    await waitFor(`the scoped helper to exit (${why})`, () => readIfExists(trace).includes('handoff exited: 0'));
+    assert.match(readIfExists(trace), why === 'stale' ? /stale lock.*remove .*\.lock/ : /checkout moved/);
+    assert.equal(fs.readFileSync(lock, 'utf8'), reservation, 'the waiter never takes over the old reservation');
+    assert.equal(readIfExists(calls), '');
+  }
+});
+
+test('a failed worker launch records the error and releases only its reservation', () => {
+  const r = repo();
+  assert.throws(() => sync.hook(r.root, {}, () => ({ once() {} })), /could not start the artifact sync process/);
+  assert.equal(fs.existsSync(stateFile(r.root, 'lock')), false);
+  assert.match(sync.plan(r.root, {}).skip, /already synced or attempted; last error: .*could not start/);
+  pushChange(r.root);
+  assert.match(sync.hook(r.root, {}, fakeLaunch([])), /started/);
 });
 
 test('run publishes one validated commit on the pushed tip to <branch>-artifacts and opens a PR into the code branch', () => {

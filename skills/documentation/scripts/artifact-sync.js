@@ -30,6 +30,7 @@ const ENV_FLAG = 'BRAIN_ARTIFACT_SYNC';
 const SUFFIX = '-artifacts';
 const AGENT_TIMEOUT_MS = 30 * 60 * 1000;
 const STALE_START_MS = 60 * 1000;
+const HANDOFF_POLL_MS = 1000;
 const RENDER_TIMEOUT_MS = 10 * 60 * 1000;
 const AGY_SYNC_SETTINGS = JSON.stringify({
   permissions: {
@@ -169,6 +170,20 @@ function alive(pid) {
 // One sync per code branch. The lock holds "starting:<token>" while the hook reserves it, then the sync's pid. A lock
 // is never taken over automatically: a stale one (its pid gone, or a reservation older than a minute) is reported,
 // and the next sync starts once someone removes it. Exclusive by construction; nothing races a takeover.
+function lockStatus(file) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    // A reader may see an empty file between exclusive creation and the first write.
+    const stale = !raw || raw.startsWith('starting:')
+      ? Date.now() - fs.statSync(file).mtimeMs >= STALE_START_MS
+      : !/^[1-9]\d*$/.test(raw) || !alive(Number(raw));
+    return { raw, stale };
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
 function acquireLock(file, token) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   try {
@@ -176,13 +191,7 @@ function acquireLock(file, token) {
     return { ok: true };
   } catch (err) {
     if (err.code !== 'EEXIST') throw err;
-    let raw = '';
-    let stale = false;
-    try {
-      raw = fs.readFileSync(file, 'utf8');
-      stale = raw.startsWith('starting:') ? Date.now() - fs.statSync(file).mtimeMs >= STALE_START_MS : !alive(Number(raw));
-    } catch { /* unreadable: treat as held */ }
-    return { ok: false, stale, file };
+    return { ok: false, stale: lockStatus(file)?.stale ?? false, file };
   }
 }
 
@@ -244,8 +253,18 @@ function baselineFor(root, state, head) {
   return latest || tryGit(['merge-base', head, `refs/remotes/origin/${main}`], root) || tryGit(['merge-base', head, main], root);
 }
 
+function pushedHead(root, branch) {
+  return tryGit(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`], root);
+}
+
+function attemptedTip(state, head) {
+  if (state.synced === head || state.attempted === head) {
+    return `${head.slice(0, 7)} already synced or attempted${state.error ? `; last error: ${state.error}` : ''}`;
+  }
+}
+
 // What `hook` would do now, and with what. Never writes anything; `hook` repeats it under the lock.
-function plan(cwd, env = process.env) {
+function plan(cwd, env = process.env, expected = {}) {
   if (env[ENV_FLAG]) return { skip: 'this is the sync agent' };
   const root = tryGit(['rev-parse', '--show-toplevel'], cwd);
   if (!root) return { skip: 'not a git repository' };
@@ -254,51 +273,91 @@ function plan(cwd, env = process.env) {
   const main = defaultBranch(root);
   if (branch === main || branch === 'main' || branch.endsWith(SUFFIX)) return { skip: `branch ${branch} is not a code branch` };
   // Only published code is synced: the remote-tracking tip, never local commits that are not pushed yet.
-  const head = tryGit(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}^{commit}`], root);
+  const head = pushedHead(root, branch);
+  if ((expected.branch && expected.branch !== branch) || (expected.head && expected.head !== head)) return { skip: 'the checkout moved since PR creation' };
   if (!head) return { skip: `${branch} is not on origin yet` };
   const config = configAt(root, head);
   if (!config || !config.artifacts.length) return { skip: `no artifacts in ${CONFIG} at ${head.slice(0, 7)}` };
   if (!config.sync) return { skip: `no artifact-sync model in ${CONFIG}` };
   const dir = stateDir(root);
   const state = readState(dir, branch);
-  if (state.synced === head || state.attempted === head) return { skip: `${head.slice(0, 7)} already synced or attempted${state.error ? `; last error: ${state.error}` : ''}` };
+  const attempted = attemptedTip(state, head);
+  if (attempted) return { skip: attempted };
   const base = baselineFor(root, state, head);
   if (!base) return { skip: `no base to compare ${branch} with` };
   const due = dueEntries(config.artifacts, changedFiles([base, head], root));
   return { root, branch, base, head, dir, due, config };
 }
 
-function hook(cwd, env = process.env, launch = spawn, expected = {}) {
-  const first = plan(cwd, env);
-  if (first.skip) return first.skip;
-  if ((expected.branch && expected.branch !== first.branch) || (expected.head && expected.head !== first.head)) return 'the checkout moved since PR creation';
+function staleLockMessage(lock) {
+  return `a stale lock from a sync that no longer runs blocks this branch; remove ${lock} to resume`;
+}
+
+function tryHook(cwd, env, launch, expected) {
+  const first = plan(cwd, env, expected);
+  if (first.skip) return { message: first.skip };
   const lock = path.join(first.dir, `${safeName(first.branch)}.lock`);
   const token = crypto.randomBytes(8).toString('hex');
   const got = acquireLock(lock, token);
-  if (!got.ok) return got.stale ? `a stale lock from a sync that no longer runs blocks this branch; remove ${lock} to resume` : 'a sync is already running for this branch';
+  if (!got.ok) return got.stale ? { message: staleLockMessage(lock) }
+    : { message: 'a sync is already running for this branch', pending: { ...first, lock } };
   const reserved = `starting:${token}`;
   let handedOff = false;
   try {
     // Plan again under the lock: a sync that just finished may have moved the state.
     const p = plan(cwd, env);
-    if (p.skip) return p.skip;
-    if (p.branch !== first.branch || p.head !== first.head) return 'the checkout moved during hook planning';
+    if (p.skip) return { message: p.skip };
+    if (p.branch !== first.branch || p.head !== first.head) return { message: 'the checkout moved during hook planning' };
     if (!p.due.length) {
       const state = readState(p.dir, p.branch);
       writeState(p.dir, p.branch, { synced: p.head, ...(settled(p.root, state, p.head) ? { baseline: p.head } : {}) });
-      return 'no artifact is due';
+      return { message: 'no artifact is due' };
     }
-    writeState(p.dir, p.branch, { attempted: p.head });
-    const log = fs.openSync(path.join(p.dir, `${safeName(p.branch)}.log`), 'a');
-    const child = launch(process.execPath, [__filename, 'run', '--root', p.root, '--branch', p.branch, '--base', p.base, '--head', p.head, '--token', token],
-      { cwd: p.root, detached: true, stdio: ['ignore', log, log], env: { ...env, [ENV_FLAG]: '1' } });
-    child.unref();
-    fs.closeSync(log);
-    handedOff = true;
-    return `started the artifact sync for ${p.due.map(d => d.path).join(', ')}`;
+    writeState(p.dir, p.branch, { attempted: p.head, error: null });
+    try {
+      const log = fs.openSync(path.join(p.dir, `${safeName(p.branch)}.log`), 'a');
+      try {
+        const child = launch(process.execPath, [__filename, 'run', '--root', p.root, '--branch', p.branch, '--base', p.base, '--head', p.head, '--token', token],
+          { cwd: p.root, detached: true, stdio: ['ignore', log, log], env: { ...env, [ENV_FLAG]: '1' } });
+        child.once('error', () => {}); // Spawn failures emit asynchronously even when there is no child pid.
+        if (!child.pid) throw new Error('could not start the artifact sync process');
+        handedOff = true;
+        child.unref();
+      } finally { fs.closeSync(log); }
+    } catch (err) {
+      if (!handedOff) writeState(p.dir, p.branch, { error: `${new Date().toISOString()} ${p.head.slice(0, 7)}: ${err.message}` });
+      throw err;
+    }
+    return { message: `started the artifact sync for ${p.due.map(d => d.path).join(', ')}` };
   } finally {
     if (!handedOff) releaseLock(lock, reserved);
   }
+}
+
+function hook(cwd, env = process.env, launch = spawn, expected = {}) {
+  return tryHook(cwd, env, launch, expected).message;
+}
+
+// Only the scoped PR-create helper (already detached by the gh shim) waits. Native Stop hooks never wait. A retry
+// belongs to the original branch and pushed head, not to whatever is current after release. Duplicate helpers all
+// go through the same lock and attempted-head check, so at most one can schedule that tip.
+async function scopedHook(cwd, env, expected) {
+  let result = tryHook(cwd, env, spawn, expected);
+  while (result.pending) {
+    const { root, branch, head, dir, lock } = result.pending;
+    console.error(`artifact-sync: waiting for the active sync before trying ${head.slice(0, 7)}`);
+    for (;;) {
+      await new Promise(resolve => setTimeout(resolve, HANDOFF_POLL_MS));
+      if (tryGit(['branch', '--show-current'], root) !== branch || pushedHead(root, branch) !== head) return 'the checkout moved since PR creation';
+      const attempted = attemptedTip(readState(dir, branch), head);
+      if (attempted) return attempted;
+      const held = lockStatus(lock);
+      if (held?.stale) return staleLockMessage(lock);
+      if (!held) break;
+    }
+    result = tryHook(cwd, env, spawn, expected);
+  }
+  return result.message;
 }
 
 function prompt({ branch, base, head, due, harness = 'claude' }) {
@@ -655,7 +714,10 @@ async function main(argv) {
     try {
       let cwd = option(args, '--cwd');
       if (!cwd) { try { cwd = JSON.parse(await readStdin() || '{}').cwd; } catch { /* no payload */ } }
-      console.error(`artifact-sync: ${hook(cwd || process.cwd(), process.env, spawn, { branch: option(args, '--expect-branch'), head: option(args, '--expect-head') })}`);
+      cwd ||= process.cwd();
+      const expected = { branch: option(args, '--expect-branch'), head: option(args, '--expect-head') };
+      const message = expected.branch && expected.head ? await scopedHook(cwd, process.env, expected) : hook(cwd, process.env, spawn, expected);
+      console.error(`artifact-sync: ${message}`);
     } catch (err) { console.error(`artifact-sync: ${err.message}`); }
     if (jsonOut) process.stdout.write('{}\n');
     return 0;
@@ -670,12 +732,8 @@ async function main(argv) {
     const p = plan(option(args, '--cwd') || process.cwd());
     if (!p.skip) {
       const lock = path.join(p.dir, `${safeName(p.branch)}.lock`);
-      let held = null;
-      try { held = fs.readFileSync(lock, 'utf8'); } catch { /* free */ }
-      if (held !== null) {
-        const stale = held.startsWith('starting:') ? Date.now() - fs.statSync(lock).mtimeMs >= STALE_START_MS : !alive(Number(held));
-        console.log(stale ? `blocked by a stale lock: remove ${lock} to resume` : `a sync is running (${held})`);
-      }
+      const held = lockStatus(lock);
+      if (held) console.log(held.stale ? `blocked by a stale lock: remove ${lock} to resume` : `a sync is running (${held.raw})`);
     }
     console.log(p.skip ? `nothing to do: ${p.skip}` : p.due.length ? p.due.map(d => `${d.path}  <-  ${d.changed.join(', ')}`).join('\n') : 'no artifact is due');
     return 0;

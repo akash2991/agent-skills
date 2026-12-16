@@ -5,7 +5,7 @@ Every version of the brain a project can install, newest first. The version is `
 ## 1.2.0 - 2026-12-14
 
 ### Added
-- FAC-69 — Documentation W12: check a mapped document or rendering against the reader's checkout with `artifact-sync.js context --path`, and schedule the existing background sync after supported local code PR creation rather than waiting for agent finish.
+- FAC-69 — Documentation W12: check a mapped document or rendering against the reader's checkout with `artifact-sync.js context --path`, and schedule the existing background sync after supported local code PR creation rather than waiting for agent finish. A newer PR handoff can wait in the background for an older sync on its branch, without delaying `gh` or agent-finish hooks.
 
 ## 1.1.1 - 2026-12-14
 
