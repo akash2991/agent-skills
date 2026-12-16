@@ -5,7 +5,7 @@ const path = require('path');
 const { pullInstall, installStatus } = require('./lib/pull-install');
 const { RUNTIME_PATH, planLangfuseSettings, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
 const { GUARD_PATH, checkGuardSettings, planGuardSettings, installGuard } = require('./lib/guard-install');
-const { atomicJSON, assertInitialSettings } = require('./lib/native-settings');
+const { assertInitialSettings } = require('./lib/native-settings');
 const { isWithin } = require('./lib/install-paths');
 
 const SOURCE_ROOT = path.resolve(__dirname, '..');
@@ -136,7 +136,7 @@ function onboard(opts) {
   const plan = telemetry.planTelemetry(target, { dir, only: opts.harness, registry });
   telemetry.preflightOnboardRuntime(target, dir, plan, registry);
   if (definition) {
-    atomicJSON(definition.file, registry);
+    telemetry.applyHarnessDefinition(definition, plan);
     console.log(`defined ${opts.harness} from ${opts.like}'s hook format in ${path.join(telemetry.SOURCE_PATH, 'harnesses.json')}; commit that file in the brain`);
   }
   telemetry.applyTelemetry(plan);
@@ -200,7 +200,7 @@ if (parsed.command === 'onboard') {
     process.exit(onboard(parsed));
   } catch (err) {
     console.error(err.message);
-    process.exit(2);
+    process.exit(err.code === 'NATIVE_SETTINGS_CONFLICT' ? 1 : 2);
   }
 }
 
@@ -221,8 +221,9 @@ try {
       for (const write of telemetryWrites) projected.set(write.file, write);
       const tracing = parsed.langfuse ? planLangfuseSettings(target, tracingOptions, projected) : null;
       if (!parsed.dryRun) {
-        if (tracing) preflightLangfuse(target, undefined, tracingOptions, tracing);
-        assertInitialSettings([...artifacts, ...guard, ...telemetryWrites, ...(tracing ? [tracing.marker, ...tracing.writes] : [])]);
+        const priorWrites = [...artifacts, ...guard, ...telemetryWrites];
+        if (tracing) preflightLangfuse(target, undefined, tracingOptions, tracing, priorWrites);
+        else assertInitialSettings(priorWrites);
       }
       return { guard, telemetryPlan, tracing };
     },

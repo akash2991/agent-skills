@@ -124,7 +124,7 @@ test('failed dependency installation changes no native registration and hides th
 
 test('dry run describes project and explicit user bootstrap without invoking CLIs/writing', t => {
   const f = fixture(t);
-  const result = spawnSync(process.execPath, [path.join(__dirname, 'agent-brain.js'), 'pull', '--target', f.target, '--langfuse', '--worktree-bootstrap', '--dry-run'], { encoding: 'utf8', env: { ...process.env, PATH: '' } });
+  const result = cli(f, ['--langfuse', '--worktree-bootstrap', '--dry-run']);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /metadata-only/); assert.match(result.stdout, /Pi user bootstrap/);
   assert.deepEqual(fs.readdirSync(f.target), []);

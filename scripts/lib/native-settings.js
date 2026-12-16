@@ -73,9 +73,11 @@ function readProjectedSettings(projected, file, missingValue, parse) {
   return projected?.has(file) ? projected.get(file) : readSettingsSnapshot(file, missingValue, parse);
 }
 
-function assertSettingsUnchanged(file, expected) {
-  if (fingerprint(readSettingsBytes(file)) === expected) return;
-  const error = new Error(`${file}: native settings changed since planning; retry without overwriting the current file`);
+function assertSettingsUnchanged(file, expected, readBytes = readSettingsBytes) {
+  let cause;
+  try { if (fingerprint(readBytes(file)) === expected) return; }
+  catch (error) { cause = error; }
+  const error = new Error(`${file}: native settings changed since planning or could not be verified; retry without overwriting the current file`, { cause });
   error.code = 'NATIVE_SETTINGS_CONFLICT';
   throw error;
 }
@@ -93,9 +95,9 @@ function applySettingsWrite({ file, value, expected }, options) {
   atomicJSON(file, value, { ...options, expected });
 }
 
-function atomicJSON(file, value, { newMode, expected } = {}) {
+function atomicJSON(file, value, { newMode, expected, readBytes, beforeReplace } = {}) {
   const bytes = settingsBytes(file, value);
-  if (expected !== undefined) assertSettingsUnchanged(file, expected);
+  if (expected !== undefined) assertSettingsUnchanged(file, expected, readBytes);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let mode = null;
   try {
@@ -110,7 +112,8 @@ function atomicJSON(file, value, { newMode, expected } = {}) {
   try {
     if (exactMode !== undefined) fs.chmodSync(temp, exactMode);
     // Check after staging too. Portable rename is atomic replacement, not compare-and-swap.
-    if (expected !== undefined) assertSettingsUnchanged(file, expected);
+    beforeReplace?.();
+    if (expected !== undefined) assertSettingsUnchanged(file, expected, readBytes);
     fs.renameSync(temp, file);
   } catch (error) {
     fs.unlinkSync(temp);

@@ -20,7 +20,8 @@ const { createPiWriter, writeJob } = require('../runtime/telemetry/pi-writer.cjs
 const { readSettings, atomicJSON, readSettingsSnapshot, planSettingsWrite, applySettingsWrite } = require('./lib/native-settings');
 const { planGuardSettings } = require('./lib/guard-install');
 const { planArtifactSyncSettings } = require('./lib/artifact-sync-settings');
-const { RUNTIME_PATH, planLangfuseSettings } = require('./lib/langfuse');
+const { RUNTIME_PATH, LEGACY_CLAUDE_PLUGIN, LEGACY_PI_PACKAGE, planLangfuseSettings } = require('./lib/langfuse');
+const { dependencyCacheDir } = require('../runtime/langfuse/dependencies.cjs');
 const inlineFixture = { createWriter: () => ({ enqueue: writeJob, close: () => {} }) };
 const install = require('./lib/telemetry-install');
 
@@ -2236,7 +2237,7 @@ test('optional tracing settings are also bounded in dry-run and before a real pu
   for (const args of [['pull', '--langfuse', '--dry-run'], ['pull', '--langfuse']]) assertSettingsOverflow(target, args, env);
 });
 
-test('a mid-pull tracing refusal and unrelated edits survive version checks or cache preparation', () => {
+test('protected tracing rechecks every input after version checks and cache preparation', () => {
   const stub = path.join(tmpDir('tracing-settings-drift-stub'), 'preload.cjs');
   fs.writeFileSync(stub, `const fs = require('node:fs');
 const path = require('node:path');
@@ -2252,31 +2253,65 @@ cp.spawnSync = (command, args, options) => {
       fs.writeFileSync(file, data);
     }
   }
+  if (cache) {
+    const sdk = path.join(options.cwd, 'node_modules/@langfuse/otel/package.json');
+    fs.mkdirSync(path.dirname(sdk), { recursive: true });
+    fs.writeFileSync(sdk, '{}');
+  }
   return { status: 0, stdout: command === 'pi' ? '1.10.0' : '2.1.304' };
 };\n`);
   const enabled = { schema: 1, enabled: true, captureMode: 'metadata-only', runtime: RUNTIME_PATH };
-  const no = prettySettings({ ...enabled, enabled: false });
   for (const phase of ['version', 'cache']) {
-    for (const change of ['marker', 'native']) {
+    for (const change of ['marker', 'native', 'local', 'user-pi', 'user-claude', 'noop-pi', 'noop-claude']) {
       const target = projectFixture(), home = tmpDir('tracing-settings-drift-home');
+      const agentDir = path.join(home, '.pi'), claudeDir = path.join(home, '.claude');
       const marker = path.join(target, '.agent-brain/tracing.json');
-      const file = path.join(target, '.pi/settings.json');
-      // For the cache case the existing marker is already normalized: no marker write is planned.
-      if (phase === 'cache') writeJson(marker, enabled);
-      const bytes = change === 'marker' ? no : prettySettings({ fixture: 'a concurrent unrelated edit' });
-      const editedFile = change === 'marker' ? marker : file;
+      const pi = path.join(target, '.pi/settings.json'), claude = path.join(target, '.claude/settings.json');
+      const userPi = path.join(agentDir, 'settings.json'), userClaude = path.join(claudeDir, 'settings.json');
+      const local = path.join(target, '.claude/settings.local.json');
       const env = {
-        HOME: home, PI_CODING_AGENT_DIR: path.join(home, '.pi'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-        NODE_OPTIONS: `--require=${stub}`, FIXTURE_PHASE: phase, FIXTURE_EDITS: JSON.stringify({ [editedFile]: bytes }),
+        HOME: home, PI_CODING_AGENT_DIR: agentDir, CLAUDE_CONFIG_DIR: claudeDir,
+        NODE_OPTIONS: `--require=${stub}`, FIXTURE_PHASE: '', FIXTURE_EDITS: '{}',
       };
-      const out = cli(ROOT, ['pull', '--langfuse', '--target', target], env);
+      const run = extra => cli(ROOT, ['pull', '--langfuse', '--target', target], { ...env, ...extra });
+      if (change.startsWith('noop')) {
+        const first = run();
+        assert.equal(first.status, 0, first.stderr);
+        assert.match(first.stdout, /Brain tracing:.*metadata-only/);
+        assert.deepEqual(planLangfuseSettings(target, { home, agentDir, claudeDir }).writes, []);
+        const ready = path.join(dependencyCacheDir({ home }), 'brain-ready.json');
+        const snapshot = () => [pi, claude, marker, ready].map(file => [fs.statSync(file).mtimeMs, fs.readFileSync(file, 'utf8')]);
+        const before = snapshot();
+        const repeat = run();
+        assert.equal(repeat.status, 0, repeat.stderr);
+        assert.deepEqual(snapshot(), before, 'stable native settings, marker and cached readiness are not rewritten');
+        fs.unlinkSync(ready);
+      } else if (phase === 'cache') {
+        writeJson(marker, enabled); // No marker write is planned for the existing normalized value.
+      }
+      writeJson(userPi, { theme: 'fixture' });
+      writeJson(userClaude, { enabledPlugins: {} });
+      assert.equal(fs.existsSync(local), false);
+      const unrelated = file => ({ ...readSettings(file), fixture: 'a concurrent unrelated edit' });
+      const [editedFile, value] = {
+        marker: [marker, { ...enabled, enabled: false }],
+        native: [pi, unrelated(pi)],
+        local: [local, { enabledPlugins: { [LEGACY_CLAUDE_PLUGIN]: true } }],
+        'user-pi': [userPi, { theme: 'fixture', packages: [LEGACY_PI_PACKAGE] }],
+        'user-claude': [userClaude, { enabledPlugins: { [`${LEGACY_CLAUDE_PLUGIN}-fixture`]: true } }],
+        'noop-pi': [pi, unrelated(pi)],
+        'noop-claude': [claude, unrelated(claude)],
+      }[change];
+      const bytes = prettySettings(value);
+      const initialState = fs.existsSync(path.join(target, '.agent-brain/install-state.json'));
+      const out = run({ FIXTURE_PHASE: phase, FIXTURE_EDITS: JSON.stringify({ [editedFile]: bytes }) });
       assert.equal(out.status, 1, `${phase} / ${change}: ${out.stderr}`);
       assert.match(out.stderr, /native settings changed since planning/);
+      assert.ok(out.stderr.includes(editedFile));
       assert.equal(fs.readFileSync(editedFile, 'utf8'), bytes);
       assert.doesNotMatch(out.stdout, /Brain tracing:|Legacy project exporters are disabled/);
-      if (phase === 'version') assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), false);
-      else assert.ok(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), 'base steps ran before the cache');
-      if (change === 'native' && phase === 'cache') assert.deepEqual(readJson(marker), enabled);
+      assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), initialState || phase === 'cache');
+      if (change !== 'marker' && phase === 'cache') assert.deepEqual(readJson(marker), enabled);
     }
   }
 });
@@ -3190,6 +3225,92 @@ test('onboard preflights every selected file before writing settings or a staged
   assert.match(definition.stderr, /hooks must be an object/);
   assert.equal(fs.readFileSync(registry, 'utf8'), initial);
   assert.deepEqual(readJson(invalid), { hooks: [] });
+});
+
+test('--like binds the registry to its read bytes and checks settings before reserving the name', () => {
+  const home = tmpDir('onboard-registry-drift-home');
+  const stub = path.join(tmpDir('onboard-registry-drift-stub'), 'preload.cjs');
+  fs.writeFileSync(stub, `const fs = require('node:fs');
+const path = require('node:path');
+const { BRAIN, REGISTRY, SETTINGS, EDITED, PHASE } = process.env;
+const telemetry = require(path.join(BRAIN, 'scripts/lib/telemetry-install.js'));
+telemetry.probe = () => ({ consentRequired: true, reason: 'inert fixture; no execution' });
+const editSettings = () => {
+  fs.mkdirSync(path.dirname(SETTINGS), { recursive: true });
+  fs.writeFileSync(SETTINGS, EDITED);
+};
+if (PHASE === 'registry') {
+  const { openSync, closeSync } = fs;
+  let fd;
+  fs.openSync = (file, ...args) => {
+    const opened = openSync(file, ...args);
+    if (file === REGISTRY && fd === undefined) fd = opened;
+    return opened;
+  };
+  fs.closeSync = closed => {
+    closeSync(closed);
+    if (closed !== fd) return;
+    fd = -1;
+    fs.writeFileSync(REGISTRY, EDITED); // Immediately after planning's verified descriptor read.
+  };
+} else if (PHASE === 'preflight' || PHASE === 'noop') {
+  const preflight = telemetry.preflightOnboardRuntime;
+  telemetry.preflightOnboardRuntime = (...args) => { preflight(...args); editSettings(); };
+} else if (PHASE === 'staging') {
+  const write = fs.writeFileSync;
+  fs.writeFileSync = (file, ...args) => {
+    write(file, ...args);
+    if (typeof file === 'string' && file.startsWith(REGISTRY + '.') && file.endsWith('.tmp')) editSettings();
+  };
+} else if (PHASE === 'between-files') {
+  const rename = fs.renameSync;
+  fs.renameSync = (file, dest) => { rename(file, dest); if (dest === REGISTRY) editSettings(); };
+}\n`);
+  for (const phase of ['registry', 'preflight', 'staging', 'between-files', 'noop']) {
+    const brain = brainFixture(), registry = path.join(brain, 'runtime/telemetry/harnesses.json');
+    const config = '.newcli/hooks.json', settings = path.join(brain, config);
+    const onboard = ['onboard', 'newcli', '--target', brain];
+    const define = [...onboard, '--like', 'codex', '--config', config];
+    const initial = fs.readFileSync(registry, 'utf8');
+    const changedRegistry = JSON.parse(initial);
+    changedRegistry.harnesses.pi.label = 'Another maintainer’s Pi label';
+    const edited = phase === 'registry' ? JSON.stringify(changedRegistry) : '{"description":"keep concurrent edit"}\n';
+    if (phase === 'noop') {
+      const { registry } = install.planHarnessDefinition(brain, 'newcli', { like: 'codex', config });
+      const plan = () => install.planTelemetry(brain, { registry, only: 'newcli', dir: install.SOURCE_PATH });
+      install.applyTelemetry(plan());
+      assert.equal(plan()[0].changed, false, 'the configured hooks would not need rewriting');
+    }
+    const env = {
+      HOME: home, PI_CODING_AGENT_DIR: path.join(home, '.pi'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+      NODE_OPTIONS: `--require=${stub}`, BRAIN: brain, REGISTRY: registry, SETTINGS: settings, EDITED: edited, PHASE: phase,
+    };
+    const result = cli(brain, define, env);
+    assert.equal(result.status, 1, `${phase}: ${result.stderr}`);
+    assert.match(result.stderr, /native settings changed since planning/);
+    assert.ok(result.stderr.includes(phase === 'registry' ? registry : settings));
+    if (phase === 'registry') {
+      assert.equal(fs.readFileSync(registry, 'utf8'), edited);
+      assert.equal(fs.existsSync(settings), false);
+    } else {
+      assert.equal(fs.readFileSync(settings, 'utf8'), edited);
+    }
+    const reserved = phase === 'between-files';
+    assert.equal(Object.hasOwn(readJson(registry).harnesses, 'newcli'), reserved, phase);
+    if (!reserved && phase !== 'registry') assert.equal(fs.readFileSync(registry, 'utf8'), initial);
+    assert.equal(fs.readdirSync(path.dirname(registry)).some(file => file.endsWith('.tmp')), false);
+
+    const retry = cli(brain, reserved ? onboard : define, { ...env, PHASE: '' });
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.ok(Object.hasOwn(readJson(registry).harnesses, 'newcli'));
+    if (phase === 'registry') assert.equal(readJson(registry).harnesses.pi.label, changedRegistry.harnesses.pi.label);
+    else assert.equal(readJson(settings).description, 'keep concurrent edit');
+    const stable = treeSnapshot(brain);
+    const repeat = cli(brain, onboard, { ...env, PHASE: '' });
+    assert.equal(repeat.status, 0, repeat.stderr);
+    assert.match(repeat.stdout, /already registered/);
+    assert.deepEqual(treeSnapshot(brain), stable);
+  }
 });
 
 test('reserved and managed paths are rejected in authored and hand-edited definitions before any writes', () => {

@@ -1145,7 +1145,7 @@
       "summary": "Pi and Claude sessions in an opted-in project become Langfuse observations: bounded local state, then a flushed outbox.",
       "steps": [
         [
-          "Recheck the project tracing marker before and after dependency preparation and before applying planned settings; report a conflict instead of overwriting a new refusal",
+          "Recheck the tracing marker and project, local, and user settings (including absent files and inputs with no planned write) after version checks and cache preparation; account for preceding installer stages and stop on drift",
           "det",
           "scripts/lib/langfuse.js",
           ""
@@ -1380,6 +1380,12 @@
           "Preflight settings and installed runtime pins before onboarding writes; compare linked-worktree Codex's main declaration read-only; skip disabled or unconsented unverified probes",
           "det",
           "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Before defining a new harness, recheck the settings predecessors and the exact source-registry bytes read; refuse a concurrent edit instead of reserving the name or overwriting the registry",
+          "det",
+          "scripts/lib/telemetry-install.js",
           ""
         ],
         [
