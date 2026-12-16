@@ -725,6 +725,18 @@
       ]
     },
     {
+      "id": "health-check",
+      "name": "Review codebase health",
+      "area": "Reviews and audits",
+      "summary": "Scout returns a bounded local report, not fixes or a PR verdict.",
+      "steps": [
+        ["Select scope and approve any recurring run and budget", "human"],
+        ["Inspect contracts, tests, workflow decisions, performance evidence and bug paths", "judgment"],
+        ["Rank supported recommendations and distinguish keep decisions from unknowns", "judgment"],
+        ["Decide which findings warrant changes", "human"]
+      ]
+    },
+    {
       "id": "perf-audit",
       "name": "Audit web performance",
       "area": "Reviews and audits",
