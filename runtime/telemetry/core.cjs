@@ -27,7 +27,7 @@ const PI_INPUT_SOURCES = new Set(['interactive', 'extension', 'rpc']);
 // (including substitutions and redirections/heredocs) discards classification rather than searching its contents.
 function shellCommands(command) {
   const commands = [];
-  let args = [], value = '', quote = '', started = false, dynamic = false, split = false;
+  let args = [], value = '', quote = '', started = false, dynamic = false, split = false, compound = false;
   const word = () => {
     if (started) args.push({ value, dynamic, split });
     value = ''; started = false; dynamic = false; split = false;
@@ -39,35 +39,37 @@ function shellCommands(command) {
     if (quote === "'") {
       if (c === quote) quote = ''; else value += c;
     } else if (c === '\\' && (!quote || ['$', '`', '"', '\\', '\n'].includes(next))) {
-      if (next === undefined) return [];
+      if (next === undefined) return null;
       i += 1;
       if (next !== '\n') { value += next; started = true; }
     } else if (c === quote) quote = '';
     else if (!quote && (c === '"' || c === "'")) { quote = c; started = true; }
     else if (c === '$') {
-      if (['(', '"', "'", '['].includes(next)) return [];
+      if (['(', '"', "'", '['].includes(next)) return null;
       if (next === '{') {
         const variable = /^\{[A-Za-z_]\w*\}/.exec(command.slice(i + 1));
-        if (!variable) return [];
+        if (!variable) return null;
         value += variable[0];
         i += variable[0].length;
       }
       value += '$'; started = true; dynamic = true; split ||= !quote;
-    } else if (c === '`' || (!quote && '<>(){}'.includes(c))) return [];
+    } else if (c === '`' || (!quote && '<>(){}'.includes(c))) return null;
     else if (!quote && c === '#' && !started) {
       end();
       i = command.indexOf('\n', i);
       if (i === -1) break;
-    } else if (!quote && ';|&\n'.includes(c)) end();
-    else if (!quote && (c === ' ' || c === '\t')) word();
+    } else if (!quote && ';|&\n'.includes(c)) {
+      if (c !== '\n') compound = true;
+      end();
+    } else if (!quote && (c === ' ' || c === '\t')) word();
     else {
       value += c; started = true;
       if (!quote && '*?[~!'.includes(c)) { dynamic = true; split = true; }
     }
   }
-  if (quote) return [];
+  if (quote) return null;
   end();
-  return commands;
+  return { commands, direct: !compound && commands.length === 1 };
 }
 
 const act = body => new RegExp(`^(?:${body})(?: |$)`);
@@ -144,9 +146,11 @@ const text = (value, pattern) => (typeof value === 'string' && pattern.test(valu
 
 function classify(command) {
   if (typeof command !== 'string' || !command) return {};
+  const shell = shellCommands(command);
+  if (!shell) return {};
   const acts = new Set();
   const targets = new Set();
-  for (const words of shellCommands(command)) {
+  for (const words of shell.commands) {
     let start = 0;
     while (start < words.length && ((!words[start].dynamic && WRAPPERS.has(words[start].value)) || /^[A-Za-z_]\w*=/.test(words[start].value))) start += 1;
     const argv = words.slice(start);
@@ -164,7 +168,9 @@ function classify(command) {
       kind = 'spawn'; target = paneOption(rest, TRACE_OPTIONS, 0, false);
     }
     if (kind) acts.add(kind);
-    if (target) targets.add(target);
+    // A whole-tool result cannot establish execution or success for a segment of a list, pipeline,
+    // background job, or wrapper. Keep static act kinds, but no lineage destination in those cases.
+    if (target && shell.direct && start === 0) targets.add(target);
   }
   const ordered = [...ACTS.map(([kind]) => kind), 'spawn', 'dispatch'].filter(kind => acts.has(kind));
   return {

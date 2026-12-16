@@ -8,14 +8,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-function readSettings(file, missingValue = {}) {
+function readSettings(file, missingValue = {}, parse = bytes => JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))) {
   try {
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe native settings');
     let value;
-    try { value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
+    try { value = parse(fs.readFileSync(file)); }
     catch { throw new Error('Native settings must contain valid JSON (contents omitted)'); }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Native settings must be an object');
+    if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.isRawJSON(value)) throw new Error('Native settings must be an object');
     return value;
   } catch (error) {
     if (error.code === 'ENOENT') return missingValue;
@@ -56,13 +56,14 @@ function mergeOwnedHookGroups(groups, isOwned, replacement) {
   const next = [];
   let pending = replacement;
   for (const group of groups) {
-    const kept = group.hooks.filter(hook => !isOwned(hook));
-    if (kept.length === group.hooks.length) { next.push(group); continue; }
+    const entries = group.hooks ?? []; // Codex defaults an omitted hooks field to an empty array.
+    const kept = entries.filter(hook => !isOwned(hook));
+    if (kept.length === entries.length) { next.push(group); continue; }
     if (pending) {
       const { hooks: _, ...options } = group;
       const { hooks: [handler], ...wanted } = pending;
       if (Object.keys(options).length === Object.keys(wanted).length && Object.keys(options).every(key => options[key] === wanted[key] && Object.hasOwn(wanted, key))) {
-        next.push({ ...group, hooks: mergeOwnedEntries(group.hooks, isOwned, handler) });
+        next.push({ ...group, hooks: mergeOwnedEntries(entries, isOwned, handler) });
         pending = undefined;
         continue;
       }

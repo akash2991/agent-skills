@@ -32,6 +32,11 @@ const RESERVED_ROOT_FILES = new Set(['agents.md', 'soul.md', 'package.json', 'pa
 const SHARED_SETTINGS_FILES = new Set(['.claude/settings.json', '.pi/settings.json', '.agents/hooks.json']);
 const RESERVED_DIR = /^(?:\.agent-brain|\.git|\.hg|\.svn|node_modules|\.claude-plugin)$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const usesCodexSchema = (name, entry) => name === 'codex' || entry.hookSchema === 'codex-0.172.0';
+const CODEX_HOOK_EVENTS = new Set(['PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PermissionRequest', 'PostToolUse',
+  'PreCompact', 'PostCompact', 'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'SubagentStart', 'SubagentStop', 'Stop', 'Interrupt']);
+const U64_MAX = (1n << 64n) - 1n;
+const I64_MAX = (1n << 63n) - 1n;
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
 function validateConfigPath(config, label) {
@@ -151,19 +156,76 @@ function ownsHook(hook, name, entry, target) {
   return false;
 }
 
+const isObject = value => value && typeof value === 'object' && !Array.isArray(value) && !JSON.isRawJSON(value);
+const optionalString = value => value == null || typeof value === 'string';
+const numberSource = value => JSON.isRawJSON(value) ? value.rawJSON : typeof value === 'number' ? JSON.stringify(value) : undefined;
+const unsigned = source => typeof source === 'string' && /^[0-9]+$/.test(source);
+const optionalU64 = value => {
+  if (value == null) return true;
+  const source = numberSource(value);
+  return unsigned(source) && BigInt(source) <= U64_MAX;
+};
+
+// Preserve JSON numeric spelling through an unrelated settings merge. Serde distinguishes integer
+// `5` from float `5.0`, and JavaScript numbers alone would round some valid native u64/i64 fields.
+function parseCodexHookSettings(bytes) {
+  const input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  return JSON.parse(input, (_key, value, context) => typeof value === 'number' && context.source !== JSON.stringify(value)
+    ? JSON.rawJSON(context.source) : value);
+}
+
+// Matches the representable-in-TOML check on the pinned Codex MCP hook input (including nested values).
+function codexMcpValue(value) {
+  if (isObject(value)) return Object.values(value).every(codexMcpValue);
+  if (Array.isArray(value)) return value.every(codexMcpValue);
+  if (typeof value === 'string' || typeof value === 'boolean') return true;
+  const source = numberSource(value);
+  if (source === undefined || !Number.isFinite(Number(source))) return false;
+  return !unsigned(source) || BigInt(source) <= I64_MAX || BigInt(source) > U64_MAX;
+}
+
+// Codex 0.172.0 protocol/src/hooks.rs, HookHandlerConfig. Preserve foreign variants and extra
+// fields accepted by Serde. Runtime support/trust of a parsed handler is Codex's decision.
+function validCodexHandler(hook) {
+  if (!isObject(hook)) return false;
+  if (hook.type === 'prompt' || hook.type === 'agent') return true;
+  if (!optionalU64(hook.timeout) || !optionalString(hook.statusMessage)) return false;
+  if (hook.type === 'command') return typeof hook.command === 'string' &&
+    optionalString(hook.commandWindows) && optionalString(hook.command_windows) &&
+    !(Object.hasOwn(hook, 'commandWindows') && Object.hasOwn(hook, 'command_windows')) &&
+    (hook.async === undefined || typeof hook.async === 'boolean') && optionalU64(hook.additionalContextLimit);
+  if (hook.type === 'mcp_tool') return typeof hook.server === 'string' && typeof hook.tool === 'string' &&
+    (hook.input === undefined || (isObject(hook.input) && codexMcpValue(hook.input)));
+  return false;
+}
+
 function assertObject(value, what) {
-  if (value !== undefined && (!value || typeof value !== 'object' || Array.isArray(value))) throw new Error(`${what} must be an object`);
+  if (value !== undefined && !isObject(value)) throw new Error(`${what} must be an object`);
 }
 
 function mergeClaudeHooks(settings, name, entry, dir, target) {
+  const codex = usesCodexSchema(name, entry);
+  if (codex && (!optionalString(settings.description) || Object.keys(settings).some(key => key !== 'hooks' && key !== 'description'))) {
+    throw new Error(`${entry.config} must be a Codex hooks file with hooks and an optional description`);
+  }
   assertObject(settings.hooks, `${entry.config} hooks`);
   const hooks = { ...settings.hooks };
   const command = hookCommand(name, entry, dir, target);
   for (const event of new Set([...Object.keys(hooks), ...Object.keys(entry.events)])) {
+    if (codex && !CODEX_HOOK_EVENTS.has(event) && !Object.hasOwn(entry.events, event)) continue;
     const groups = Object.hasOwn(hooks, event) ? hooks[event] : [];
     if (!Array.isArray(groups)) throw new Error(`${entry.config} hooks.${event} must be an array`);
-    for (const group of groups) {
-      if (!group || typeof group !== 'object' || Array.isArray(group) || !Array.isArray(group.hooks)) throw new Error(`${entry.config} hooks.${event} must be an array of { hooks: [...] } entries`);
+    for (const [index, group] of groups.entries()) {
+      const label = `${entry.config} hooks.${event}[${index}]`;
+      if (!isObject(group) || (!Array.isArray(group.hooks) && !(codex && group.hooks === undefined))) {
+        throw new Error(`${entry.config} hooks.${event} must be an array of { hooks: [...] } entries`);
+      }
+      if (codex) {
+        if (!optionalString(group.matcher)) throw new Error(`${label}.matcher must be a string or null`);
+        for (const [i, hook] of (group.hooks || []).entries()) {
+          if (!validCodexHandler(hook)) throw new Error(`${label}.hooks[${i}] is not a valid Codex handler`);
+        }
+      }
     }
     const wanted = Object.hasOwn(entry.events, event) ? { hooks: [{ type: 'command', command,
       timeout: event === 'SessionEnd' ? entry.sessionEndTimeout || HOOK_TIMEOUT : HOOK_TIMEOUT }] } : undefined;
@@ -219,7 +281,7 @@ function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registr
         if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe harness settings path: ${path.relative(target, parent)}`);
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
-    const current = readSettings(file);
+    const current = readSettings(file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
     const next = MERGE[entry.format](current, name, entry, dir, installRoot);
     plan.push({ harness: name, label: entry.label, rel: entry.config, file, next, changed: JSON.stringify(next) !== JSON.stringify(current) });
   }

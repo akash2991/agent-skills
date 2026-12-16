@@ -78,7 +78,7 @@ test('a shell command is reduced to the kinds of act in it and the panes it addr
 test('shell arguments never turn prompts, comments, or unrelated options into acts or targets', () => {
   const cases = [
     ['herdr agent prompt w1:p2 "please document --pane PRIVATE_MARKER; git push | npm test"', { acts: ['dispatch'], targets: ['w1:p2'] }],
-    ['echo --pane PRIVATE_MARKER && herdr agent prompt --wait "w1:p2" "review this"', { acts: ['dispatch'], targets: ['w1:p2'] }],
+    ['echo --pane PRIVATE_MARKER && herdr agent prompt --wait "w1:p2" "review this"', { acts: ['dispatch'] }],
     ['herdr agent start worker --kind pi --pane=w1:p2 -- --pane PRIVATE_MARKER', { acts: ['spawn'], targets: ['w1:p2'] }],
     ['herdr pane run w1:p2 echo --pane PRIVATE_MARKER', { acts: ['spawn'], targets: ['w1:p2'] }],
     ['herdr agent start worker --kind pi --pane w1:p2 --pane PRIVATE_MARKER', { acts: ['spawn'] }],
@@ -100,8 +100,45 @@ test('shell arguments never turn prompts, comments, or unrelated options into ac
   assert.deepEqual({ acts, targets }, cases[0][1]);
 });
 
+test('a successful aggregate shell call cannot give ancestry to a skipped or uncertain segment', () => {
+  const bin = tmpDir('stub-herdr');
+  fs.writeFileSync(path.join(bin, 'herdr'), '#!/bin/sh\nprintf "called\\n"\n', { mode: 0o700 });
+  const run = command => spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+  const time = seconds => new Date(seconds * 1000).toISOString();
+  const child = (seconds, event) => ({ t: time(seconds), event, harness: 'pi', session: 'child', pane: 'w1:p2' });
+  const lineage = command => {
+    const tool = core.normalize('claude', { hook_event_name: 'PostToolUse', session_id: 'caller', tool_name: 'Bash', tool_input: { command } });
+    const summary = summarize([child(100, 'session.start'), { t: time(101), ...tool }, child(110, 'turn.end')]).find(s => s.session === 'child');
+    return [tool, summary];
+  };
+  for (const [kind, command] of [
+    ['dispatch', 'herdr agent prompt w1:p2 "review this"'],
+    ['spawn', 'herdr agent start worker --kind pi --pane w1:p2'],
+  ]) {
+    const direct = run(command);
+    assert.deepEqual([direct.status, direct.stdout], [0, 'called\n']);
+    const [directTool, directSummary] = lineage(command);
+    assert.deepEqual([directTool.acts, directTool.targets, directSummary.parent, directSummary.parentFrom], [[kind], ['w1:p2'], 'caller', kind]);
+    for (const skipped of [`true || ${command}`, `false && ${command} || true`]) {
+      const result = run(skipped);
+      assert.deepEqual([result.status, result.stdout], [0, '']);
+      const [tool, summary] = lineage(skipped);
+      assert.equal(tool.ok, true);
+      assert.deepEqual(tool.acts, [kind]);
+      assert.equal(Object.hasOwn(tool, 'targets'), false);
+      assert.equal(Object.hasOwn(summary, 'parent'), false);
+    }
+    for (const uncertain of [`${command} | true`, `${command} &`, `${command}; true`, `true\n${command}`, `command ${command}`]) {
+      const [tool, summary] = lineage(uncertain);
+      assert.deepEqual(tool.acts, [kind]);
+      assert.equal(Object.hasOwn(tool, 'targets'), false, uncertain);
+      assert.equal(Object.hasOwn(summary, 'parent'), false, uncertain);
+    }
+  }
+});
+
 test('only known native shell tools and their own command fields can report acts or destinations', () => {
-  const command = 'npm test; herdr agent prompt sample-destination "fixture"';
+  const command = 'herdr agent prompt sample-destination "fixture"';
   const standard = (tool_name, tool_input) => ({ hook_event_name: 'PostToolUse', tool_name, tool_input });
   const agy = (name, args) => ({ hookEventName: 'PostToolUse', toolCall: { name, args } });
   const pi = (toolName, input) => ({ event: 'tool_execution_end', toolName, input, isError: false });
@@ -123,7 +160,7 @@ test('only known native shell tools and their own command fields can report acts
   for (const [harness, payload, tool, key, unrelated] of cases) {
     const args = { [key]: command };
     const shell = core.normalize(harness, payload(tool, args));
-    assert.deepEqual([shell.acts, shell.targets], [['test', 'dispatch'], ['sample-destination']], `${harness}: ${tool}`);
+    assert.deepEqual([shell.acts, shell.targets], [['dispatch'], ['sample-destination']], `${harness}: ${tool}`);
     noActs(harness, payload(unrelated, args));
     noActs(harness, payload(tool, { [key === 'command' ? 'CommandLine' : 'command']: command, cmd: command }));
     noActs(harness, payload(tool, { [key]: { command } }));
@@ -546,6 +583,29 @@ test('a spawn completion matches one observed pane occupant, never a replacement
   }
 });
 
+test('first-seen occupancy blocks an ambiguous replacement but cannot establish a spawn parent', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const pi = (sec, event, sessionId = 'first') => ({ t: at(sec), pane: 'w1:p2', ...core.normalize('pi', { event, sessionId }) });
+  const spawn = { t: at(100), ...core.normalize('claude', {
+    hook_event_name: 'PostToolUse', session_id: 'launcher', tool_name: 'Bash',
+    tool_input: { command: 'herdr agent start first --kind pi --pane w1:p2' },
+  }) };
+  const summary = (...events) => new Map(summarize(events.sort((a, b) => Date.parse(a.t) - Date.parse(b.t))).map(s => [s.session, s]));
+  const firstSeen = summary(spawn, pi(105, 'input'), pi(115, 'agent_end')).get('first');
+  assert.deepEqual([firstSeen.prompts, firstSeen.turns], [1, 1]);
+  assert.equal(Object.hasOwn(firstSeen, 'parent'), false);
+  const started = summary(spawn, pi(105, 'session_start'), pi(110, 'input'), pi(115, 'agent_end')).get('first');
+  assert.deepEqual([started.parent, started.parentFrom], ['launcher', 'spawn']);
+  const ambiguous = summary(pi(95, 'session_start', 'native'), pi(99, 'input'), spawn,
+    pi(115, 'agent_end'), pi(116, 'agent_end', 'native'));
+  for (const session of ambiguous.values()) assert.equal(Object.hasOwn(session, 'parent'), false);
+  for (const firstAt of [99, 105]) {
+    const occupants = summary(spawn, pi(firstAt, 'input'), pi(115, 'agent_end'), pi(120, 'session_shutdown'),
+      pi(240, 'session_start', 'replacement'));
+    for (const id of ['first', 'replacement']) assert.equal(Object.hasOwn(occupants.get(id), 'parent'), false, `${id} first seen at ${firstAt}`);
+  }
+});
+
 test('spawn parents take precedence over reply dispatches and no kind of lineage can form a cycle', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const pane = { A: 'w1:p1', B: 'w1:p2', C: 'w1:p3', D: 'w1:p4' };
@@ -758,14 +818,15 @@ test('Claude and Codex preserve launcher look-alikes, empty lists/groups, and th
     const trailing = { matcher: 'ProjectMatcher', hooks: [anotherHarness], custom: true };
     const hostBound = { ...legacy, command: `: agent-brain-telemetry:codex; r='/old host/device'; f="$r"/.agent-brain/telemetry/collect.cjs; case "$(pwd -P 2>/dev/null)" in "$r"|"$r"/*) if [ -f "$f" ]; then node "$f" codex >/dev/null 2>&1 || :; fi;; esac; printf '%s' '{}'` };
     const duplicate = name === 'codex' ? hostBound : legacy;
-    writeJson(file, { tag: 'unrelated', hooks: { PreToolUse: [], Stop: [{ hooks: [] }, { hooks: [theirs, duplicate, anotherHarness] }, trailing, { hooks: [legacy] }] } });
+    const key = name === 'codex' ? 'description' : 'tag';
+    writeJson(file, { [key]: 'unrelated', hooks: { PreToolUse: [], Stop: [{ hooks: [] }, { hooks: [theirs, duplicate, anotherHarness] }, trailing, { hooks: [legacy] }] } });
     install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT, only: name }));
     const settings = readJson(file);
     assert.deepEqual(settings.hooks.PreToolUse, []);
     assert.deepEqual(settings.hooks.Stop, [{ hooks: [] }, { hooks: [theirs, {
       type: 'command', command: install.hookCommand(name, entry, install.TELEMETRY_PATH, target), timeout: 5,
     }, anotherHarness] }, trailing]);
-    assert.equal(settings.tag, 'unrelated');
+    assert.equal(settings[key], 'unrelated');
     assert.equal(install.planTelemetry(target, { sourceRoot: ROOT, only: name })[0].changed, false);
   }
 });
@@ -834,6 +895,74 @@ function brainFixture({ pull = false } = {}) {
   return root;
 }
 const cli = (brain, args, env = {}) => spawnSync(process.execPath, [path.join(brain, 'scripts/agent-brain.js'), ...args], { encoding: 'utf8', env: { ...process.env, HERDR_ENV: '0', ...env } });
+
+test('Codex preflight rejects malformed native handlers before pull or onboard writes anything', () => {
+  const target = projectFixture();
+  const registryFile = path.join(target, install.TELEMETRY_PATH, 'harnesses.json');
+  const legacy = readJson(registryFile);
+  delete legacy.harnesses.codex.hookSchema;
+  writeJson(registryFile, legacy); // Onboard can read an install made before the schema marker was added.
+  const file = path.join(target, '.codex/hooks.json');
+  const invalid = { hooks: { PostToolUse: [{ hooks: [null] }] } };
+  writeJson(file, invalid);
+  writeJson(path.join(target, '.claude/settings.json'), { model: 'keep me' });
+  const snapshot = () => fs.readdirSync(target, { recursive: true }).sort().map(rel => {
+    const entry = path.join(target, rel), stat = fs.statSync(entry);
+    return [rel, stat.mtimeMs, stat.isFile() ? fs.readFileSync(entry) : null];
+  });
+  const before = snapshot();
+  for (const args of [['pull'], ['onboard'], ['onboard', 'codex']]) {
+    const result = cli(ROOT, [...args, '--target', target]);
+    assert.equal(result.status, 2, `${args}: ${result.stderr}`);
+    assert.match(result.stderr, /hooks\.PostToolUse\[0\]\.hooks\[0\] is not a valid Codex handler/);
+    assert.deepEqual(snapshot(), before, `${args} must not create, rewrite, or touch any file`);
+  }
+  assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), false);
+
+  // Validate an unmanaged native event too: any invalid handler would invalidate the whole file.
+  for (const handler of ['[]', '"command"', '{}', '{"type":"unknown"}', '{"type":"command"}',
+    '{"type":"command","command":42}', '{"type":"command","command":"echo ok","timeout":5.0}',
+    '{"type":"command","command":"echo ok","timeout":1e0}', '{"type":"command","command":"echo ok","timeout":-1}',
+    '{"type":"command","command":"echo ok","timeout":18446744073709551616}',
+    '{"type":"command","command":"echo ok","async":null}',
+    '{"type":"command","command":"echo ok","commandWindows":"first","command_windows":"second"}',
+    '{"type":"mcp_tool","server":"audit"}', '{"type":"mcp_tool","server":"audit","tool":"scan","input":[]}',
+    '{"type":"mcp_tool","server":"audit","tool":"scan","input":{"nested":[null]}}',
+    '{"type":"mcp_tool","server":"audit","tool":"scan","input":{"unhashable":9223372036854775808}}']) {
+    fs.writeFileSync(file, `{"hooks":{"PreToolUse":[{"hooks":[${handler}]}]}}`);
+    assert.throws(() => install.planTelemetry(target, { sourceRoot: ROOT }), /hooks\.PreToolUse\[0\]\.hooks\[0\] is not a valid Codex handler/, handler);
+  }
+});
+
+test('Codex preflight preserves native foreign variants, matcher groups, and exact integer settings', () => {
+  const target = projectFixture();
+  const file = path.join(target, '.codex/hooks.json');
+  const foreign = `{"description":"project hooks","hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[
+    {"type":"mcp_tool","server":"audit","tool":"scan","input":{"checks":[true,{"large":9007199254740993}],"weight":1.0}},
+    {"type":"command","command":"echo audit","command_windows":"echo windows","timeout":18446744073709551615,"async":false,"statusMessage":null,"additionalContextLimit":0},
+    {"type":"prompt","prompt":"project-owned"},{"type":"agent"}]},{"matcher":null}],"PreToolUse":[]}}`;
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, foreign); // JSON.parse alone would round the native 64-bit integers.
+  const pull = () => cli(ROOT, ['pull', '--target', target]);
+  const first = pull();
+  assert.equal(first.status, 0, first.stderr);
+  const updated = fs.readFileSync(file, 'utf8');
+  const parsed = JSON.parse(updated);
+  const original = JSON.parse(foreign);
+  assert.equal(parsed.description, original.description);
+  assert.deepEqual(parsed.hooks.PreToolUse, []);
+  assert.deepEqual(parsed.hooks.PostToolUse.slice(0, 2), original.hooks.PostToolUse);
+  assert.match(parsed.hooks.PostToolUse[2].hooks[0].command, /agent-brain-telemetry:codex/);
+  assert.match(updated, /"large": 9007199254740993\b/);
+  assert.match(updated, /"weight": 1\.0\b/);
+  assert.match(updated, /"timeout": 18446744073709551615\b/);
+  const mtime = new Date('2001-01-01T00:00:00Z');
+  fs.utimesSync(file, mtime, mtime);
+  const repeated = pull();
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.equal(fs.readFileSync(file, 'utf8'), updated);
+  assert.equal(fs.statSync(file).mtimeMs, mtime.getTime());
+});
 
 test('Pi delivery resolves an aliased native session cwd, not the launch checkout or a sibling worktree', () => {
   const launchCwd = projectFixture(), sessionRoot = projectFixture(), store = tmpDir('pi-session-cwd');

@@ -41,7 +41,7 @@ function observeOccupancy(windows, event, at, ownTurnEnd) {
   let window = windows.at(-1);
   if (!window || event.event === 'session.start') {
     if (window && window.closedAt === undefined) window.closedAt = at;
-    window = { start: at, end: at };
+    window = { start: at, end: at, observedStart: event.event === 'session.start' };
     windows.push(window);
   }
   if (window.closedAt !== undefined) return;
@@ -74,8 +74,9 @@ function spawnParents(linksByPane, occupancyByPane) {
       if (link.act !== 'spawn') continue;
       const candidates = spawnCandidates(link, occupants);
       for (const session of new Set(candidates.map(([, s]) => s))) {
-        // Count ambiguous proposals too: a second possible launch must not turn a guess into a match.
-        if (matches.has(session) || candidates.length !== 1 || session.changedPane) matches.set(session, null);
+        // First-seen occupants still constrain a match, including against later starts, but only a
+        // native start establishes that a candidate could have begun as a result of this spawn.
+        if (matches.has(session) || candidates.length !== 1 || !candidates[0][0].observedStart || session.changedPane) matches.set(session, null);
         else matches.set(session, link.by);
       }
     }

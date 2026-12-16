@@ -1263,7 +1263,7 @@
           ""
         ],
         [
-          "Normalize native events to metadata; read only allowlisted tool arguments from native envelopes and use explicit outcomes without reading result text",
+          "Normalize native events to metadata; read only allowlisted tool arguments and explicit outcomes; keep lineage targets only for direct, standalone commands",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1281,13 +1281,13 @@
           ""
         ],
         [
-          "Read the exact time window, total activity across resumes, and infer acyclic lineage with unique spawn matches ahead of dispatch",
+          "Read the exact time window, total activity across resumes, and infer acyclic lineage; only unique spawn matches with a native start take precedence over dispatch",
           "det",
           "runtime/telemetry/read.cjs",
           ""
         ],
         [
-          "Onboard: preflight, register and probe hooks, report coverage, and check rolling seven-day delivery by checkout boundary and physical location; author definitions only in the brain source",
+          "Preflight native settings before pull or onboarding writes, including Codex handler shapes; onboard probes hooks and checks rolling seven-day delivery by checkout and physical location; author definitions only in the brain source",
           "det",
           "scripts/agent-brain.js",
           ""

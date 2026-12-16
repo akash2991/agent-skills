@@ -38,6 +38,7 @@
       "label": "Codex CLI",
       "format": "claude-hooks",
       "config": ".codex/hooks.json",
+      "hookSchema": "codex-0.172.0",
       "layout": "installation",
       "stdout": "{}",
       "sessionCwd": "process",
