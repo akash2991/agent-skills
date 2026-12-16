@@ -107,15 +107,16 @@ function discardCycles(candidates) {
 
 function updateAttribution(session, event) {
   const location = sessionLocation(event);
-  // A physical cwd can prove a move out of Git; an event with neither a checkout nor a physical cwd
-  // is sparse, not proof that the prior checkout disappeared. Legacy Codex events supply no location.
-  const checkoutObserved = location && (event.root || location.physicalCwd);
-  const checkoutChanged = checkoutObserved && session.root !== event.root;
-  const branchChanged = location && (checkoutObserved || event.branch) && session.branch !== event.branch;
+  // A checkout root does not establish the state of HEAD. Historical records without a branch
+  // or negative evidence are inconclusive, even if they know the physical cwd and project.
+  const outsideCheckout = location?.physicalCwd && event.gitState === 'outside-checkout';
+  const checkoutChanged = location && (event.root || outsideCheckout) && session.root !== event.root;
+  const branchAbsent = outsideCheckout || (location && event.root && event.gitState === 'detached');
+  const branchChanged = location && event.branch && session.branch !== event.branch;
   const tabChanged = event.tab && session.tab && event.tab !== session.tab;
   const sameTab = event.tab && event.tab === session.tab;
   const tabTicketless = sameTab && event.tabTicketless === true;
-  if ((session.ticketFrom === 'branch' && (checkoutChanged || branchChanged)) ||
+  if ((session.ticketFrom === 'branch' && (checkoutChanged || branchAbsent || branchChanged)) ||
     (session.ticketFrom === 'worktree' && checkoutChanged) || (session.ticketFrom === 'tab' && (tabChanged || tabTicketless))) {
     delete session.ticket;
     delete session.ticketFrom;
@@ -127,9 +128,10 @@ function updateAttribution(session, event) {
   if (!location) return;
   for (const key of ['project', 'root', 'branch', 'sessionCwd']) {
     if (event[key]) session[key] = event[key];
-    else if (checkoutChanged || (key === 'branch' && checkoutObserved)) delete session[key];
+    else if (checkoutChanged || (key === 'branch' && branchAbsent)) delete session[key];
   }
-  if (event.ticket) {
+  // A worktree or tab fallback is useful on its own, but cannot replace a still-valid branch ticket.
+  if (event.ticket && (session.ticketFrom !== 'branch' || event.ticketFrom === 'branch')) {
     session.ticket = event.ticket;
     if (event.ticketFrom) session.ticketFrom = event.ticketFrom;
     else delete session.ticketFrom;

@@ -664,8 +664,8 @@ test('a linked worktree reports its own root and the main checkout as its projec
   assert.deepEqual(core.checkout(main), { root: main, project: main, branch: 'FAC-12-owner' });
   assert.deepEqual(core.checkout(tree), { root: tree, project: main, branch: 'FAC-3-fix' });
   gitAt(tree, 'checkout', '-q', '--detach');
-  assert.deepEqual(core.checkout(tree), { root: tree, project: main });
-  assert.deepEqual(core.checkout(tmpDir('bare')), {});
+  assert.deepEqual(core.checkout(tree), { root: tree, project: main, gitState: 'detached' });
+  assert.deepEqual(core.checkout(tmpDir('bare')), { gitState: 'outside-checkout' });
 });
 
 test('Git attribution skips unsupported metadata using verified, nonblocking and bounded descriptor reads', async t => {
@@ -760,6 +760,84 @@ test('Claude child worktrees contribute activity without moving their owner; ind
   ]).map(s => [s.session, s]));
   assert.deepEqual(attribution(independent.get('codex-root')), attribution(afterChild));
   assert.deepEqual(attribution(independent.get('codex-child')), attribution(child));
+});
+
+test('a transient HEAD read keeps the event sparse and does not downgrade same-checkout attribution', t => {
+  const { main, tree, gitDir } = linkedWorktreeFixture();
+  gitAt(tree, 'branch', '-m', 'FAC-57-review');
+  const head = path.join(gitDir, 'HEAD');
+  const outside = tmpDir('outside-checkout');
+  const store = tmpDir('transient-head');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' };
+  let now = Date.parse('2026-12-06T10:00:00Z');
+  const record = (event, cwd, extra) => core.record('pi', { event, cwd, sessionId: 'transient-head', ...extra }, { env, now: now++ });
+  const attribution = s => [s.root, s.project, s.branch, s.ticket, s.ticketFrom];
+  const start = record('session_start', tree, { reason: 'new' });
+  const expected = [tree, main, 'FAC-57-review', 'FAC-57', 'branch'];
+  assert.deepEqual(attribution(start), expected);
+
+  const open = fs.openSync;
+  let denied = 0;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === head && denied === 0) {
+      denied += 1;
+      throw Object.assign(new Error('mock transient HEAD'), { code: 'EAGAIN' });
+    }
+    return open(file, ...args);
+  });
+  const tool = record('tool_execution_end', tree, { toolName: 'bash', input: { command: 'npm test' }, isError: false });
+  assert.equal(denied, 1);
+  assert.deepEqual(attribution(tool), [tree, undefined, undefined, 'FAC-3', 'worktree']);
+  assert.equal(Object.hasOwn(tool, 'gitState'), false);
+  const events = load({ env, now });
+  assert.equal(events.length, 2);
+  const [afterTool] = summarize(events);
+  assert.deepEqual([afterTool.tools, afterTool.acts], [1, { test: 1 }]);
+  assert.deepEqual(attribution(afterTool), expected);
+  assert.deepEqual(attribution(summarize([tool])[0]), attribution(tool), 'a fallback can attribute an otherwise sparse window');
+  assert.equal(core.checkout(tree).branch, 'FAC-57-review', 'ordinary HEAD reads still find the same branch');
+
+  const headBytes = fs.readFileSync(head);
+  try {
+    fs.writeFileSync(head, 'ref: refs/heads/not a valid ref\n');
+    const invalid = record('agent_end', tree);
+    assert.equal(Object.hasOwn(invalid, 'gitState'), false);
+    assert.deepEqual(attribution(invalid), attribution(tool));
+    assert.deepEqual(attribution(summarize([start, invalid])[0]), expected);
+  } finally { fs.writeFileSync(head, headBytes); }
+
+  const lstat = fs.lstatSync;
+  const scan = t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (file === path.join(tree, '.git')) throw Object.assign(new Error('mock checkout lookup failure'), { code: 'EACCES' });
+    return lstat(file, ...args);
+  });
+  try {
+    const unknown = record('agent_end', tree);
+    assert.equal(unknown.physicalCwd, tree);
+    assert.equal(Object.hasOwn(unknown, 'gitState'), false);
+    assert.deepEqual(attribution(summarize([start, unknown])[0]), expected);
+  } finally { scan.mock.restore(); }
+
+  gitAt(tree, 'checkout', '-q', '--detach');
+  const detached = record('agent_end', tree);
+  assert.equal(detached.gitState, 'detached');
+  assert.doesNotMatch(JSON.stringify(detached), new RegExp(gitAt(tree, 'rev-parse', 'HEAD').trim()));
+  assert.deepEqual(attribution(summarize([start, detached])[0]), [tree, main, undefined, 'FAC-3', 'worktree']);
+  const { gitState: _detach, ...legacy } = detached;
+  assert.deepEqual(attribution(summarize([start, legacy])[0]), expected, 'historical metadata without a branch cannot prove detach');
+  const oldTabFallback = { ...legacy, ticket: 'FAC-99', ticketFrom: 'tab' };
+  assert.deepEqual(attribution(summarize([start, oldTabFallback])[0]), expected, 'tab fallback cannot displace a branch ticket either');
+
+  gitAt(tree, 'switch', '-qc', 'handoff');
+  const switched = record('agent_end', tree);
+  assert.deepEqual(attribution(summarize([start, switched])[0]), [tree, main, 'handoff', 'FAC-3', 'worktree']);
+  const moved = record('agent_end', main);
+  assert.deepEqual(attribution(summarize([start, moved])[0]), [main, main, 'FAC-12-owner', 'FAC-12', 'branch']);
+  const left = record('agent_end', outside);
+  assert.equal(left.gitState, 'outside-checkout');
+  assert.deepEqual(attribution(summarize([start, left])[0]), Array(5).fill(undefined));
+  const { gitState: _outside, ...legacyLeft } = left;
+  assert.deepEqual(attribution(summarize([start, legacyLeft])[0]), expected, 'historical cwd alone cannot establish Git absence');
 });
 
 test('record appends one private line, honours the off switch, and cannot throw', () => {

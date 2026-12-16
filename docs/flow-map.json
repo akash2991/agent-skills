@@ -1299,7 +1299,7 @@
           ""
         ],
         [
-          "Capture the physical session directory, derive checkout via bounded nonblocking Git metadata reads, and derive ticket, persona and pane without storing the tab label",
+          "Capture the physical session directory and derive checkout, ticket, persona and pane; bounded Git metadata reads distinguish verified detachment from missing HEAD evidence",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Count Claude and Antigravity continuations once and deduplicate Codex turns; count only evidenced Claude compaction completions, preserve shared-session owner attribution, and report only unconfirmed launch matches",
+          "Preserve owner and same-checkout branch attribution across child or sparse events; count continuations and compactions only from native evidence, and report only unconfirmed launch matches",
           "det",
           "runtime/telemetry/read.cjs",
           ""

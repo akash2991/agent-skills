@@ -239,7 +239,8 @@ function checkoutAt(dir) {
   for (let depth = 0; dir && depth < 40; depth += 1) {
     const dot = path.join(dir, '.git');
     let stat;
-    try { stat = fs.lstatSync(dot); } catch { stat = null; }
+    try { stat = fs.lstatSync(dot); }
+    catch (error) { if (error.code !== 'ENOENT') return {}; }
     if (stat) {
       try {
         let gitDir = dot;
@@ -251,15 +252,21 @@ function checkoutAt(dir) {
         } else if (!stat.isDirectory()) return { root: dir };
         const commonPointer = readGitMetadata(path.join(gitDir, 'commondir'));
         const common = commonPointer === null ? gitDir : path.resolve(gitDir, commonPointer);
-        const head = readGitMetadata(path.join(gitDir, 'HEAD'))?.trim();
-        if (!head) return { root: dir };
-        const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+        const head = readGitMetadata(path.join(gitDir, 'HEAD')) || '';
+        const ref = /^ref:[ \t]*refs\/heads\/(.+)$/.exec(head)?.[1];
+        // A missing or unsupported HEAD is not evidence of detachment. Recognize the
+        // detached object-ID form without keeping it or reading the object database.
         const project = path.basename(common) === '.git' ? path.dirname(common) : common;
-        return { root: dir, project, ...(ref ? { branch: ref[1].slice(0, 200) } : {}) };
+        if (ref && !/[\x00-\x20\x7f~^:?*\\\[]|\.\.|@\{|\.$/.test(ref) &&
+            ref.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'))) {
+          return { root: dir, project, branch: ref.slice(0, 200) };
+        }
+        if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head)) return { root: dir, project, gitState: 'detached' };
+        return { root: dir };
       } catch { return { root: dir }; }
     }
     const parent = path.dirname(dir);
-    if (parent === dir) return {};
+    if (parent === dir) return { gitState: 'outside-checkout' };
     dir = parent;
   }
   return {};
@@ -311,6 +318,7 @@ function derive(event, { env = process.env, run } = {}) {
   if (place.root) out.root = place.root;
   if (place.project) out.project = place.project;
   if (place.branch) out.branch = place.branch;
+  if (place.gitState === 'detached' || (event.physicalCwd && place.gitState === 'outside-checkout')) out.gitState = place.gitState;
   for (const [key, variable] of [['pane', 'HERDR_PANE_ID'], ['tab', 'HERDR_TAB_ID'], ['workspace', 'HERDR_WORKSPACE_ID']]) {
     if (PANE.test(env[variable] || '')) out[key] = env[variable];
   }
