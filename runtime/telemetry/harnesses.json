@@ -34,6 +34,7 @@
       "config": ".codex/hooks.json",
       "layout": "installation",
       "stdout": "{}",
+      "sessionCwd": "process",
       "sessionEndTimeout": 3,
       "toolOutcome": "unknown",
       "events": {
@@ -85,6 +86,7 @@
         "session_shutdown": "session.end"
       },
       "notes": [
+        "Pi input source labels distinguish transports, not whether a person entered a prompt.",
         "No permission, subagent or failed-turn event."
       ]
     }

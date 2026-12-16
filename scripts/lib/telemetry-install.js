@@ -14,6 +14,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
+const { checkout } = require('../../runtime/telemetry/core.cjs');
 
 const TELEMETRY_PATH = '.agent-brain/telemetry';
 const SOURCE_PATH = 'runtime/telemetry';
@@ -25,7 +26,10 @@ const ANTIGRAVITY_TOOL_EVENTS = ['PreToolUse', 'PostToolUse'];
 const OWNED_EXTENSIONS = new Set([`../${SOURCE_PATH}/pi.cjs`, `../${TELEMETRY_PATH}/pi.cjs`]);
 const LAYOUTS = new Set(['claude-project', 'config-dir', 'installation']);
 const SOURCE_GIT_ROOT = '"$(git rev-parse --show-toplevel 2>/dev/null)"';
-const ROOT_CONFIGS = new Set(['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'manifest.json', 'plugin.json']);
+// Include the case-folded names of managed root files whose canonical install paths use uppercase.
+const RESERVED_ROOT_FILES = new Set(['agents.md', 'soul.md', 'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'manifest.json', 'plugin.json']);
+// These files are also written by the guard/artifact installer even if a telemetry entry is removed.
+const SHARED_SETTINGS_FILES = new Set(['.claude/settings.json', '.pi/settings.json', '.agents/hooks.json']);
 const RESERVED_DIR = /^(?:\.agent-brain|\.git|\.hg|\.svn|node_modules|\.claude-plugin)$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
@@ -36,10 +40,28 @@ function validateConfigPath(config, label) {
   }
   const rel = config.toLowerCase();
   const parts = rel.split('/');
-  let managed = false;
-  try { validateManagedRelPath(rel, 'state path'); managed = true; } catch { /* outside the install allowlist */ }
-  if (managed || ROOT_CONFIGS.has(rel) || parts.some(part => RESERVED_DIR.test(part)) || ['runtime', 'project'].includes(parts[0])) {
+  if (parts.some(part => RESERVED_DIR.test(part)) || ['runtime', 'project'].includes(parts[0])) {
     throw new Error(`${label} cannot use reserved or managed path ${config}`);
+  }
+  // Every prefix must be a directory in the final install, not just in the pre-pull filesystem.
+  for (let i = 1; i <= parts.length; i += 1) {
+    const prefix = parts.slice(0, i).join('/');
+    let managed = false;
+    try { validateManagedRelPath(prefix, 'state path'); managed = true; } catch { /* outside the install allowlist */ }
+    if (managed || RESERVED_ROOT_FILES.has(prefix) || (i < parts.length && SHARED_SETTINGS_FILES.has(prefix))) {
+      throw new Error(`${label} cannot use reserved or managed path ${prefix} (in ${config})`);
+    }
+  }
+}
+
+function assertDistinctConfig(config, others) {
+  const rel = config.toLowerCase();
+  for (const other of others) {
+    const existing = other.toLowerCase();
+    if (rel === existing) throw new Error(`${config} already belongs to another harness`);
+    if (rel.startsWith(`${existing}/`) || existing.startsWith(`${rel}/`)) {
+      throw new Error(`Harness settings file/directory conflict: ${config} and ${other}`);
+    }
   }
 }
 
@@ -53,9 +75,8 @@ function readRegistry(root, dir = SOURCE_PATH) {
     validateConfigPath(entry.config, `Harness ${name} config`);
     if (entry.format !== 'pi-extension' && (!LAYOUTS.has(entry.layout) || !['', '{}'].includes(entry.stdout)
       || (entry.format === 'antigravity-hooks') !== (entry.layout === 'config-dir'))) throw new Error(`Invalid launcher layout for ${name}`);
-    const config = entry.config.toLowerCase();
-    if (configs.has(config)) throw new Error(`Multiple harnesses use ${entry.config}`);
-    configs.add(config);
+    assertDistinctConfig(entry.config, configs);
+    configs.add(entry.config);
     if (!entry.events || typeof entry.events !== 'object' || !Object.keys(entry.events).length) throw new Error(`Harness ${name} maps no events`);
   }
   return { file, registry };
@@ -72,14 +93,33 @@ const configRoot = entry => path.posix.relative(path.posix.dirname(entry.config)
 const noOp = entry => `printf '%s' ${shellQuote(entry.stdout)}`;
 // The launcher alone owns stdout. Missing collectors, failed imports, and missing Node all produce the same no-op.
 const runCollector = name => `if [ -f "$f" ]; then node "$f" ${name} >/dev/null 2>&1 || :; fi`;
+// Keep the exact earlier path-bound form only for migration during pull.
 const anchoredPrefix = name => `: agent-brain-telemetry:${name}; r=`;
 const anchoredSuffix = (name, entry) => `; f="$r"/${TELEMETRY_PATH}/collect.cjs; case "$(pwd -P 2>/dev/null)" in "$r"|"$r"/*) ${runCollector(name)};; esac; ${noOp(entry)}`;
+const gitPrefix = name => `: agent-brain-telemetry:${name}:git; p=`;
+const gitSuffix = (name, entry) => `; s=$(pwd -P 2>/dev/null); r=${SOURCE_GIT_ROOT}; ` +
+  `if [ -n "$r" ]; then if [ "$p" != . ]; then r="\${r%/}/$p"; fi; f="$r"/${TELEMETRY_PATH}/collect.cjs; ` +
+  `case "$s" in "$r"|"\${r%/}"/*) if [ -f "$r"/${shellQuote(entry.config)} ]; then ${runCollector(name)}; fi;; esac; fi; ${noOp(entry)}`;
+
+function nonGitCommand(name, entry) {
+  const marker = `: agent-brain-telemetry:${name}:non-git;`;
+  // No checkout-relative path exists here. Only use a single ancestor config marked for this launcher.
+  // Count a marked config even without its runtime: otherwise a missing inner collector could fall back to an outer one.
+  return `${marker} r=$(pwd -P 2>/dev/null); a=; while [ -n "$r" ]; do ` +
+    `if [ -e "$r"/.git ]; then a=; break; fi; c="$r"/${shellQuote(entry.config)}; ` +
+    `if [ -f "$c" ]; then grep -Fq ${shellQuote(marker)} "$c" 2>/dev/null; case $? in ` +
+    `0) if [ -n "$a" ]; then a=; break; fi; a=$r;; 1) :;; *) a=; break;; esac; fi; ` +
+    `[ "$r" = / ] && break; r=\${r%/*}; r=\${r:-/}; done; ` +
+    `if [ -n "$a" ]; then f="$a"/${TELEMETRY_PATH}/collect.cjs; ${runCollector(name)}; fi; ${noOp(entry)}`;
+}
 
 function hookCommand(name, entry, dir, target) {
   if (entry.layout === 'installation' && dir === TELEMETRY_PATH) {
-    // Codex runs the shell from the session cwd, not from the hook file, and passes no project root.
-    // Anchor the installed hook to its own target, even when there are two installations in one checkout.
-    return anchoredPrefix(name) + shellQuote(target) + anchoredSuffix(name, entry);
+    // Codex launches from the session cwd, not the hook file. Bind to a checkout-relative placement so
+    // root and nested installs use different commands but a clone or linked worktree uses identical settings.
+    const gitRoot = checkout(target).root;
+    const relative = gitRoot && (path.relative(gitRoot, target).split(path.sep).join('/') || '.');
+    return relative ? gitPrefix(name) + shellQuote(relative) + gitSuffix(name, entry) : nonGitCommand(name, entry);
   }
   if (entry.layout === 'config-dir') return `f=${configRoot(entry)}/${dir}/collect.cjs; ${runCollector(name)}; ${noOp(entry)}`;
   // Portable declarations in the authoring repository only: its source runtime is at the Git root.
@@ -96,13 +136,19 @@ function ownsHook(hook, name, entry, target) {
     if (hook.command === `f=${root}/${dir}/collect.cjs; if [ -f "$f" ]; then node "$f" ${name}; else ${noOp(entry)}; fi`) return true;
   }
   if (entry.layout !== 'installation') return false;
-  // To rebind a moved project, require our marker and the *entire* generated launcher around a single
-  // canonical shell-quoted absolute path. A custom script using a different root/suffix is not ours.
-  const prefix = anchoredPrefix(name), suffix = anchoredSuffix(name, entry);
-  if (!hook.command.startsWith(prefix) || !hook.command.endsWith(suffix)) return false;
-  const quoted = hook.command.slice(prefix.length, -suffix.length);
-  const root = quoted.slice(1, -1).replaceAll("'\\''", "'");
-  return path.isAbsolute(root) && shellQuote(root) === quoted;
+  if (hook.command === nonGitCommand(name, entry)) return true;
+  // Accept only a complete generated launcher around one canonical quoted path. This also allows an
+  // older host-bound launcher or an install moved within a checkout to be replaced in place.
+  for (const [prefix, suffix, validPath] of [
+    [anchoredPrefix(name), anchoredSuffix(name, entry), path.isAbsolute],
+    [gitPrefix(name), gitSuffix(name, entry), value => value === '.' || (!path.posix.isAbsolute(value) && value.split('/').every(part => part && part !== '.' && part !== '..'))],
+  ]) {
+    if (!hook.command.startsWith(prefix) || !hook.command.endsWith(suffix)) continue;
+    const quoted = hook.command.slice(prefix.length, -suffix.length);
+    const placement = quoted.slice(1, -1).replaceAll("'\\''", "'");
+    if (validPath(placement) && shellQuote(placement) === quoted) return true;
+  }
+  return false;
 }
 
 function assertObject(value, what) {
@@ -238,7 +284,7 @@ function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
   const base = registry.harnesses[like];
   if (base.format === 'pi-extension') throw new Error('A Pi-style harness needs its own extension; add it to runtime/telemetry by hand');
   validateConfigPath(config, '--config');
-  if (Object.values(registry.harnesses).some(entry => entry.config.toLowerCase() === config.toLowerCase())) throw new Error(`${config} already belongs to another harness`);
+  assertDistinctConfig(config, Object.values(registry.harnesses).map(entry => entry.config));
   const layout = base.format === 'antigravity-hooks' ? 'config-dir' : 'installation';
   registry.harnesses[name] = { ...structuredClone(base), label: label || name, config, layout,
     notes: [`Defined from ${like}'s hook format and not yet seen running: confirm with a real session and \`agent-brain onboard ${name} --check\`.`] };
@@ -246,14 +292,13 @@ function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
 }
 
 const CANONICAL = {
-  'session.start': 'session start', prompt: 'prompts', humanPrompt: 'known human prompts and wait time', tool: 'tool calls', toolOutcome: 'tool outcomes (including failed test runs)', permission: 'permission prompts',
+  'session.start': 'session start', prompt: 'prompts', tool: 'tool calls', toolOutcome: 'tool outcomes (including failed test runs)', permission: 'permission prompts',
   'subagent.start': 'subagents', 'turn.end': 'turn end', 'turn.fail': 'failed turns', compact: 'compactions', 'session.end': 'session end',
 };
 
 function coverage(entry) {
   const kinds = new Set(Object.values(entry.events));
   if (kinds.has('invoke')) kinds.add('prompt');
-  if (kinds.has('prompt') && entry.promptSource === 'pi-input') kinds.add('humanPrompt');
   if (kinds.has('tool.fail')) kinds.add('tool');
   if (kinds.has('tool') && ['event', 'isError'].includes(entry.toolOutcome)) kinds.add('toolOutcome');
   return {

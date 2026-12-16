@@ -1257,7 +1257,7 @@
       "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
       "steps": [
         [
-          "Preflight registry paths and native settings, then merge hooks in place on pull; bind installed Codex hooks to their pull target",
+          "Preflight registry paths and settings for file/directory collisions, then merge hooks in place; install Codex launchers that travel with the checkout",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
@@ -1269,7 +1269,7 @@
           ""
         ],
         [
-          "Derive project, branch, ticket, persona and Herdr pane from the checkout and the tab label",
+          "Derive project, branch, ticket, persona and Herdr pane; use the Codex session directory, not its tool directory, for attribution",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1281,7 +1281,7 @@
           ""
         ],
         [
-          "Summarize observed activity, distinguish known human wait from source-agnostic gaps, and omit metrics the harness cannot report",
+          "Summarize observed activity and prompt gaps without inferring who submitted the input or reporting unobservable metrics",
           "det",
           "runtime/telemetry/read.cjs",
           ""

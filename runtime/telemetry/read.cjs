@@ -3,7 +3,7 @@
 // Reading factory telemetry: the events of the last days, and one summary per agent session. Plain arithmetic over
 // the lines core.cjs wrote; anything a harness cannot report stays absent instead of becoming a zero.
 
-const { REGISTRY, readDay } = require('./core.cjs');
+const { REGISTRY, readDay, sessionLocation } = require('./core.cjs');
 
 const DAY = 24 * 3600 * 1000;
 const SPAWN_WINDOW_MS = 10 * 60 * 1000;
@@ -45,10 +45,6 @@ function summarize(events) {
       if (known.has('turn.end')) s.turns = 0;
       const entry = REGISTRY.harnesses[event.harness];
       if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.promptGapMs = 0;
-      if (known.has('prompt') && entry?.promptSource === 'pi-input') {
-        s.humanPrompts = 0;
-        if (known.has('turn.end')) s.waitMs = 0;
-      }
       if (known.has('tool') || known.has('tool.fail')) {
         Object.assign(s, { tools: 0, acts: {}, skills: [] });
         const outcome = entry.toolOutcome;
@@ -61,20 +57,18 @@ function summarize(events) {
       sessions.set(event.session, s);
     }
     s.end = Math.max(s.end, at);
-    for (const key of ['project', 'root', 'branch', 'ticket', 'ticketFrom', 'pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
-    // A subagent shares its parent's session; its persona is its own, so only the session's own events name it.
-    if (event.persona && !event.agentId) { s.persona = event.persona; s.personaFrom = event.personaFrom; }
+    for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
+    if (sessionLocation(event)) {
+      for (const key of ['project', 'root', 'branch', 'ticket', 'ticketFrom', 'sessionCwd']) if (event[key]) s[key] = event[key];
+      // A subagent shares its parent's session; only the session's own events name its persona.
+      if (event.persona && !event.agentId) { s.persona = event.persona; s.personaFrom = event.personaFrom; }
+    }
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
     const prompt = event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt);
     if (prompt && s.prompts !== undefined) {
       s.prompts += 1;
-      const human = event.event === 'prompt' && event.source === 'interactive' && s.humanPrompts !== undefined;
-      if (human) s.humanPrompts += 1;
       if (s.idleSince !== null) {
-        const gap = at - s.idleSince;
-        if (s.promptGapMs !== undefined) s.promptGapMs += gap;
-        if (human && s.waitMs !== undefined) s.waitMs += gap;
-        // Automated or ambiguous prompts consume the open interval too; never carry it to a later human input.
+        if (s.promptGapMs !== undefined) s.promptGapMs += at - s.idleSince;
         s.idleSince = null;
       }
       s.awaitingPrompt = false;

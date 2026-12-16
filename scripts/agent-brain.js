@@ -93,12 +93,14 @@ function onboard(opts) {
   const names = opts.harness ? [opts.harness] : Object.keys(registry.harnesses);
   if (opts.check) {
     const { load } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'read.cjs'));
-    const { checkout } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'core.cjs'));
+    const { checkout, sessionLocation } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'core.cjs'));
     const { root, project } = checkout(target);
     const events = load({ days: 7 }).filter(event => {
-      if (project && target === root) return event.project === project;
-      // A nested installation and a non-Git target are scoped by their working directory.
-      return typeof event.cwd === 'string' && path.isAbsolute(event.cwd) && isWithin(target, event.cwd);
+      const location = sessionLocation(event, registry.harnesses[event.harness]);
+      if (!location) return false;
+      if (project && target === root) return location.project === project;
+      // Nested and non-Git installations are scoped by session cwd, never by a Codex tool's cwd.
+      return typeof location.cwd === 'string' && path.isAbsolute(location.cwd) && isWithin(target, location.cwd);
     });
     let silent = 0;
     for (const name of names) {

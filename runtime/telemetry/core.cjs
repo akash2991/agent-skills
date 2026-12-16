@@ -237,9 +237,18 @@ function tabLabel(env, run = execFileSync) {
   } catch { return undefined; }
 }
 
+// Older Codex records conflated tool cwd and session cwd. They still count as activity but cannot prove location.
+function sessionLocation(event, entry) {
+  if (entry?.sessionCwd === 'process' || REGISTRY.harnesses[event.harness]?.sessionCwd === 'process') {
+    if (typeof event.sessionCwd !== 'string' || !path.isAbsolute(event.sessionCwd)) return null;
+    return { cwd: event.sessionCwd, project: event.project };
+  }
+  return { cwd: event.cwd, project: event.project };
+}
+
 function derive(event, { env = process.env, run } = {}) {
   const out = {};
-  const place = checkout(event.cwd || process.cwd());
+  const place = checkout(event.sessionCwd || event.cwd || process.cwd());
   if (place.root) out.root = place.root;
   if (place.project) out.project = place.project;
   if (place.branch) out.branch = place.branch;
@@ -371,11 +380,14 @@ function record(harness, payload, options = {}) {
   try {
     const env = options.env || process.env;
     if (/^(off|0|false)$/i.test(env.AGENT_BRAIN_TELEMETRY || '')) return null;
-    const event = normalize(harness, payload, options.entry);
+    const entry = options.entry || REGISTRY.harnesses[harness];
+    const event = normalize(harness, payload, entry);
     if (!event) return null;
+    // In Codex the hook process runs in the session cwd; stdin cwd may be the tool's execution directory.
+    if (entry.sessionCwd === 'process') event.sessionCwd = process.cwd();
     Object.assign(event, derive(event, options));
     return append(event, options) ? event : null;
   } catch { return null; }
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record };
+module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation };
