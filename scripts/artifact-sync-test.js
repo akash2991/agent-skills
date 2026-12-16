@@ -89,8 +89,15 @@ const fakeLaunch = calls => (cmd, args, opts) => { calls.push({ cmd, args, opts 
 // The fake agent edits files in its cwd, the sync worktree; gh answers list (no PR) and create (a URL).
 function fakeExec(calls, edit, gh = {}) {
   return (cmd, args, opts) => {
-    calls.push({ cmd, args, cwd: opts.cwd });
-    if (['claude', 'pi', 'agy'].includes(cmd)) { edit(opts.cwd); return { status: 0, stdout: '', stderr: '' }; }
+    const call = { cmd, args, cwd: opts.cwd };
+    calls.push(call);
+    if (['claude', 'pi', 'agy'].includes(cmd)) {
+      call.prompt = cmd === 'pi' ? args.at(-1) : args[1];
+      const [, manifest] = /inspection manifest (\S+\.json) /.exec(call.prompt);
+      call.scopes = JSON.parse(fs.readFileSync(path.join(opts.cwd, manifest)));
+      edit(opts.cwd);
+      return { status: 0, stdout: '', stderr: '' };
+    }
     if (cmd === 'gh' && args[1] === 'list') return gh.list || { status: 0, stdout: '[]' };
     if (cmd === 'gh' && args[1] === 'create') return { status: 0, stdout: 'https://example.com/pr/7\n' };
     return { status: 1, stderr: 'unexpected' };
@@ -104,6 +111,7 @@ test('globs are repository-relative', () => {
   const m = (g, f) => sync.globToRegExp(g).test(f);
   assert.ok(m('src/**/*.js', 'src/a.js'));
   assert.ok(m('src/**/*.js', 'src/x/y/a.js'));
+  assert.ok(m('src/**/*.js', 'src/multi\nline/a.js'));
   assert.ok(!m('src/*.js', 'src/x/a.js'));
   assert.ok(m('**/*.md', 'README.md'));
   assert.ok(!m('*.md', 'docs/a.md'));
@@ -313,7 +321,8 @@ test('run publishes one validated commit on the pushed tip to <branch>-artifacts
   assert.match(runIt(r, { calls }), /artifacts [0-9a-f]{7} on FAC-1-feature-artifacts; PR https:\/\/example\.com\/pr\/7/);
   const agent = calls.find(c => c.cmd === 'claude');
   assert.ok(agent.args.includes('claude-sonnet-5-5') && agent.args.includes('medium'));
-  assert.match(agent.args[1], /docs\/map\.md\n {2}Inspect the full mapping/);
+  assert.equal(agent.scopes[0].path, 'docs/map.md');
+  assert.equal(agent.scopes[0].since, null);
   assert.ok(!fs.existsSync(agent.cwd), 'the private worktree is removed after the run');
   const published = remote(r.root, `${BRANCH}-artifacts`);
   git(['fetch', '-q', 'origin'], r.root);
@@ -449,7 +458,7 @@ test('run computes its own baseline: a too-recent base handed to it cannot drop 
   // Handed the previous head as base, run still includes the unmerged docs/map.md work.
   const calls = [];
   runIt(r, { base: r.head, head: head2, calls, edit: cwd => { edit(cwd); fs.writeFileSync(path.join(cwd, 'docs/page.html'), '<p>v2</p>\n'); } });
-  assert.match(calls.find(c => c.cmd === 'claude').args[1], /docs\/map\.md[\s\S]*docs\/page\.html|docs\/page\.html[\s\S]*docs\/map\.md/);
+  assert.deepEqual(calls.find(c => c.cmd === 'claude').scopes.map(s => s.path).sort(), ['docs/map.md', 'docs/page.html']);
   git(['fetch', '-q', 'origin'], r.root);
   assert.deepEqual(git(['diff', '--name-only', head2, remote(r.root, `${BRANCH}-artifacts`)], r.root).split('\n').sort(), ['docs/map.html', 'docs/map.md', 'docs/page.html']);
 });
@@ -500,20 +509,20 @@ test('context: pending, failed, unmerged, no-op, and scheduling watermarks are n
 function promptedRun(r, harness, head, editFiles = edit) {
   const calls = [];
   runIt(r, { head, calls, edit: editFiles });
-  const args = calls.find(c => c.cmd === harness).args;
-  return harness === 'pi' ? args.at(-1) : args[1];
+  return calls.find(c => c.cmd === harness);
 }
 const land = r => git(['merge', '-q', '--ff-only', readState(r.root).published], r.root);
 
 for (const harness of ['claude', 'pi', 'agy']) test(`${harness}: a landed inspection, not a later no-op watermark, scopes the next update`, () => {
   const r = repo({ harness });
   const first = promptedRun(r, harness, r.head);
-  assert.match(first, /Inspect the full mapping/);
-  assert.ok(first.includes('["src/a.js","src/b.js"]'), 'first inspection includes unchanged b');
+  assert.equal(first.scopes[0].since, null);
+  assert.match(first.prompt, /inspect the full mapping/);
+  assert.deepEqual(first.scopes[0].present, ['src/a.js', 'src/b.js'], 'first inspection includes unchanged b');
   land(r);
   const a = pushChange(r.root);
   const noop = promptedRun(r, harness, a, () => {});
-  assert.ok(noop.includes('["src/a.js"]'));
+  assert.deepEqual(noop.scopes[0].present, ['src/a.js']);
   assert.equal(readState(r.root).baseline, a);
   const files = ['docs/map.md', 'docs/map.html'];
   for (const f of files) assert.deepEqual(context(r.root, f).changedSources, ['src/a.js']);
@@ -521,9 +530,10 @@ for (const harness of ['claude', 'pi', 'agy']) test(`${harness}: a landed inspec
   const b = pushChange(r.root, 'src/b.js');
   assert.deepEqual(sync.plan(r.root).due[0].changed, ['src/b.js'], 'only b triggered scheduling');
   const next = promptedRun(r, harness, b);
-  assert.ok(next.includes('["src/a.js","src/b.js"]'), 'the updater must inspect both a and b');
-  if (harness === 'claude') assert.ok(next.includes(`git diff ${r.head} ${b}`));
-  else assert.doesNotMatch(next, /git diff/);
+  assert.equal(next.scopes[0].since, r.head);
+  assert.deepEqual(next.scopes[0].present, ['src/a.js', 'src/b.js'], 'the updater must inspect both a and b');
+  if (harness === 'claude') assert.ok(next.prompt.includes(`git diff <since> ${b}`));
+  else assert.doesNotMatch(next.prompt, /git diff/);
   for (const f of files) assert.equal(context(r.root, f).status, 'stale', 'open publication is not evidence');
   land(r);
   for (const f of files) {
@@ -531,6 +541,142 @@ for (const harness of ['claude', 'pi', 'agy']) test(`${harness}: a landed inspec
     assert.equal(report.status, 'current');
     assert.equal(report.inspectedSourceCommit, b);
   }
+});
+
+test('referent-only drift after a landed v2 inspection of a symlink never proves freshness or incremental scope', () => {
+  const r = repo();
+  const doc = 'docs/api.md', link = 'src/api.js', target = 'shared/api.js';
+  const entry = { path: doc, sources: ['src/**'] };
+  fs.writeFileSync(path.join(r.root, 'models.json'), JSON.stringify({ ...CONFIG, artifacts: [entry] }));
+  fs.mkdirSync(path.join(r.root, 'shared'));
+  fs.writeFileSync(path.join(r.root, target), 'v1\n');
+  fs.symlinkSync(`../${target}`, path.join(r.root, link));
+  git(['add', '-A'], r.root);
+  git(['commit', '-qm', 'link the mapped source'], r.root);
+  const head = git(['rev-parse', 'HEAD'], r.root);
+  // Land the kind of receipt the old updater actually issued at this tree, without permitting a new one.
+  fs.copyFileSync(path.join(r.root, link), path.join(r.root, doc));
+  git(['add', doc], r.root);
+  git(['commit', '-qm', sync.commitMessage({ due: [entry], head, branch: BRANCH, tree: git(['write-tree'], r.root),
+    touched: [doc], sync: CONFIG['artifact-sync'] })], r.root);
+  const drift = pushChange(r.root, target);
+  assert.notEqual(fs.readFileSync(path.join(r.root, link), 'utf8'), fs.readFileSync(path.join(r.root, doc), 'utf8'));
+  const report = context(r.root, doc);
+  assert.equal(report.status, 'unknown');
+  assert.match(report.reason, /unsupported source symlink.*src\/api\.js/);
+  const calls = [];
+  assert.throws(() => runIt(r, { head: drift, calls }), /unsupported source symlink src\/api\.js/);
+  assert.deepEqual(calls, []);
+  assert.equal(remote(r.root, `${BRANCH}-artifacts`), '');
+
+  fs.unlinkSync(path.join(r.root, link));
+  const fixed = pushChange(r.root, 'src/a.js');
+  const full = promptedRun(r, 'claude', fixed, cwd => fs.writeFileSync(path.join(cwd, doc), 'no linked API\n'));
+  assert.equal(full.scopes[0].since, null, 'do not inherit the old link-based inspection after removing the link');
+  assert.deepEqual(full.scopes[0].present, ['src/a.js', 'src/b.js']);
+  land(r);
+  assert.equal(context(r.root, doc).status, 'current');
+});
+
+test('a directory link above a mapped path is unsupported locally, staged, and in a symlinks-disabled checkout', () => {
+  const r = repo();
+  runIt(r);
+  land(r);
+  const link = 'src/vendor'; // not a direct match for src/**/*.js
+  const file = path.join(r.root, link);
+  fs.symlinkSync(r.top, path.join(r.root, 'unrelated'));
+  assert.equal(context(r.root).status, 'current', 'ignore links outside this mapping');
+  const src = path.join(r.root, 'src'), saved = path.join(r.top, 'original-src');
+  fs.renameSync(src, saved);
+  fs.symlinkSync(saved, src);
+  assert.match(context(r.root).reason, /source symlink.*: src$/);
+  fs.unlinkSync(src);
+  fs.renameSync(saved, src);
+  fs.symlinkSync(r.top, file); // outside the checkout; never enumerate or read through it
+  const unsupported = () => {
+    const report = context(r.root);
+    assert.equal(report.status, 'unknown');
+    assert.match(report.reason, /source symlink.*src\/vendor/);
+  };
+  unsupported();
+  git(['add', link], r.root);
+  git(['config', 'core.symlinks', 'false'], r.root);
+  fs.unlinkSync(file);
+  git(['checkout-index', '-f', '--', link], r.root);
+  assert.ok(fs.lstatSync(file).isFile());
+  unsupported();
+  const head = pushChange(r.root, 'src/a.js');
+  unsupported();
+  assert.throws(() => runIt(r, { head }), /unsupported source symlink src\/vendor/);
+});
+
+test('a scope manifest cannot overwrite an existing checkout path or be replaced by the updater', t => {
+  const r = repo();
+  const id = require('node:crypto').randomUUID();
+  const manifest = `w12-inspection-${id}.json`;
+  const original = path.join(r.top, 'outside');
+  fs.writeFileSync(original, 'unchanged');
+  fs.symlinkSync(original, path.join(r.root, manifest));
+  git(['add', manifest], r.root);
+  const head = pushChange(r.root);
+  const fixedName = t.mock.method(require('node:crypto'), 'randomUUID', () => id);
+  const calls = [];
+  assert.throws(() => runIt(r, { head, calls }), /EEXIST/);
+  assert.deepEqual(calls, []);
+  fixedName.mock.restore();
+  assert.throws(() => runIt(r, { head, edit(cwd) {
+    edit(cwd);
+    const transient = fs.readdirSync(cwd).find(n => n !== manifest && n.startsWith('w12-inspection-'));
+    fs.unlinkSync(path.join(cwd, transient));
+    fs.symlinkSync(original, path.join(cwd, transient));
+  } }), /changed its inspection manifest/);
+  assert.equal(fs.readFileSync(original, 'utf8'), 'unchanged');
+  assert.equal(remote(r.root, `${BRANCH}-artifacts`), '');
+});
+
+for (const harness of ['claude', 'pi', 'agy']) test(`${harness}: a real process receives every path in oversized complete and incremental scopes`, () => {
+  const r = repo({ harness });
+  const docs = Array.from({ length: 4 }, (_, i) => `docs/mapped-${i}.md`);
+  const config = JSON.parse(fs.readFileSync(path.join(r.root, 'models.json')));
+  config.artifacts = docs.map(file => ({ path: file, sources: ['src/**'] }));
+  fs.writeFileSync(path.join(r.root, 'models.json'), JSON.stringify(config));
+  const names = Array.from({ length: 1400 }, (_, i) => `${String(i).padStart(4, '0')}-${'x'.repeat(194)}.js`);
+  names.push('last with a tab\tand a newline\n.js');
+  fs.mkdirSync(path.join(r.root, 'src/old'));
+  for (const name of names) fs.writeFileSync(path.join(r.root, 'src/old', name), 'source');
+  const expected = path.join(r.top, 'expected.json');
+  const bin = path.join(r.top, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, harness), `#!/usr/bin/env node
+const assert = require('node:assert/strict'), fs = require('node:fs');
+const args = process.argv.slice(2);
+assert.ok(Buffer.byteLength(args.join(' ')) < 8192);
+const prompt = ${harness === 'pi' ? 'args.at(-1)' : 'args[1]'};
+const [, manifest] = /inspection manifest (\\S+\\.json) /.exec(prompt);
+const text = fs.readFileSync(manifest, 'utf8');
+assert.ok(Buffer.byteLength(text) > 1048576);
+assert.deepEqual(JSON.parse(text), JSON.parse(fs.readFileSync(${JSON.stringify(expected)})));
+for (const s of JSON.parse(text)) fs.writeFileSync(s.path, 'scope checked: ' + s.since);
+`, { mode: 0o755 });
+  const runLarge = (head, since, present, removed) => {
+    fs.writeFileSync(expected, JSON.stringify(docs.map(file => ({ path: file, globs: ['src/**'], since, present, removed }))));
+    runIt(r, { head, deps: { spawnSync(cmd, args, opts) {
+      if (cmd === 'gh') {
+        assert.ok(Buffer.byteLength(args.join(' ')) < 65536, 'the PR body does not overflow argv either');
+        return fakeExec([], edit)(cmd, args, opts);
+      }
+      assert.equal(cmd, harness);
+      return spawnSync(cmd, args, { ...opts, env: { ...opts.env, PATH: bin + path.delimiter + opts.env.PATH } });
+    } } });
+    land(r);
+    assert.deepEqual(git(['diff', '--name-only', head, 'HEAD'], r.root).split('\n'), docs);
+  };
+  git(['add', '-A'], r.root);
+  const a = pushChange(r.root);
+  const old = names.map(n => `src/old/${n}`);
+  runLarge(a, null, ['src/a.js', 'src/b.js', ...old], []);
+  git(['mv', 'src/old', 'src/new'], r.root);
+  runLarge(pushChange(r.root), a, ['src/a.js', ...names.map(n => `src/new/${n}`)], old);
 });
 
 test('old receipts cannot establish freshness or narrow a new inspection; remapping also requires full coverage', () => {
@@ -542,8 +688,8 @@ test('old receipts cannot establish freshness or narrow a new inspection; remapp
   git(['commit', '-q', '--amend', '-m', message.replace('W12-Inspection-v2: ', 'W12-Inspection-v1: ')], r.root);
   for (const f of ['docs/map.md', 'docs/map.html']) assert.equal(context(r.root, f).status, 'unknown');
   const next = promptedRun(r, 'claude', pushChange(r.root, 'src/b.js'));
-  assert.match(next, /Inspect the full mapping/);
-  assert.ok(next.includes('["src/a.js","src/b.js"]'));
+  assert.equal(next.scopes[0].since, null);
+  assert.deepEqual(next.scopes[0].present, ['src/a.js', 'src/b.js']);
   land(r);
   assert.equal(context(r.root, 'docs/map.html').status, 'current');
 
@@ -553,8 +699,8 @@ test('old receipts cannot establish freshness or narrow a new inspection; remapp
   const remapped = pushChange(r.root, 'src/b.js');
   assert.equal(context(r.root).status, 'unknown');
   const full = promptedRun(r, 'claude', remapped);
-  assert.match(full, /Inspect the full mapping/);
-  assert.ok(full.includes('["src/a.js","src/b.js","web/app.js"]'), 'includes newly mapped but unchanged source');
+  assert.equal(full.scopes[0].since, null);
+  assert.deepEqual(full.scopes[0].present, ['src/a.js', 'src/b.js', 'web/app.js'], 'includes newly mapped but unchanged source');
   land(r);
   assert.equal(context(r.root, 'docs/map.html').status, 'current');
 });
