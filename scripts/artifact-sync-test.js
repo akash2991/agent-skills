@@ -32,7 +32,7 @@ const CONFIG = {
 };
 
 // A repository with an origin, a pushed code branch FAC-1-feature, and one pushed commit on it that changes `change`.
-function repo({ change = 'src/a.js' } = {}) {
+function repo({ change = 'src/a.js', harness = 'claude' } = {}) {
   const top = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-sync-'));
   dirs.push(top);
   const origin = path.join(top, 'origin.git');
@@ -47,8 +47,12 @@ function repo({ change = 'src/a.js' } = {}) {
   fs.writeFileSync(path.join(root, 'scripts/build-flow-map.js'), "const fs = require('fs');\nconst d = fs.readFileSync('docs/flow-map.json', 'utf8');\nif (process.argv.includes('--check')) process.exit(fs.readFileSync('docs/flow-map.html', 'utf8') === d ? 0 : 1);\nfs.writeFileSync('docs/flow-map.html', d);\n");
   fs.writeFileSync(path.join(root, 'docs/flow-map.json'), '{"v":1}\n');
   fs.writeFileSync(path.join(root, 'docs/flow-map.html'), '{"v":1}\n');
-  fs.writeFileSync(path.join(root, 'models.json'), JSON.stringify(CONFIG));
+  const config = structuredClone(CONFIG);
+  config['artifact-sync'].harness = harness;
+  if (harness === 'pi') config['artifact-sync'].model = 'test/fixture';
+  fs.writeFileSync(path.join(root, 'models.json'), JSON.stringify(config));
   fs.writeFileSync(path.join(root, 'src/a.js'), '1\n');
+  fs.writeFileSync(path.join(root, 'src/b.js'), 'unchanged\n');
   fs.writeFileSync(path.join(root, 'web/app.js'), '1\n');
   fs.writeFileSync(path.join(root, 'docs/map.md'), 'v1\n');
   fs.writeFileSync(path.join(root, 'docs/map.html'), 'v1\n');
@@ -86,7 +90,7 @@ const fakeLaunch = calls => (cmd, args, opts) => { calls.push({ cmd, args, opts 
 function fakeExec(calls, edit, gh = {}) {
   return (cmd, args, opts) => {
     calls.push({ cmd, args, cwd: opts.cwd });
-    if (cmd === 'claude' || cmd === 'pi') { edit(opts.cwd); return { status: 0, stdout: '', stderr: '' }; }
+    if (['claude', 'pi', 'agy'].includes(cmd)) { edit(opts.cwd); return { status: 0, stdout: '', stderr: '' }; }
     if (cmd === 'gh' && args[1] === 'list') return gh.list || { status: 0, stdout: '[]' };
     if (cmd === 'gh' && args[1] === 'create') return { status: 0, stdout: 'https://example.com/pr/7\n' };
     return { status: 1, stderr: 'unexpected' };
@@ -309,7 +313,7 @@ test('run publishes one validated commit on the pushed tip to <branch>-artifacts
   assert.match(runIt(r, { calls }), /artifacts [0-9a-f]{7} on FAC-1-feature-artifacts; PR https:\/\/example\.com\/pr\/7/);
   const agent = calls.find(c => c.cmd === 'claude');
   assert.ok(agent.args.includes('claude-sonnet-5-5') && agent.args.includes('medium'));
-  assert.match(agent.args[1], /docs\/map\.md\n {2}changed sources: src\/a\.js/);
+  assert.match(agent.args[1], /docs\/map\.md\n {2}Inspect the full mapping/);
   assert.ok(!fs.existsSync(agent.cwd), 'the private worktree is removed after the run');
   const published = remote(r.root, `${BRANCH}-artifacts`);
   git(['fetch', '-q', 'origin'], r.root);
@@ -490,6 +494,69 @@ test('context: pending, failed, unmerged, no-op, and scheduling watermarks are n
   const noOp = repo();
   assert.match(runIt(noOp, { edit: () => {} }), /already current/);
   assert.equal(context(noOp.root).status, 'unknown');
+});
+
+// Inspect the actual prompt passed to each harness. The fake updater makes no judgment about coverage.
+function promptedRun(r, harness, head, editFiles = edit) {
+  const calls = [];
+  runIt(r, { head, calls, edit: editFiles });
+  const args = calls.find(c => c.cmd === harness).args;
+  return harness === 'pi' ? args.at(-1) : args[1];
+}
+const land = r => git(['merge', '-q', '--ff-only', readState(r.root).published], r.root);
+
+for (const harness of ['claude', 'pi', 'agy']) test(`${harness}: a landed inspection, not a later no-op watermark, scopes the next update`, () => {
+  const r = repo({ harness });
+  const first = promptedRun(r, harness, r.head);
+  assert.match(first, /Inspect the full mapping/);
+  assert.ok(first.includes('["src/a.js","src/b.js"]'), 'first inspection includes unchanged b');
+  land(r);
+  const a = pushChange(r.root);
+  const noop = promptedRun(r, harness, a, () => {});
+  assert.ok(noop.includes('["src/a.js"]'));
+  assert.equal(readState(r.root).baseline, a);
+  const files = ['docs/map.md', 'docs/map.html'];
+  for (const f of files) assert.deepEqual(context(r.root, f).changedSources, ['src/a.js']);
+
+  const b = pushChange(r.root, 'src/b.js');
+  assert.deepEqual(sync.plan(r.root).due[0].changed, ['src/b.js'], 'only b triggered scheduling');
+  const next = promptedRun(r, harness, b);
+  assert.ok(next.includes('["src/a.js","src/b.js"]'), 'the updater must inspect both a and b');
+  if (harness === 'claude') assert.ok(next.includes(`git diff ${r.head} ${b}`));
+  else assert.doesNotMatch(next, /git diff/);
+  for (const f of files) assert.equal(context(r.root, f).status, 'stale', 'open publication is not evidence');
+  land(r);
+  for (const f of files) {
+    const report = context(r.root, f);
+    assert.equal(report.status, 'current');
+    assert.equal(report.inspectedSourceCommit, b);
+  }
+});
+
+test('old receipts cannot establish freshness or narrow a new inspection; remapping also requires full coverage', () => {
+  const r = repo();
+  runIt(r);
+  land(r);
+  const message = git(['log', '-1', '--format=%B'], r.root);
+  assert.match(message, /W12-Inspection-v2: /);
+  git(['commit', '-q', '--amend', '-m', message.replace('W12-Inspection-v2: ', 'W12-Inspection-v1: ')], r.root);
+  for (const f of ['docs/map.md', 'docs/map.html']) assert.equal(context(r.root, f).status, 'unknown');
+  const next = promptedRun(r, 'claude', pushChange(r.root, 'src/b.js'));
+  assert.match(next, /Inspect the full mapping/);
+  assert.ok(next.includes('["src/a.js","src/b.js"]'));
+  land(r);
+  assert.equal(context(r.root, 'docs/map.html').status, 'current');
+
+  const config = structuredClone(CONFIG);
+  config.artifacts[0].sources.push('web/**');
+  fs.writeFileSync(path.join(r.root, 'models.json'), JSON.stringify(config));
+  const remapped = pushChange(r.root, 'src/b.js');
+  assert.equal(context(r.root).status, 'unknown');
+  const full = promptedRun(r, 'claude', remapped);
+  assert.match(full, /Inspect the full mapping/);
+  assert.ok(full.includes('["src/a.js","src/b.js","web/app.js"]'), 'includes newly mapped but unchanged source');
+  land(r);
+  assert.equal(context(r.root, 'docs/map.html').status, 'current');
 });
 
 test('a pending or failed successor keeps the exact last landed source revision for the reader', () => {

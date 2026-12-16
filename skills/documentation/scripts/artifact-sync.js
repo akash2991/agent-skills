@@ -360,16 +360,20 @@ async function scopedHook(cwd, env, expected) {
   return result.message;
 }
 
-function prompt({ branch, base, head, due, harness = 'claude' }) {
-  const list = due.map(d => `- ${d.path}\n  changed sources: ${d.changed.join(', ')}`).join('\n');
+function prompt({ branch, head, scopes, harness = 'claude' }) {
+  const list = scopes.map(({ path, globs, since, present, removed }) => [
+    `- ${path}`,
+    since ? `  Inspect all mapped changes since ${since}.` : `  Inspect the full mapping ${JSON.stringify(globs)} against the artifact, including claims no longer supported by any source.`,
+    ...(since && harness === 'claude' ? [`  Use git diff ${since} ${head} -- <source> for each changed source (including removals).`] : []),
+    `  Read these sources at the current revision: ${JSON.stringify(present)}`,
+    ...(removed.length ? [`  Account for these removed sources: ${JSON.stringify(removed)}`] : []),
+  ].join('\n')).join('\n');
   return [
-    `You keep this repository's artifacts current. Commits ${base.slice(0, 7)}..${head.slice(0, 7)} on branch ${branch} changed code that these artifacts describe:`,
+    `You keep this repository's artifacts current. Inspect the following scope for each artifact on ${branch} at ${head}:`,
     '',
     list,
     '',
-    harness === 'claude'
-      ? `Read what changed (git diff ${base} ${head} -- <source>) and the code as it is now, then update each artifact so it is accurate for the code at ${head.slice(0, 7)}.`
-      : `Read the changed sources as they are now, then update each artifact so it is accurate for the code at ${head.slice(0, 7)}.`,
+    'Update each artifact so it is accurate for the inspected code.',
     'Edit only the artifact files listed above. Do not edit code, tests, config, or any other file. Do not commit, push, or run builds: the caller does that.',
     'If an artifact is already accurate, leave it unchanged. Keep each artifact\'s existing structure and voice; follow the repository\'s AGENTS.md and documentation conventions.',
   ].join('\n');
@@ -412,7 +416,8 @@ function checkPublication(cwd, head, commit, allowed) {
 }
 
 // Read-side evidence only. Never use commit text to authorize a push, review exemption, or merge.
-const INSPECTION = 'W12-Inspection-v1: ';
+// v1 attested a source head but prompted from the scheduler watermark. It cannot prove inspection continuity.
+const INSPECTION = 'W12-Inspection-v2: ';
 
 function commitMessage({ due, head, branch, tree, touched, ticket, sync }) {
   const artifacts = due.filter(d => [d.path, ...(d.outputs || [])].some(f => touched.includes(f))).map(d => d.path);
@@ -490,6 +495,29 @@ function inspection(root, artifact) {
   return null;
 }
 
+function definition(a) { return JSON.stringify([a.sources, a.outputs || [], a.then || null]); }
+
+function completePublication(root, commit, paths) {
+  const tree = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', commit, '--', ...paths], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+  return tree.length === paths.size && tree.every(row => /^100(?:644|755) blob /.test(row));
+}
+
+// The watermark selects artifacts to schedule, never the scope of their receipts. Work from the private
+// checkout at the publication parent. Reuse a landed inspection only for the same mapping and artifact tree.
+function inspectionScopes(root, head, due) {
+  const tracked = new Set(execFileSync('git', ['ls-tree', '-r', '-z', '--name-only', head], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean));
+  return due.map(entry => {
+    const proof = inspection(root, entry);
+    const paths = ownedPaths([entry]);
+    const continuous = proof && definition(entry) === definition(proof.entry) && completePublication(root, proof.commit, paths)
+      && !changedFiles([proof.commit, head], root).some(f => paths.has(f));
+    const files = continuous ? changedFiles([proof.source, head], root) : [...tracked];
+    const sources = dueEntries([entry], files)[0]?.changed || [];
+    return { path: entry.path, globs: entry.sources, since: continuous ? proof.source : null,
+      present: sources.filter(f => tracked.has(f)), removed: sources.filter(f => !tracked.has(f)) };
+  });
+}
+
 function artifactContext(cwd, file) {
   const result = { path: file, artifact: null, status: 'unknown', inspectedSourceCommit: null, sources: [], changedSources: [], changedArtifacts: [] };
   try {
@@ -509,11 +537,9 @@ function artifactContext(cwd, file) {
     result.changedSources = dueEntries([entry], changes)[0]?.changed || [];
     if (!proof) return { ...result, reason: 'no landed W12 inspection for this artifact' };
     result.inspectedSourceCommit = proof.source;
-    const definition = a => JSON.stringify([a.sources, a.outputs || [], a.then || null]);
     if (definition(entry) !== definition(proof.entry)) return { ...result, reason: 'mapping changed since inspection' };
     const paths = ownedPaths([entry]);
-    const tree = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', proof.commit, '--', ...paths], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
-    if (tree.length !== paths.size || tree.some(row => !/^100(?:644|755) blob /.test(row))) return { ...result, reason: 'publication lacks an inspected artifact or output' };
+    if (!completePublication(root, proof.commit, paths)) return { ...result, reason: 'publication lacks an inspected artifact or output' };
     // A sparse checkout or assume-unchanged entry can hide a real edit (or a missing file) from git diff.
     const hidden = execFileSync('git', ['ls-files', '-v', '-z'], { cwd: root, encoding: 'utf8' }).split('\0')
       .filter(row => /^[a-zS] /.test(row)).map(row => row.slice(2)).filter(f => paths.has(f) || matchesAny(f, entry.sources));
@@ -557,7 +583,8 @@ function run({ root, branch, head, token }, deps = {}) {
     const name = `${branch}${SUFFIX}`;
     wt = freshWorktree(root, head);
     const env = { ...process.env, [ENV_FLAG]: '1' };
-    const [cmd, args] = HARNESSES[config.sync.harness](config.sync, prompt({ branch, base, head, due, harness: config.sync.harness }));
+    const scopes = inspectionScopes(wt.dir, head, due);
+    const [cmd, args] = HARNESSES[config.sync.harness](config.sync, prompt({ branch, head, scopes, harness: config.sync.harness }));
     const agent = exec(cmd, args, { cwd: wt.dir, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: AGENT_TIMEOUT_MS, env });
     if (agent.error || agent.status !== 0) throw new Error(`${cmd} failed: ${agent.error ? agent.error.message : (agent.stderr || '').trim().slice(-2000)}`);
     if (git(['rev-parse', 'HEAD'], wt.dir) !== head || tryGit(['symbolic-ref', '-q', 'HEAD'], wt.dir) !== null) {
