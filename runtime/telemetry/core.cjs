@@ -388,6 +388,10 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
   const prompt = pick(payload, ['prompt', 'text', 'lastUserInput']);
   if (kind === 'prompt' && typeof prompt === 'string') event.promptChars = prompt.length;
   if (kind === 'invoke' && Number.isInteger(payload.invocationNum)) event.invocation = payload.invocationNum;
+  if (entry.stopHookContinuations === true && native === 'Stop' && kind === 'turn.end') {
+    const active = nativeField(payload, 'stop_hook_active');
+    if (typeof active === 'boolean') event.stopHookActive = active;
+  }
   if (entry.stopContinuations === true && native === 'Stop' && kind === 'turn.end') {
     const executionNum = nativeField(payload, 'executionNum');
     const continuationActive = nativeField(payload, 'continuationActive');

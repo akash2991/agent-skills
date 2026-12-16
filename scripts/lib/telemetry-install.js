@@ -449,6 +449,7 @@ const CANONICAL = {
 function coverage(entry) {
   const kinds = new Set(Object.values(entry.events));
   if (kinds.has('invoke')) kinds.add('prompt');
+  if (kinds.has('compact.completed')) kinds.add('compact');
   if (kinds.has('tool.fail')) kinds.add('tool');
   if (kinds.has('tool') && hasToolOutcomeSignal(entry)) kinds.add('toolOutcome');
   const labels = { ...CANONICAL };

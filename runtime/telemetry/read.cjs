@@ -185,6 +185,9 @@ function summarize(events) {
     const at = Date.parse(event.t);
     const entry = REGISTRY.harnesses[event.harness];
     const separateSubagentSessions = entry?.separateSubagentSessions === true;
+    const stopHookContinuations = entry?.stopHookContinuations === true;
+    // Claude's historical `compact` events were PreCompact; never reclassify them as completions.
+    const compaction = entry?.events.PostCompact === 'compact.completed' ? 'compact.completed' : 'compact';
     const childTurnEnd = separateSubagentSessions && event.event === 'subagent.stop';
     const subagentEvent = event.event === 'subagent.start' || event.event === 'subagent.stop';
     const childLifecycle = separateSubagentSessions && subagentEvent;
@@ -206,7 +209,7 @@ function summarize(events) {
       }
       if (known.has('subagent.start') && !separateSubagentSessions) s.subagents = 0;
       if (known.has('permission')) Object.assign(s, { permissions: 0, blockedMs: 0 });
-      if (known.has('compact')) s.compactions = 0;
+      if (known.has(compaction)) s.compactions = 0;
       if (known.has('turn.fail')) s.failedTurns = 0;
       sessions.set(event.session, s);
     }
@@ -238,10 +241,15 @@ function summarize(events) {
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
     if (s.continuations) observeExecution(s, event, at);
     else if (event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt)) countPrompt(s, at);
+    if (stopHookContinuations && !sharedChild && ['prompt', 'session.start', 'session.end'].includes(event.event)) s.firstStopSeen = false;
     if (ownTurnEnd && !s.continuations) {
-      // Codex may redeliver Stop/SubagentStop within one native turn. Count the ID once per
-      // session, but time the next prompt from the last stop. ID-less records retain their count.
-      if (separateSubagentSessions && typeof event.turn === 'string' && event.turn) {
+      if (stopHookContinuations) {
+        // A Claude Stop with an active Stop hook continues an earlier Stop, not a new turn.
+        // Missing evidence affects the turn total, not the timestamp of the observed Stop.
+        if (event.stopHookActive === false) { s.turns += 1; s.firstStopSeen = true; }
+        else if (event.stopHookActive !== true || !s.firstStopSeen) s.unprovenTurns = true;
+      } else if (separateSubagentSessions && typeof event.turn === 'string' && event.turn) {
+        // Codex may redeliver Stop/SubagentStop. Count the ID once per session; ID-less stops still count.
         s.seenTurns ??= new Set();
         if (!s.seenTurns.has(event.turn)) s.turns += 1;
         s.seenTurns.add(event.turn);
@@ -251,7 +259,7 @@ function summarize(events) {
     }
     if (event.event === 'turn.fail' && s.failedTurns !== undefined) { s.failedTurns += 1; s.idleSince = at; s.awaitingPrompt = true; }
     if (event.event === 'permission' && s.permissions !== undefined) { s.permissions += 1; if (s.blockedSince === null) s.blockedSince = at; }
-    if (event.event === 'compact' && s.compactions !== undefined) s.compactions += 1;
+    if (event.event === compaction && s.compactions !== undefined) s.compactions += 1;
     if (event.event === 'subagent.start' && s.subagents !== undefined) s.subagents += 1;
     if (s.ended !== undefined) {
       if (event.event === 'session.start') s.ended = false; // Resume or reload keeps the previous activity totals.
@@ -290,7 +298,8 @@ function summarize(events) {
       // Do not guess that an invocation still awaiting its Stop is a new prompt.
       if (unknown || firstInvocation !== null) { delete s.prompts; delete s.promptGapMs; }
     }
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations']) delete s[key];
+    if (s.unprovenTurns) delete s.turns;
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations', 'firstStopSeen', 'unprovenTurns']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }

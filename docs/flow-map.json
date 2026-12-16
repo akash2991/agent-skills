@@ -1287,7 +1287,7 @@
       "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
       "steps": [
         [
-          "Reserve shared settings for compatible built-ins and refuse duplicate Codex JSON fields; update owned launchers without shifting project approval indices",
+          "Preserve project hooks while migrating Claude telemetry from PreCompact to PostCompact; reserve shared settings and keep Codex approval indices stable",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Deduplicate Codex turns and reconcile Antigravity continuation stops; count shared-session child activity without changing owner attribution, and report only unconfirmed launch matches",
+          "Count Claude and Antigravity continuations once and deduplicate Codex turns; count only evidenced Claude compaction completions, preserve shared-session owner attribution, and report only unconfirmed launch matches",
           "det",
           "runtime/telemetry/read.cjs",
           ""

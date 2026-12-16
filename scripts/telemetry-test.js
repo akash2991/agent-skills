@@ -454,6 +454,51 @@ test('Codex counts repeated stop deliveries by turn ID within each session and k
   }
 });
 
+test('Claude counts one turn across Stop hook continuations and keeps the latest Stop for prompt timing', () => {
+  const native = (seconds, hook_event_name, fields = {}) => ({ t: new Date(seconds * 1000).toISOString(), ...core.normalize('claude', {
+    session_id: 'stop-hook-session', hook_event_name, ...fields,
+  }) });
+  const prompt = at => native(at, 'UserPromptSubmit', { prompt: 'PRIVATE_PROMPT' });
+  const stop = (at, active) => native(at, 'Stop', { stop_hook_active: active, last_assistant_message: 'PRIVATE_REPLY' });
+  const metrics = events => {
+    const [s] = summarize(events);
+    return [s.prompts, s.turns, s.promptGapMs];
+  };
+  const continued = [prompt(0), stop(1, false), stop(2, true), prompt(5)];
+  assert.deepEqual(continued.slice(1, 3).map(event => event.stopHookActive), [false, true]);
+  assert.doesNotMatch(JSON.stringify(continued), /PRIVATE_/);
+  assert.deepEqual(metrics(continued), [2, 1, 3000]);
+  assert.deepEqual(metrics([prompt(0), stop(1, false), prompt(2), stop(3, false), prompt(5)]), [3, 2, 3000]);
+  assert.deepEqual(metrics([stop(1, false), stop(2, true), stop(3, true), prompt(5)]), [1, 1, 2000],
+    'a first Stop can establish a turn even if its prompt is outside the window');
+  assert.deepEqual(metrics(continued.slice(2)), [1, undefined, 3000], 'a late continuation cannot prove the first Stop');
+  assert.deepEqual(metrics([...continued, stop(6, true), prompt(8)]), [3, undefined, 5000], 'a new prompt resets the first-Stop evidence');
+  const legacy = continued.map(({ stopHookActive, ...event }) => event);
+  assert.deepEqual(metrics(legacy), [2, undefined, 3000], 'historical Stops cannot distinguish new turns from continuations');
+  assert.deepEqual(metrics([prompt(0), stop(1, false), stop(2, 'true'), prompt(5)]), [2, undefined, 3000]);
+  assert.equal(Object.hasOwn(stop(2, 'true'), 'stopHookActive'), false);
+  assert.equal(Object.hasOwn(native(2, 'SubagentStop', { agent_id: 'child', stop_hook_active: true }), 'stopHookActive'), false);
+});
+
+test('Claude counts compaction completions, not blocked attempts or historical PreCompact records', () => {
+  const session_id = 'compact-session';
+  const t = new Date(0).toISOString();
+  const normalize = (hook_event_name, fields = {}) => core.normalize('claude', { session_id, hook_event_name, trigger: 'manual', ...fields });
+  const start = { t, ...normalize('SessionStart') };
+  const pre = normalize('PreCompact', { custom_instructions: 'PRIVATE_INSTRUCTIONS' });
+  const successful = normalize('PostCompact', { compact_summary: 'PRIVATE_SUMMARY' });
+  const legacy = { v: 1, event: 'compact', harness: 'claude', session: session_id };
+  const compactions = (...events) => summarize([start, ...events.filter(Boolean).map(event => ({ t, ...event }))])[0].compactions;
+  assert.equal(pre, null);
+  assert.equal(successful.event, 'compact.completed');
+  assert.doesNotMatch(JSON.stringify(successful), /PRIVATE_SUMMARY|compact_summary/);
+  assert.equal(compactions(pre), 0, 'blocked attempt has no completion');
+  assert.equal(compactions(pre, successful), 1, 'successful pre/post pair is one completion');
+  assert.equal(compactions(legacy), 0, 'old records cannot prove completion');
+  assert.equal(compactions(legacy, successful), 1, 'mixing old and new records cannot inflate completions');
+  assert.ok(install.coverage(harnesses.claude).reports.includes('compactions'));
+});
+
 test('Claude native subagent hooks retain shared-session accounting and the owning persona', () => {
   const cwd = checkoutFixture('main');
   fs.mkdirSync(path.join(cwd, '.agents/agents'), { recursive: true });
@@ -464,7 +509,7 @@ test('Claude native subagent hooks retain shared-session accounting and the owni
     { ...own, hook_event_name: 'SessionStart', source: 'startup' },
     { ...child, hook_event_name: 'SubagentStart' },
     { ...child, hook_event_name: 'SubagentStop' },
-    { ...own, hook_event_name: 'Stop' },
+    { ...own, hook_event_name: 'Stop', stop_hook_active: false },
     { ...own, hook_event_name: 'SessionEnd' },
   ].map((payload, index) => {
     const event = core.normalize('claude', payload);
@@ -1056,9 +1101,9 @@ test('a session summary counts what happened, times the waits, and leaves out wh
     { t: at(38), event: 'tool', ...parent, tool: 'Skill', ok: true, skill: 'linear' },
     { t: at(39), event: 'subagent.start', ...parent, agentId: 'a1', persona: 'code-reviewer', personaFrom: 'agent-type' },
     { t: at(40), event: 'turn.end', ...parent, agentId: 'a1' },
-    { t: at(41), event: 'turn.end', ...parent },
+    { t: at(41), event: 'turn.end', stopHookActive: false, ...parent },
     { t: at(101), event: 'prompt', ...parent },
-    { t: at(102), event: 'compact', ...parent },
+    { t: at(102), event: 'compact.completed', ...parent },
     { t: at(103), event: 'turn.fail', ...parent },
     { t: at(50), event: 'session.start', ...child },
     { t: at(51), event: 'invoke', ...child },
@@ -2441,6 +2486,13 @@ test('a pull installs the runtime, registers every harness, and a second pull ch
 
   const custom = '../custom/telemetry/pi.cjs';
   writeJson(path.join(target, '.pi/settings.json'), { extensions: [custom] });
+  const managedCompact = { type: 'command', command: install.hookCommand('claude', harnesses.claude, install.TELEMETRY_PATH, target), timeout: 5 };
+  const projectPre = { matcher: 'manual', hooks: [{ type: 'command', command: './project/check-compact.sh' }] };
+  const projectPost = { matcher: 'auto', hooks: [{ type: 'command', command: './project/after-compact.sh' }] };
+  writeJson(path.join(target, '.claude/settings.json'), { hooks: {
+    PreCompact: [{ ...projectPre, hooks: [managedCompact, ...projectPre.hooks] }, { hooks: [managedCompact] }],
+    PostCompact: [projectPost],
+  } });
   const first = pull();
   assert.equal(first.status, 0, first.stderr);
   assert.match(first.stdout, /Factory telemetry: registered for claude, codex, antigravity, pi; updated \.claude\/settings\.json, \.codex\/hooks\.json, \.agents\/hooks\.json, \.pi\/settings\.json\.\n$/);
@@ -2450,6 +2502,20 @@ test('a pull installs the runtime, registers every harness, and a second pull ch
   for (const name of ['claude', 'codex', 'antigravity', 'pi']) assert.equal(install.probe(target, name).ok, true, name);
   // Telemetry shares PostToolUse with W12's Read hook, and the other registrations still coexist.
   const claude = readJson(path.join(target, '.claude/settings.json'));
+  assert.deepEqual(claude.hooks.PreCompact, [projectPre], 'pull removes only old managed PreCompact hooks');
+  assert.deepEqual(claude.hooks.PostCompact, [projectPost, { hooks: [managedCompact] }]);
+  const source = readJson(path.join(ROOT, '.claude/settings.json')).hooks;
+  const sourceCommand = install.hookCommand('claude', harnesses.claude, 'runtime/telemetry', ROOT);
+  assert.ok(source.PostCompact.some(group => group.hooks.some(hook => hook.command === sourceCommand)));
+  assert.ok(!(source.PreCompact || []).some(group => group.hooks.some(hook => hook.command === sourceCommand)));
+  const store = tmpDir('post-compact-launcher');
+  const completion = spawnSync('/bin/sh', ['-c', claude.hooks.PostCompact[1].hooks[0].command], { cwd: target, encoding: 'utf8', timeout: 5000,
+    env: { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0', CLAUDE_PROJECT_DIR: target },
+    input: JSON.stringify({ hook_event_name: 'PostCompact', session_id: 'completed', cwd: target, compact_summary: 'PRIVATE_SUMMARY' }),
+  });
+  assert.deepEqual([completion.status, completion.stdout, completion.stderr], [0, '', '']);
+  assert.equal(summarize(lines(store))[0].compactions, 1);
+  assert.doesNotMatch(JSON.stringify(lines(store)), /PRIVATE_SUMMARY/);
   assert.ok(claude.hooks.PreToolUse.some(group => group.hooks.some(hook => /guard\/claude-hook\.cjs/.test(hook.command))));
   assert.ok(claude.hooks.Stop.some(group => group.hooks.some(hook => /artifact-sync\.js/.test(hook.command))));
   const { CLAUDE_READ_COMMAND, PI_EXTENSION } = require('./lib/artifact-sync-settings');

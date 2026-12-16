@@ -23,7 +23,7 @@
     "SessionEnd": [{ "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/runtime/langfuse/bootstrap-claude.cjs\"", "timeout": 10 }] }, { "hooks": [{ "type": "command", "command": "r=\"$CLAUDE_PROJECT_DIR\"; f=\"$r\"/runtime/telemetry/collect.cjs; if [ -n \"$r\" ]; then if [ -f \"$f\" ]; then node \"$f\" claude >/dev/null 2>&1 || :; fi; fi; printf '%s' ''", "timeout": 5 }] }],
     "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "r=\"$CLAUDE_PROJECT_DIR\"; f=\"$r\"/runtime/telemetry/collect.cjs; if [ -n \"$r\" ]; then if [ -f \"$f\" ]; then node \"$f\" claude >/dev/null 2>&1 || :; fi; fi; printf '%s' ''", "timeout": 5 }] }],
     "Notification": [{ "hooks": [{ "type": "command", "command": "r=\"$CLAUDE_PROJECT_DIR\"; f=\"$r\"/runtime/telemetry/collect.cjs; if [ -n \"$r\" ]; then if [ -f \"$f\" ]; then node \"$f\" claude >/dev/null 2>&1 || :; fi; fi; printf '%s' ''", "timeout": 5 }] }],
-    "PreCompact": [{ "hooks": [{ "type": "command", "command": "r=\"$CLAUDE_PROJECT_DIR\"; f=\"$r\"/runtime/telemetry/collect.cjs; if [ -n \"$r\" ]; then if [ -f \"$f\" ]; then node \"$f\" claude >/dev/null 2>&1 || :; fi; fi; printf '%s' ''", "timeout": 5 }] }],
+    "PostCompact": [{ "hooks": [{ "type": "command", "command": "r=\"$CLAUDE_PROJECT_DIR\"; f=\"$r\"/runtime/telemetry/collect.cjs; if [ -n \"$r\" ]; then if [ -f \"$f\" ]; then node \"$f\" claude >/dev/null 2>&1 || :; fi; fi; printf '%s' ''", "timeout": 5 }] }],
     "PostModelSwitch": [{ "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/runtime/langfuse/bootstrap-claude.cjs\"", "timeout": 8 }] }]
   }
 }
