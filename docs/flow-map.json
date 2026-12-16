@@ -577,7 +577,7 @@
           "W12"
         ],
         [
-          "Start the artifact-sync model in the background, in a fresh worktree at the pushed tip",
+          "For each due artifact, use its last compatible landed inspection to scope the update, or inspect all mapped sources if evidence is missing. Start the model in a fresh worktree at the pushed tip",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"
