@@ -10,7 +10,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 
 const SCHEMA = 1;
 const REGISTRY = require('./harnesses.json');
@@ -363,23 +363,77 @@ function storeFile(now, env = process.env) {
   return path.join(storeDir(env), `events-${new Date(now).toISOString().slice(0, 10)}.jsonl`);
 }
 
-function safeParent(dir, uid, create) {
+// Darwin ACLs can grant access even with private POSIX mode bits. Use the native filesec APIs via
+// the system JXA bridge: unlike parsing `ls -le`, this distinguishes an absent ACL from a failed
+// query. Do not interpret ACEs or change them. The shard check queries the opened descriptor.
+const DARWIN_ACL_CHECK = `
+ObjC.import('Foundation');
+ObjC.bindFunction('filesec_init', ['void *', []]);
+ObjC.bindFunction('filesec_free', ['void', ['void *']]);
+ObjC.bindFunction('lstatx_np', ['int', ['char *', 'void *', 'void *']]);
+ObjC.bindFunction('fstatx_np', ['int', ['int', 'void *', 'void *']]);
+ObjC.bindFunction('filesec_query_property', ['int', ['void *', 'int', 'int *']]);
+ObjC.bindFunction('filesec_get_property', ['int', ['void *', 'int', 'int *']]);
+function run(args) {
+  const scope = args.shift();
+  const uid = Number(args.shift());
+  const descriptor = scope === 'descriptor';
+  // This scratch buffer is larger than Darwin's 64-bit struct stat. Only filesec is interpreted.
+  const buffer = $.NSMutableData.dataWithLength(512);
+  const verify = (path, i) => {
+    const sec = $.filesec_init();
+    if (!sec) return false;
+    try {
+      const status = descriptor ? $.fstatx_np(3, buffer.mutableBytes, sec) : $.lstatx_np(path, buffer.mutableBytes, sec);
+      if (status !== 0) return false;
+      const owner = Ref(), mode = Ref(), acl = Ref();
+      // <sys/fcntl.h>: FILESEC_OWNER=1, FILESEC_MODE=4, FILESEC_ACL=5. Check POSIX permissions
+      // from this same stat, so a path cannot change between a mode check and an ACL check.
+      if ($.filesec_get_property(sec, 1, owner) !== 0 || $.filesec_get_property(sec, 4, mode) !== 0 ||
+          $.filesec_query_property(sec, 5, acl) !== 0 || acl[0] !== 0) return false;
+      // Darwin mode_t is 16 bits on both supported architectures; the bridge supplies room for an int.
+      const bits = mode[0] & 0xffff;
+      const type = bits & 0o170000;
+      const ownedByUser = (owner[0] >>> 0) === uid;
+      if (descriptor) return type === 0o100000 && ownedByUser && !(bits & 0o7177);
+      if (type !== 0o040000) return false;
+      if (scope === 'store' && i === args.length - 1) return ownedByUser && !(bits & 0o7077);
+      return (ownedByUser || owner[0] === 0) && (!(bits & 0o022) || (bits & 0o1000) !== 0);
+    } finally { $.filesec_free(sec); }
+  };
+  return (descriptor ? verify() : args.length && args.every(verify)) ? 'verified-no-acl' : 'unverified';
+}`;
+
+function verifyDarwinPermissions(scope, uid, paths, fd) {
+  if (process.platform !== 'darwin') return true;
+  const io = ['pipe', 'pipe', 'pipe'];
+  if (scope === 'descriptor') io.push(fd); // Inherit the already-open shard as descriptor 3.
+  const result = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-', scope, String(uid), ...paths], {
+    input: DARWIN_ACL_CHECK, stdio: io, encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 1500, maxBuffer: 4096,
+  });
+  return !result.error && result.status === 0 && !result.stderr && result.stdout === 'verified-no-acl\n';
+}
+
+function safeParent(dir, uid, create, verifyACL = true) {
   // Resolve system aliases such as macOS /var, then check the canonical chain top-down. Other users must not be
   // able to swap a component before open; a root/user-owned sticky directory (such as /tmp) protects its children.
   let real;
   try { real = fs.realpathSync(dir); } catch (error) {
     if (!create || error.code !== 'ENOENT') throw error;
-    real = path.join(safeParent(path.dirname(dir), uid, create), path.basename(dir));
+    real = path.join(safeParent(path.dirname(dir), uid, create).real, path.basename(dir));
     try { fs.mkdirSync(real, { mode: 0o700 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
   }
   const { root } = path.parse(real);
   let current = root;
+  const dirs = [];
   for (const part of ['', ...real.slice(root.length).split('/').filter(Boolean)]) {
     current = path.join(current, part);
     const stat = fs.lstatSync(current);
     if (!stat.isDirectory() || (stat.uid !== uid && stat.uid !== 0) || ((stat.mode & 0o022) && !(stat.mode & 0o1000))) throw new Error('Unsafe telemetry ancestor');
+    dirs.push(current);
   }
-  return real;
+  if (verifyACL && !verifyDarwinPermissions('ancestors', uid, dirs)) throw new Error('Unverified telemetry ancestor permissions');
+  return { real, dirs };
 }
 
 function withStoreFile(now, env, write, use) {
@@ -388,14 +442,21 @@ function withStoreFile(now, env, write, use) {
   const uid = process.geteuid();
   const file = path.resolve(storeFile(now, env));
   const requestedDir = path.dirname(file);
-  const dir = path.join(safeParent(path.dirname(requestedDir), uid, write), path.basename(requestedDir));
-  if (write) {
+  const parent = safeParent(path.dirname(requestedDir), uid, write, false);
+  const dir = path.join(parent.real, path.basename(requestedDir));
+  const shard = path.join(dir, path.basename(file));
+  if (write && !fs.existsSync(dir)) {
+    if (!verifyDarwinPermissions('ancestors', uid, parent.dirs)) return null;
     try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
   }
   const ds = fs.lstatSync(dir);
   if (!ds.isDirectory() || ds.uid !== uid || (ds.mode & 0o7077)) return null;
-  const fd = fs.openSync(path.join(dir, path.basename(file)), O_NOFOLLOW | O_NONBLOCK | (write ? O_WRONLY | O_APPEND | O_CREAT : O_RDONLY), 0o600);
+  // The reader probes many date shards; an absent or nonregular shard needs no ACL subprocess.
+  if (!write && !fs.lstatSync(shard).isFile()) return null;
+  if (!verifyDarwinPermissions('store', uid, [...parent.dirs, dir])) return null;
+  const fd = fs.openSync(shard, O_NOFOLLOW | O_NONBLOCK | (write ? O_WRONLY | O_APPEND | O_CREAT : O_RDONLY), 0o600);
   try {
+    if (!verifyDarwinPermissions('descriptor', uid, [], fd)) return null;
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o7177)) return null;
     return use(fd);

@@ -204,7 +204,17 @@ function summarize(events) {
       }
       s.awaitingPrompt = false;
     }
-    if (ownTurnEnd) { s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; }
+    if (ownTurnEnd) {
+      // Codex may redeliver Stop/SubagentStop within one native turn. Count the ID once per
+      // session, but time the next prompt from the last stop. ID-less records retain their count.
+      if (separateSubagentSessions && typeof event.turn === 'string' && event.turn) {
+        s.seenTurns ??= new Set();
+        if (!s.seenTurns.has(event.turn)) s.turns += 1;
+        s.seenTurns.add(event.turn);
+      } else s.turns += 1;
+      s.idleSince = separateSubagentSessions ? Math.max(s.idleSince ?? at, at) : at;
+      s.awaitingPrompt = true;
+    }
     if (event.event === 'turn.fail' && s.failedTurns !== undefined) { s.failedTurns += 1; s.idleSince = at; s.awaitingPrompt = true; }
     if (event.event === 'permission' && s.permissions !== undefined) { s.permissions += 1; if (s.blockedSince === null) s.blockedSince = at; }
     if (event.event === 'compact' && s.compactions !== undefined) s.compactions += 1;
@@ -240,7 +250,7 @@ function summarize(events) {
   for (const s of list) {
     const candidate = candidates.get(s.session);
     if (candidate) s.unconfirmedSpawnFrom = candidate;
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle']) delete s[key];
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }

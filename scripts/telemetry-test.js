@@ -350,6 +350,31 @@ test('Codex 0.172 counts native root and child turn stops on their separate sess
   assert.equal(Object.hasOwn(ambiguous, 'ended'), false, 'a prompt alone does not establish root shutdown coverage');
 });
 
+test('Codex counts repeated stop deliveries by turn ID within each session and keeps the latest stop time', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const events = [];
+  for (const [session, stop, start] of [['root', 'Stop', 'SessionStart'], ['child', 'SubagentStop', 'SubagentStart']]) {
+    const common = { session_id: session, ...(session === 'child' ? { agent_id: session, agent_type: 'worker' } : {}) };
+    const event = (seconds, name, turn) => ({ t: at(seconds), ...core.normalize('codex', {
+      ...common, hook_event_name: name, turn_id: turn,
+    }) });
+    const observed = [event(3, start), event(5, stop, 'A'), event(7, stop, 'A'), event(9, stop, 'A'), event(12, 'UserPromptSubmit'),
+      event(15, stop, 'B'), event(20, 'UserPromptSubmit')];
+    const [native] = summarize(observed);
+    assert.deepEqual([native.turns, native.promptGapMs], [2, 8000], session);
+    const older = [event(25, stop), event(27, stop), event(33, 'UserPromptSubmit')];
+    assert.ok(older.every(record => !Object.hasOwn(record, 'turn')));
+    events.push(...observed, ...older);
+  }
+  // Both sessions independently used the same IDs and both also contain separate ID-less stops.
+  const summaries = summarize(events.sort((a, b) => Date.parse(a.t) - Date.parse(b.t)));
+  assert.equal(summaries.length, 2);
+  for (const summary of summaries) {
+    assert.deepEqual([summary.turns, summary.prompts, summary.promptGapMs], [4, 3, 14_000], summary.session);
+    assert.equal(Object.hasOwn(summary, 'seenTurns'), false);
+  }
+});
+
 test('Claude native subagent hooks retain shared-session accounting and the owning persona', () => {
   const cwd = checkoutFixture('main');
   fs.mkdirSync(path.join(cwd, '.agents/agents'), { recursive: true });
@@ -584,6 +609,80 @@ test('record and load refuse permissive paths, links, and nonregular day files w
   fs.chmodSync(shared, 0o777);
   assert.equal(record(path.join(shared, 'store')), null);
   assert.equal(fs.existsSync(path.join(shared, 'store')), false);
+});
+
+test('Darwin refuses unsafe ACLs on ancestors, stores and opened shards without changing them', { skip: process.platform !== 'darwin' }, () => {
+  const parent = tmpDir('darwin-store-metadata');
+  const now = Date.parse('2026-12-06T10:00:00Z');
+  const payload = { hook_event_name: 'Stop', session_id: 'synthetic' };
+  const env = dir => ({ AGENT_BRAIN_TELEMETRY_DIR: dir, HERDR_ENV: '0' });
+  const shard = dir => core.storeFile(now, env(dir));
+  const event = '{"t":"2026-12-06T09:00:00Z","event":"notify","session":"fixture-only"}\n';
+  const directory = dir => { fs.mkdirSync(dir, { mode: 0o700 }); return dir; };
+  const seeded = dir => { directory(dir); fs.writeFileSync(shard(dir), event, { mode: 0o600 }); return dir; };
+  const grant = (file, rule) => {
+    const result = spawnSync('/bin/chmod', ['+a', rule, file], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const acl = file => {
+    const result = spawnSync('/bin/ls', ['-led', file], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.split('\n').slice(1).join('\n');
+  };
+  const refused = (dir, aclPath, expectedACL) => {
+    const before = acl(aclPath);
+    assert.match(before, expectedACL);
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(shard(dir)).mode & 0o777, 0o600);
+    assert.equal(core.record('claude', payload, { env: env(dir), now }), null);
+    assert.equal(core.readDay(now, env(dir)), null);
+    assert.equal(fs.readFileSync(shard(dir), 'utf8'), event);
+    assert.equal(acl(aclPath), before, 'the recorder must not rewrite ACLs');
+  };
+
+  const control = path.join(parent, 'created-private');
+  assert.ok(core.record('claude', payload, { env: env(control), now }));
+  const privateBytes = core.readDay(now, env(control));
+  assert.match(privateBytes, /"session":"synthetic"/);
+  for (const path of [control, shard(control)]) assert.equal(acl(path).trim(), '');
+
+  const explicitStore = seeded(path.join(parent, 'explicit-store'));
+  grant(explicitStore, 'everyone allow list,search');
+  refused(explicitStore, explicitStore, /allow .*search/);
+  const explicitShard = seeded(path.join(parent, 'explicit-shard'));
+  grant(shard(explicitShard), 'everyone allow read');
+  refused(explicitShard, shard(explicitShard), /allow read/);
+
+  const ancestor = directory(path.join(parent, 'ancestor'));
+  const existing = seeded(path.join(ancestor, 'existing'));
+  grant(ancestor, 'everyone allow add_file,add_subdirectory,delete_child');
+  refused(existing, ancestor, /allow .*delete_child/);
+  const missing = path.join(ancestor, 'not-created');
+  assert.equal(core.record('claude', payload, { env: env(missing), now }), null);
+  assert.equal(fs.existsSync(missing), false);
+
+  const source = directory(path.join(parent, 'inheritance-source'));
+  grant(source, 'everyone allow list,search,read,file_inherit,directory_inherit');
+  const inherited = seeded(path.join(source, 'store'));
+  // Move these test-owned objects out of the granting ancestor without rewriting their inherited ACLs.
+  const inheritedStore = path.join(parent, 'inherited-store');
+  fs.renameSync(inherited, inheritedStore);
+  refused(inheritedStore, inheritedStore, /inherited allow .*search/);
+  const inheritedShard = directory(path.join(parent, 'inherited-shard'));
+  fs.renameSync(shard(inheritedStore), shard(inheritedShard));
+  assert.equal(acl(inheritedShard).trim(), '');
+  refused(inheritedShard, shard(inheritedShard), /inherited allow read/);
+
+  const unknown = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    require('node:child_process').spawnSync = () => ({ status: 0, stderr: '', stdout: 'unexpected ACL output\\n' });
+    const core = require(process.argv[1]);
+    const env = { AGENT_BRAIN_TELEMETRY_DIR: process.argv[2] }, now = Number(process.argv[3]);
+    assert.equal(core.append({ event: 'notify' }, { env, now }), false);
+    assert.equal(core.readDay(now, env), null);
+  `, path.join(ROOT, 'runtime/telemetry/core.cjs'), control, String(now)], { encoding: 'utf8' });
+  assert.equal(unknown.status, 0, unknown.stderr);
+  assert.equal(core.readDay(now, env(control)), privateBytes);
 });
 
 test('the hook command prints only what its harness expects, exits 0 whatever it is given, and keeps no content', () => {

@@ -1305,13 +1305,13 @@
           ""
         ],
         [
-          "Verify store ownership, type and permissions before appending; command launchers emit only a no-op response even on collector startup failure",
+          "Verify store ownership, type and permissions before reading or appending, including Darwin ACLs; command launchers emit only a no-op response",
           "det",
           "runtime/telemetry/collect.cjs",
           ""
         ],
         [
-          "Count root and child turns on their owning sessions, clear stale tab attribution, and report only unconfirmed launch matches; dispatch attempts never imply ancestry",
+          "Count Codex root and child turns by native ID within each session, clear stale attribution, and report only unconfirmed launch matches; dispatch never implies ancestry",
           "det",
           "runtime/telemetry/read.cjs",
           ""
