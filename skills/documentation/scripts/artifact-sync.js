@@ -840,14 +840,14 @@ function run({ root, branch, head, token }, deps = {}) {
     const outside = edits.filter(f => !writable.has(f));
     if (outside.length) throw new Error(`the sync agent changed files that are not its artifacts, nothing published: ${outside.join(', ')}`);
     if (edits.length) git(['--literal-pathspecs', 'add', '--', ...edits], wt.dir);
-    // Staging may clean an edited artifact to a different blob. Compare final bytes, unchanged outputs
-    // included, before issuing receipts; unstage only rejected mappings in this disposable index.
+    // A render can change byte identity or push the aggregate over the reader's budget. Check the
+    // complete staged mapping before issuing its receipt; unstage rejected edits in this private index.
     const staged = new Map();
     let tree = git(['write-tree'], wt.dir);
     treeLinks(wt.dir, tree, staged);
-    const checkOutputs = byteCheck(wt.dir, staged);
+    const checkFinalMapping = byteCheck(wt.dir, staged);
     const due = eligible.filter(d => {
-      const mismatch = checkOutputs(ownedPaths([d]));
+      const mismatch = checkFinalMapping(materializedPaths(d, staged));
       if (mismatch) skipped.push({ path: d.path, ...mismatch });
       return !mismatch;
     });

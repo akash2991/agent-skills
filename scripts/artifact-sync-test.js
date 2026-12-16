@@ -838,6 +838,40 @@ test('mapping byte budget includes its sources and outputs, allows 128 MiB exact
   assert.match(sync.plan(r.root, {}).skip, /exceeds 128 MiB/);
 });
 
+test('rendered output growth past the aggregate budget stays pending without blocking a healthy sibling', () => {
+  const r = repo();
+  const write = (cwd, file, text) => fs.writeFileSync(path.join(cwd, file), text);
+  const cfg = structuredClone(CONFIG);
+  cfg.artifacts[0].then = 'if grep -q v3 docs/map.md; then printf "v3!\\n"; else printf "v2\\n"; fi > docs/map.html';
+  write(r.root, 'models.json', JSON.stringify(cfg));
+  const other = ['src/b.js', 'docs/map.md', 'docs/map.html'].reduce((sum, file) => sum + fs.statSync(path.join(r.root, file)).size, 0);
+  fs.truncateSync(path.join(r.root, 'src/a.js'), 128 * 1024 * 1024 - other);
+  const push = () => {
+    git(['commit', '-qam', 'update fixture inputs'], r.root);
+    git(['push', '-q', 'origin', BRANCH], r.root);
+    return git(['rev-parse', 'HEAD'], r.root);
+  };
+  const exact = push();
+  runIt(r, { head: exact, edit: cwd => write(cwd, 'docs/map.md', 'v2\n') });
+  land(r);
+  assert.equal(context(r.root, 'docs/map.html').status, 'current');
+  write(r.root, 'src/b.js', 'UNCHANGED\n'); // same length, different bytes
+  write(r.root, 'web/app.js', 'update sibling\n');
+  const head = push();
+  const result = runIt(r, { head, edit: cwd => {
+    write(cwd, 'docs/map.md', 'v3\n'); // only the renderer adds the extra byte
+    write(cwd, 'docs/page.html', '<p>updated sibling</p>\n');
+  } });
+  assert.match(result, /skipped docs\/map\.md: materialized byte check exceeds 128 MiB/);
+  const state = readState(r.root);
+  assert.deepEqual(state.pending.map(d => d.path), ['docs/map.md']);
+  assert.equal(git(['diff', '--name-only', head, state.published], r.root), 'docs/page.html');
+  land(r);
+  assert.equal(context(r.root, 'docs/page.html').status, 'current');
+  assert.equal(context(r.root, 'docs/map.html').inspectedSourceCommit, exact);
+  assert.equal(context(r.root, 'docs/map.html').status, 'stale');
+});
+
 test('shared sparse settings refuse the whole run rather than modifying the caller config', () => {
   const r = repo();
   git(['config', '--local', 'core.sparseCheckout', 'true'], r.root);
