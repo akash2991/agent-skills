@@ -1299,7 +1299,7 @@
           ""
         ],
         [
-          "Capture the physical session directory and derive checkout, ticket, persona and pane; mark a successful tab lookup with no ticket or persona without storing its label",
+          "Capture the physical session directory, derive checkout via bounded nonblocking Git metadata reads, and derive ticket, persona and pane without storing the tab label",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Deduplicate Codex turns by native ID per session, reconcile Antigravity continuation stops or omit ambiguous totals, clear stale attribution, and report only unconfirmed launch matches",
+          "Deduplicate Codex turns and reconcile Antigravity continuation stops; count shared-session child activity without changing owner attribution, and report only unconfirmed launch matches",
           "det",
           "runtime/telemetry/read.cjs",
           ""
@@ -1325,6 +1325,12 @@
         [
           "Trust a project's hooks in Codex, so its events start arriving",
           "human",
+          null,
+          ""
+        ],
+        [
+          "Update the shipped telemetry guide in its versioned code PR; W12 cannot edit it",
+          "judgment",
           null,
           ""
         ]

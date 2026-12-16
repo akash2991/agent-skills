@@ -20,6 +20,7 @@ const PERSONA = /^[a-z][a-z0-9-]{0,79}$/;
 const TICKET = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,9}-[1-9]\d{0,5})(?![A-Za-z0-9])/;
 const PANE = /^[A-Za-z0-9_.:-]{1,120}$/;
 const MAX_LINE = 3500;
+const MAX_GIT_METADATA = 4096;
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9 ._:/()[\]-]{0,127}$/;
 const PI_INPUT_SOURCES = new Set(['interactive', 'extension', 'rpc']);
 
@@ -209,6 +210,31 @@ function checkout(cwd) {
   return checkoutAt(physicalDirectory(path.isAbsolute(cwd) ? cwd : path.resolve(cwd)));
 }
 
+// Optional attribution: inspect the open descriptor before reading it, even if lstat saw a
+// regular file. Use a single bounded read and reject path identity or byte-count mismatches.
+// Only a missing path (e.g. commondir in a main checkout) is distinct from an unsupported file.
+function readGitMetadata(file, observed) {
+  const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants;
+  if (!O_NOFOLLOW || !O_NONBLOCK) throw new Error('Cannot safely open Git metadata');
+  if (!observed) {
+    try { observed = fs.lstatSync(file); }
+    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  }
+  if (!observed.isFile() || observed.size < 1 || observed.size > MAX_GIT_METADATA) throw new Error('Unsupported Git metadata');
+  const fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== observed.dev || stat.ino !== observed.ino ||
+        stat.size < 1 || stat.size > MAX_GIT_METADATA) throw new Error('Unsupported opened Git metadata');
+    const body = Buffer.alloc(stat.size + 1);
+    const size = fs.readSync(fd, body, 0, body.length, 0);
+    if (size !== stat.size) throw new Error('Incomplete or changed Git metadata');
+    const line = body.toString('utf8', 0, size).replace(/\r?\n$/, '');
+    if (!line || /[\r\n\0]/.test(line)) throw new Error('Unsupported Git metadata line');
+    return line;
+  } finally { fs.closeSync(fd); }
+}
+
 function checkoutAt(dir) {
   for (let depth = 0; dir && depth < 40; depth += 1) {
     const dot = path.join(dir, '.git');
@@ -218,13 +244,15 @@ function checkoutAt(dir) {
       try {
         let gitDir = dot;
         if (stat.isFile()) {
-          const pointer = /^gitdir:\s*(.+)\s*$/m.exec(fs.readFileSync(dot, 'utf8'));
-          if (!pointer) return { root: dir };
-          gitDir = path.resolve(dir, pointer[1]);
-        }
-        let common = gitDir;
-        try { common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim()); } catch { /* the main checkout */ }
-        const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+          const pointer = readGitMetadata(dot, stat);
+          if (!pointer.startsWith('gitdir: ') || !pointer.slice(8)) return { root: dir };
+          gitDir = path.resolve(dir, pointer.slice(8));
+          if (!fs.lstatSync(gitDir).isDirectory()) return { root: dir };
+        } else if (!stat.isDirectory()) return { root: dir };
+        const commonPointer = readGitMetadata(path.join(gitDir, 'commondir'));
+        const common = commonPointer === null ? gitDir : path.resolve(gitDir, commonPointer);
+        const head = readGitMetadata(path.join(gitDir, 'HEAD'))?.trim();
+        if (!head) return { root: dir };
         const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
         const project = path.basename(common) === '.git' ? path.dirname(common) : common;
         return { root: dir, project, ...(ref ? { branch: ref[1].slice(0, 200) } : {}) };

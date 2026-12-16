@@ -11,6 +11,9 @@ Every version of the brain a project can install, newest first. The version is `
 - FAC-57 — `agent-brain pull` installs factory telemetry for Claude Code, Codex, Antigravity and Pi without replacing project-owned settings. Hooks record session activity as metadata in a private local store without keeping prompts, commands or tool output. Failure counts require a reported outcome, and prompt gaps do not imply human input. Codex launchers travel with Git checkouts and attribute work to the session directory, not the tool directory; they require a POSIX-compatible Codex session shell and native hook trust. Antigravity continuations do not count as new turns, prompts, or idle gaps. Set `AGENT_BRAIN_TELEMETRY=off` to disable recording. Pane and timing matches are unconfirmed launch candidates, never proof of parentage.
 - FAC-57 — `agent-brain onboard [<harness>]` preflights and registers hooks, probes command hooks under `sh`, and lists what each harness can report. Use `--check` to check real-session delivery and `--like <harness> --config <path>` in the brain source to define a harness with dedicated settings that future pulls will distribute. Reserved installer paths and managed files cannot be used as harness settings.
 
+### Fixed
+- FAC-57 — Claude child activity no longer replaces or clears the owning session's checkout or ticket. Telemetry skips unsupported Git metadata and records sparse attribution instead of blocking on special files.
+
 ## 2.0.0 - 2026-12-16
 
 ### Added

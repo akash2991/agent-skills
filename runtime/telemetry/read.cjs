@@ -105,7 +105,7 @@ function discardCycles(candidates) {
   }
 }
 
-function updateAttribution(session, event, separateSubagentSessions) {
+function updateAttribution(session, event) {
   const location = sessionLocation(event);
   // A physical cwd can prove a move out of Git; an event with neither a checkout nor a physical cwd
   // is sparse, not proof that the prior checkout disappeared. Legacy Codex events supply no location.
@@ -134,8 +134,7 @@ function updateAttribution(session, event, separateSubagentSessions) {
     if (event.ticketFrom) session.ticketFrom = event.ticketFrom;
     else delete session.ticketFrom;
   }
-  // Shared-session subagent events (Claude) must not replace the owning session's persona.
-  if (event.persona && (!event.agentId || separateSubagentSessions)) {
+  if (event.persona) {
     session.persona = event.persona;
     if (event.personaFrom) session.personaFrom = event.personaFrom;
     else delete session.personaFrom;
@@ -187,7 +186,9 @@ function summarize(events) {
     const entry = REGISTRY.harnesses[event.harness];
     const separateSubagentSessions = entry?.separateSubagentSessions === true;
     const childTurnEnd = separateSubagentSessions && event.event === 'subagent.stop';
-    const childLifecycle = childTurnEnd || (separateSubagentSessions && event.event === 'subagent.start');
+    const subagentEvent = event.event === 'subagent.start' || event.event === 'subagent.stop';
+    const childLifecycle = separateSubagentSessions && subagentEvent;
+    const sharedChild = !separateSubagentSessions && (event.agentId || subagentEvent);
     let s = sessions.get(event.session);
     if (!s) {
       const known = reports(event.harness);
@@ -228,8 +229,12 @@ function summarize(events) {
       }
       if (s.pane && s.pane !== event.pane) s.changedPane = true;
     }
-    updateAttribution(s, event, separateSubagentSessions);
-    for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
+    // A Claude child can run in a different checkout under the same session ID. Keep its
+    // activity in the totals without having it establish or invalidate the owner's context.
+    if (!sharedChild) {
+      updateAttribution(s, event);
+      for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
+    }
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
     if (s.continuations) observeExecution(s, event, at);
     else if (event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt)) countPrompt(s, at);

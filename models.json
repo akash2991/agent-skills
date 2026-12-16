@@ -13,10 +13,6 @@
       "outputs": ["docs/flow-map.html"]
     },
     {
-      "path": "runtime/telemetry/README.md",
-      "sources": ["runtime/telemetry/*.cjs", "runtime/telemetry/harnesses.json", "scripts/agent-brain.js", "scripts/lib/telemetry-install.js", "scripts/lib/native-settings.js", ".claude/settings.json", ".codex/hooks.json", ".pi/settings.json", ".agents/hooks.json"]
-    },
-    {
       "path": "docs/orchestrator-hld.html",
       "sources": ["skills/orchestrator/**", ".claude/commands/orchestrator.md", ".pi/prompts/orchestrator.md", "commands/orchestrator.toml", ".gemini/commands/orchestrator.toml"]
     }

@@ -52,6 +52,15 @@ function checkoutFixture(branch = 'FAC-12-thing') {
   return root;
 }
 
+function linkedWorktreeFixture() {
+  const main = tmpDir('main-checkout');
+  const tree = path.join(tmpDir('linked-checkouts'), 'FAC-3-fix');
+  gitAt(main, 'init', '-q', '-b', 'FAC-12-owner');
+  gitAt(main, 'commit', '-q', '--allow-empty', '-m', 'fixture');
+  gitAt(main, 'worktree', 'add', '-q', '-b', 'FAC-3-fix', tree);
+  return { main, tree, gitDir: gitAt(tree, 'rev-parse', '--absolute-git-dir').trim() };
+}
+
 // A project that has the telemetry runtime installed, as a pull leaves it.
 function projectFixture() {
   const root = tmpDir('project');
@@ -606,15 +615,106 @@ test('tab personas and their provenance follow observed tab changes and successf
 });
 
 test('a linked worktree reports its own root and the main checkout as its project', () => {
-  const main = checkoutFixture('main');
-  const tree = tmpDir('worktree');
-  const gitDir = path.join(main, '.git', 'worktrees', 'wt');
-  fs.mkdirSync(gitDir, { recursive: true });
-  fs.writeFileSync(path.join(gitDir, 'HEAD'), 'ref: refs/heads/FAC-3-fix\n');
-  fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n');
-  fs.writeFileSync(path.join(tree, '.git'), `gitdir: ${gitDir}\n`);
+  const { main, tree } = linkedWorktreeFixture();
+  assert.deepEqual(core.checkout(main), { root: main, project: main, branch: 'FAC-12-owner' });
   assert.deepEqual(core.checkout(tree), { root: tree, project: main, branch: 'FAC-3-fix' });
+  gitAt(tree, 'checkout', '-q', '--detach');
+  assert.deepEqual(core.checkout(tree), { root: tree, project: main });
   assert.deepEqual(core.checkout(tmpDir('bare')), {});
+});
+
+test('Git attribution skips unsupported metadata using verified, nonblocking and bounded descriptor reads', async t => {
+  const { tree, gitDir } = linkedWorktreeFixture();
+  const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+  for (const [label, target, mode] of [
+    ['nonregular pointer', path.join(tree, '.git'), 'nonregular-path'],
+    ['short pointer read', path.join(tree, '.git'), 'short-read'],
+    ['oversized commondir', path.join(gitDir, 'commondir'), 'oversized-descriptor'],
+    ['replaced commondir', path.join(gitDir, 'commondir'), 'replaced-descriptor'],
+    ['nonregular HEAD descriptor', path.join(gitDir, 'HEAD'), 'nonregular-descriptor'],
+    ['unavailable HEAD', path.join(gitDir, 'HEAD'), 'unavailable'],
+  ]) await t.test(label, st => {
+    // Only plain fixture files exist. Mock filesystem results; never open a special file.
+    const api = { ...fs };
+    const descriptor = 123456;
+    const seen = [];
+    st.mock.method(fs, 'lstatSync', (file, ...args) => {
+      if (file === target && mode === 'nonregular-path') return { isFile: () => false, isDirectory: () => false };
+      return api.lstatSync(file, ...args);
+    });
+    st.mock.method(fs, 'openSync', (file, flags, ...args) => {
+      if (file !== target) return api.openSync(file, flags, ...args);
+      seen.push(['open', flags]);
+      if (mode === 'unavailable') throw Object.assign(new Error('mock metadata unavailable'), { code: 'EAGAIN' });
+      return descriptor;
+    });
+    st.mock.method(fs, 'fstatSync', (fd, ...args) => {
+      if (fd !== descriptor) return api.fstatSync(fd, ...args);
+      seen.push(['fstat']);
+      const { size, dev, ino } = api.lstatSync(target);
+      return { size: mode === 'oversized-descriptor' ? 1_000_000 : size, dev,
+        ino: mode === 'replaced-descriptor' ? ino + 1 : ino, isFile: () => mode !== 'nonregular-descriptor' };
+    });
+    st.mock.method(fs, 'readSync', (fd, buffer, offset, size, position) => {
+      if (fd !== descriptor) return api.readSync(fd, buffer, offset, size, position);
+      seen.push(['read', buffer.length, offset, size, position]);
+      return 0;
+    });
+    st.mock.method(fs, 'closeSync', fd => {
+      if (fd !== descriptor) return api.closeSync(fd);
+      seen.push(['close']);
+    });
+    assert.deepEqual(core.checkout(tree), { root: tree });
+    const expected = mode === 'nonregular-path' ? [] : [['open', O_RDONLY | O_NONBLOCK | O_NOFOLLOW]];
+    if (!['nonregular-path', 'unavailable'].includes(mode)) {
+      expected.push(['fstat']);
+      if (mode === 'short-read') {
+        const bound = api.lstatSync(target).size + 1;
+        expected.push(['read', bound, 0, bound, 0]);
+      }
+      expected.push(['close']);
+    }
+    assert.deepEqual(seen, expected);
+  });
+});
+
+test('Claude child worktrees contribute activity without moving their owner; independent Codex IDs keep their own locations', () => {
+  const { main, tree } = linkedWorktreeFixture();
+  const outside = tmpDir('no-checkout');
+  const store = tmpDir('owner-attribution');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' };
+  let now = Date.parse('2026-12-06T10:00:00Z');
+  const claude = (hook_event_name, cwd, extra) => core.record('claude', {
+    hook_event_name, session_id: 'owner', cwd, ...extra,
+  }, { env, now: now++ });
+  const latest = () => summarize(load({ env, now }))[0];
+  const attribution = s => [s.root, s.project, s.branch, s.ticket, s.ticketFrom];
+  claude('SessionStart', main);
+  const child = claude('PostToolUse', tree, { agent_id: 'child', tool_name: 'Bash', tool_input: { command: 'npm test' } });
+  const afterChild = latest();
+  assert.deepEqual(attribution(child), [tree, main, 'FAC-3-fix', 'FAC-3', 'branch']);
+  assert.equal(child.physicalCwd, tree);
+  assert.deepEqual(attribution(afterChild), [main, main, 'FAC-12-owner', 'FAC-12', 'branch']);
+  assert.deepEqual([afterChild.tools, afterChild.acts], [1, { test: 1 }]);
+  assert.deepEqual(attribution(summarize([child])[0]), Array(5).fill(undefined), 'a child-only lookback is not owner evidence');
+  claude('SubagentStart', outside, { agent_id: 'child' });
+  assert.deepEqual(attribution(latest()), attribution(afterChild), 'a child outside Git cannot clear owner attribution');
+  assert.equal(latest().subagents, 1);
+  claude('UserPromptSubmit', tree);
+  assert.deepEqual(attribution(latest()), attribution(child), 'a native owner event can move into the linked worktree');
+  claude('Stop', outside);
+  assert.deepEqual(attribution(latest()), Array(5).fill(undefined), 'the owner can also move out of Git');
+
+  const codex = (hook_event_name, session_id, cwd, extra) => {
+    const event = { ...core.normalize('codex', { hook_event_name, session_id, cwd: outside, ...extra }), sessionCwd: cwd };
+    return { t: new Date(now++).toISOString(), ...event, ...core.derive(event, { env }) };
+  };
+  const independent = new Map(summarize([
+    codex('SessionStart', 'codex-root', main),
+    codex('SubagentStart', 'codex-child', tree, { agent_id: 'child' }),
+  ]).map(s => [s.session, s]));
+  assert.deepEqual(attribution(independent.get('codex-root')), attribution(afterChild));
+  assert.deepEqual(attribution(independent.get('codex-child')), attribution(child));
 });
 
 test('record appends one private line, honours the off switch, and cannot throw', () => {
@@ -838,6 +938,39 @@ test('the Pi extension records through the same shape and returns nothing to Pi'
   assert.deepEqual([written[2].session, written[2].tool, written[2].acts, written[2].ok, written[2].model], ['pi-session-1', 'bash', ['test'], false, 'gpt-6.2-sol']);
   assert.deepEqual([written[1].promptChars, written[1].source], [16, 'interactive']);
   assert.doesNotMatch(JSON.stringify(written), /hunter2|secret output|private prompt/);
+});
+
+test('Pi prompt callback returns normally and records sparse attribution when Git metadata is unavailable', t => {
+  const { tree, gitDir } = linkedWorktreeFixture();
+  const head = path.join(gitDir, 'HEAD');
+  const store = tmpDir('pi-sparse-git');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' };
+  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  const open = fs.openSync;
+  const flagsSeen = [];
+  t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+    if (file !== head) return open(file, flags, ...args);
+    flagsSeen.push(flags);
+    throw Object.assign(new Error('mock metadata unavailable'), { code: 'EAGAIN' });
+  });
+  Object.assign(process.env, env);
+  try {
+    const handlers = {};
+    piExtension({ on: (event, handler) => { handlers[event] = handler; } });
+    const ctx = { cwd: tree, sessionManager: { getSessionId: () => 'pi-sparse' } };
+    assert.equal(handlers.input({ text: 'PRIVATE_PROMPT', source: 'interactive' }, ctx), undefined);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+  assert.deepEqual(flagsSeen, [O_RDONLY | O_NONBLOCK | O_NOFOLLOW]);
+  const written = lines(store);
+  assert.equal(written.length, 1);
+  const [event] = written;
+  assert.deepEqual([event.event, event.session, event.root, event.physicalCwd, event.promptChars],
+    ['prompt', 'pi-sparse', tree, tree, 'PRIVATE_PROMPT'.length]);
+  assert.deepEqual([event.project, event.branch, event.ticket, event.ticketFrom], [undefined, undefined, 'FAC-3', 'worktree']);
+  assert.doesNotMatch(JSON.stringify(event), /PRIVATE_PROMPT/);
 });
 
 test('Pi can report a rewritten final success after the shell failed without parenting a recipient', () => {
@@ -2312,6 +2445,8 @@ test('a pull installs the runtime, registers every harness, and a second pull ch
   assert.equal(first.status, 0, first.stderr);
   assert.match(first.stdout, /Factory telemetry: registered for claude, codex, antigravity, pi; updated \.claude\/settings\.json, \.codex\/hooks\.json, \.agents\/hooks\.json, \.pi\/settings\.json\.\n$/);
   assert.deepEqual(fs.readdirSync(path.join(target, install.TELEMETRY_PATH)).sort(), ['README.md', 'collect.cjs', 'core.cjs', 'harnesses.json', 'pi.cjs', 'read.cjs']);
+  assert.deepEqual(fs.readFileSync(path.join(target, install.TELEMETRY_PATH, 'README.md')),
+    fs.readFileSync(path.join(ROOT, 'runtime/telemetry/README.md')), 'pull installs the versioned guide as-is');
   for (const name of ['claude', 'codex', 'antigravity', 'pi']) assert.equal(install.probe(target, name).ok, true, name);
   // Telemetry shares PostToolUse with W12's Read hook, and the other registrations still coexist.
   const claude = readJson(path.join(target, '.claude/settings.json'));
