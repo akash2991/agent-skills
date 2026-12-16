@@ -30,7 +30,8 @@ const OWNED_EXTENSIONS = new Set([`../${SOURCE_PATH}/pi.cjs`, `../${TELEMETRY_PA
 const LAYOUTS = new Set(['claude-project', 'config-dir', 'installation']);
 const SOURCE_GIT_ROOT = '"$(git rev-parse --show-toplevel 2>/dev/null)"';
 // Include the case-folded names of managed root files whose canonical install paths use uppercase.
-const RESERVED_ROOT_FILES = new Set(['agents.md', 'soul.md', 'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'manifest.json', 'plugin.json']);
+const RESERVED_CONFIG_PATHS = new Set(['agents.md', 'soul.md', 'package.json', 'package-lock.json', 'npm-shrinkwrap.json',
+  'manifest.json', 'plugin.json', '.claude/settings.local.json']);
 // Pull's guard and artifact sync write these files even if the matching telemetry entry is absent.
 const SHARED_SETTINGS_FILES = new Map([
   ['.claude/settings.json', ['claude', 'claude-hooks', 'claude-project']],
@@ -63,7 +64,7 @@ function validateConfigPath(config, label, name, entry) {
     const shared = SHARED_SETTINGS_FILES.get(prefix);
     const compatible = shared && i === parts.length && config === prefix && name === shared[0] &&
       entry.format === shared[1] && (!shared[2] || entry.layout === shared[2]) && !usesCodexSchema(name, entry);
-    if (managed || RESERVED_ROOT_FILES.has(prefix) || (shared && !compatible)) {
+    if (managed || RESERVED_CONFIG_PATHS.has(prefix) || (shared && !compatible)) {
       throw new Error(`${label} cannot use reserved or managed path ${prefix} (in ${config})`);
     }
   }

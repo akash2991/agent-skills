@@ -194,7 +194,8 @@ function observeExecution(session, event, at) {
   }
   state.attempt = attempt;
   state.firstInvocation = null;
-  session.idleSince = at;
+  // A Stop can leave background work running. Historical records lack idle evidence.
+  session.idleSince = event.fullyIdle === true ? at : null;
 }
 
 function summarize(events) {

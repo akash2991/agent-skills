@@ -11,6 +11,7 @@ const { readSettings, readProjectedSettings, planSettingsWrite, applySettingsWri
 const { isWithin } = require('./install-paths');
 
 const RUNTIME_PATH = '.agent-brain/observability';
+const RELEASE_RUNTIME = path.resolve(__dirname, '../../runtime/langfuse');
 const LEGACY_PI_PACKAGE = 'npm:@langfuse/pi-observability-plugin@0.1.2';
 const LEGACY_CLAUDE_PLUGIN = 'langfuse-observability@langfuse-observability';
 const CLAUDE_HOOK_COMMAND = 'node "$HOME/.cache/agent-brain/bootstrap/bootstrap-claude.cjs"';
@@ -140,38 +141,54 @@ function privateDir(dir) {
   return dir;
 }
 
+function writeCacheBytes(file, bytes) {
+  const temp = `${file}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(temp, bytes, { mode: 0o600, flag: 'wx' });
+  try { fs.chmodSync(temp, 0o600); fs.renameSync(temp, file); }
+  catch (error) { fs.unlinkSync(temp); throw error; }
+}
+
 function prepareCache(target, settings, run, options) {
-  const runtime = path.join(target, RUNTIME_PATH);
+  // Only presence is needed here. The invoking release, not any installed project file,
+  // supplies the cache location, dependency manifests, and bootstrap executable bytes.
   for (const file of ['package.json', 'package-lock.json', 'pi.js', 'claude.cjs', 'bootstrap.js', 'bootstrap-claude.cjs']) {
-    const stat = fs.lstatSync(path.join(runtime, file));
+    const stat = fs.lstatSync(path.join(target, RUNTIME_PATH, file));
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Brain tracing runtime is incomplete; pull updated assets before setup.');
   }
-  const { dependencyCacheDir } = require(path.join(runtime, 'dependencies.cjs'));
+  const { dependencyCacheDir, LOCK_FINGERPRINT } = require('../../runtime/langfuse/dependencies.cjs');
+  const releaseBytes = file => fs.readFileSync(path.join(RELEASE_RUNTIME, file));
+  const manifests = new Map(['package.json', 'package-lock.json'].map(file => [file, releaseBytes(file)]));
+  const bootstrapFiles = new Map(['bootstrap.js', 'bootstrap-claude.cjs', 'brain-trace.cjs'].map(file => [file, releaseBytes(file)]));
+  const fingerprint = hash(manifests.get('package-lock.json'));
+  if (fingerprint !== LOCK_FINGERPRINT) throw new Error('Invoking release dependency lock changed; retry with a stable brain release.');
   const cache = privateDir(options.dependencyRoot || dependencyCacheDir({ home: settings.home }));
-  const lock = fs.readFileSync(path.join(runtime, 'package-lock.json'));
-  const fingerprint = hash(lock);
+  const readyFile = path.join(cache, 'brain-ready.json');
+  const matchingManifests = () => {
+    try {
+      return [...manifests].every(([file, bytes]) => {
+        const dest = path.join(cache, file), stat = fs.lstatSync(dest);
+        return stat.isFile() && stat.size === bytes.length && fs.readFileSync(dest).equals(bytes);
+      });
+    } catch { return false; }
+  };
   let ready;
-  try { ready = JSON.parse(fs.readFileSync(path.join(cache, 'brain-ready.json'), 'utf8')).fingerprint === fingerprint
-    && fs.readFileSync(path.join(cache, 'package-lock.json')).equals(lock)
-    && fs.readFileSync(path.join(cache, 'package.json')).equals(fs.readFileSync(path.join(runtime, 'package.json')))
-    && fs.existsSync(path.join(cache, 'node_modules/@langfuse/otel/package.json')); } catch { ready = false; }
+  try { ready = JSON.parse(fs.readFileSync(readyFile, 'utf8')).fingerprint === fingerprint
+    && matchingManifests() && fs.existsSync(path.join(cache, 'node_modules/@langfuse/otel/package.json')); } catch { ready = false; }
   if (!ready) {
-    fs.copyFileSync(path.join(runtime, 'package.json'), path.join(cache, 'package.json'));
-    fs.copyFileSync(path.join(runtime, 'package-lock.json'), path.join(cache, 'package-lock.json'));
+    fs.rmSync(readyFile, { force: true });
+    for (const [file, bytes] of manifests) writeCacheBytes(path.join(cache, file), bytes);
     const result = run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--omit=dev', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund'], { cwd: cache, encoding: 'utf8', timeout: 120000 });
     if (result.error || result.status !== 0) throw new Error('Brain files installed, but protected tracing dependencies failed. No native tracing registration was changed; retry setup.');
-    atomicJSON(path.join(cache, 'brain-ready.json'), { schema: 1, fingerprint });
-    fs.chmodSync(path.join(cache, 'brain-ready.json'), 0o600);
+    if (!matchingManifests()) throw new Error('Tracing cache manifests changed during preparation; cache not marked ready.');
+    atomicJSON(readyFile, { schema: 1, fingerprint }, { newMode: 0o600 });
   }
   const bootstrap = privateDir(path.join(settings.home, '.cache/agent-brain/bootstrap'));
-  for (const file of ['bootstrap.js', 'bootstrap-claude.cjs', 'brain-trace.cjs']) {
+  for (const [file, bytes] of bootstrapFiles) {
     const dest = path.join(bootstrap, file);
     try { if (fs.lstatSync(dest).isSymbolicLink()) throw new Error('Unsafe bootstrap cache'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    fs.writeFileSync(dest, fs.readFileSync(path.join(runtime, file)), { mode: 0o600 });
-    fs.chmodSync(dest, 0o600);
+    writeCacheBytes(dest, bytes);
   }
-  atomicJSON(path.join(bootstrap, 'package.json'), { name: 'agent-brain-worktree-bootstrap', version: '1.0.0', private: true, pi: { extensions: ['./bootstrap.js'] } });
-  fs.chmodSync(path.join(bootstrap, 'package.json'), 0o600);
+  atomicJSON(path.join(bootstrap, 'package.json'), { name: 'agent-brain-worktree-bootstrap', version: '1.0.0', private: true, pi: { extensions: ['./bootstrap.js'] } }, { newMode: 0o600 });
   return { cache, bootstrap };
 }
 

@@ -437,8 +437,10 @@ function normalize(harness, payload, entry = nativeRegistry().harnesses[harness]
   if (entry.stopContinuations === true && native === 'Stop' && kind === 'turn.end') {
     const executionNum = nativeField(payload, 'executionNum');
     const continuationActive = nativeField(payload, 'continuationActive');
+    const fullyIdle = nativeField(payload, 'fullyIdle');
     if (Number.isSafeInteger(executionNum) && executionNum >= 0) event.executionNum = executionNum;
     if (typeof continuationActive === 'boolean') event.continuationActive = continuationActive;
+    if (typeof fullyIdle === 'boolean') event.fullyIdle = fullyIdle;
   }
   if (kind === 'tool' || kind === 'tool.fail' || kind === 'permission') {
     set('tool', pick(payload, ['tool_name', 'toolName', 'toolCall.name']), NAME);

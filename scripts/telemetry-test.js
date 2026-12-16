@@ -306,8 +306,9 @@ test('Antigravity reconciles continuation stops rather than inventing prompts, t
     hookEventName, conversationId: 'execution-loop', lastUserInput: 'PRIVATE_USER_TEXT', ...fields,
   }) });
   const invoke = seconds => native(seconds, 'PreInvocation', { invocationNum: 0 });
-  const stop = (seconds, executionNum) => native(seconds, 'Stop', {
-    executionNum, continuationActive: executionNum > 0, fullyIdle: true, terminationReason: 'NO_TOOL_CALL', error: 'PRIVATE_STOP_TEXT',
+  const stop = (seconds, executionNum, idle = { fullyIdle: true }) => native(seconds, 'Stop', {
+    executionNum, continuationActive: executionNum > 0, ...idle,
+    terminationReason: 'NO_TOOL_CALL', error: 'PRIVATE_STOP_TEXT',
   });
   const metrics = events => {
     const [s] = summarize(events);
@@ -319,13 +320,28 @@ test('Antigravity reconciles continuation stops rather than inventing prompts, t
   assert.deepEqual(metrics([...first, invoke(3), stop(4, 0)]), [2, 2, 1000]);
   assert.deepEqual(metrics([...continued, invoke(5), stop(6, 2), invoke(10), stop(11, 0)]), [2, 2, 4000],
     'next-prompt timing uses the last continuation stop');
-  assert.deepEqual([continued[3].executionNum, continued[3].continuationActive], [1, true]);
-  assert.deepEqual([continued[1].executionNum, continued[1].continuationActive], [0, false]);
-  assert.doesNotMatch(JSON.stringify(continued), /PRIVATE_|NO_TOOL_CALL|fullyIdle/);
-  const unexpected = native(3, 'PreInvocation', { executionNum: 1, continuationActive: true });
-  assert.equal(Object.hasOwn(unexpected, 'executionNum'), false);
-  assert.equal(Object.hasOwn(unexpected, 'continuationActive'), false);
-  assert.equal(Object.hasOwn(core.normalize('claude', { hook_event_name: 'Stop', executionNum: 0 }), 'executionNum'), false);
+  assert.deepEqual([continued[3].executionNum, continued[3].continuationActive, continued[3].fullyIdle], [1, true, true]);
+  assert.deepEqual([continued[1].executionNum, continued[1].continuationActive, continued[1].fullyIdle], [0, false, true]);
+  assert.doesNotMatch(JSON.stringify(continued), /PRIVATE_|NO_TOOL_CALL/);
+  const busy = stop(2, 0, { fullyIdle: false });
+  const absent = stop(2, 0, {});
+  const mistyped = stop(2, 0, { fullyIdle: 'true' });
+  assert.equal(busy.fullyIdle, false);
+  for (const event of [absent, mistyped]) assert.equal(Object.hasOwn(event, 'fullyIdle'), false);
+  for (const boundary of [busy, absent, mistyped]) {
+    assert.deepEqual(metrics([invoke(1), boundary, invoke(3), stop(4, 0)]), [2, 2, 0]);
+  }
+  for (const idle of [{ fullyIdle: false }, {}]) {
+    assert.deepEqual(metrics([...first, invoke(3), stop(4, 1, idle), invoke(10), stop(11, 0)]), [2, 2, 0],
+      'the latest non-idle or unknown Stop must clear an earlier idle boundary');
+  }
+  assert.deepEqual(metrics([invoke(1), busy, invoke(3), stop(4, 1), invoke(10), stop(11, 0)]), [2, 2, 6000]);
+  const historical = [...continued, invoke(10), stop(11, 0)].map(({ fullyIdle, ...event }) => event);
+  assert.deepEqual(metrics(historical), [2, 2, 0], 'replay retains observed turns, but never imputes historical idle time');
+  const unexpected = native(3, 'PreInvocation', { executionNum: 1, continuationActive: true, fullyIdle: true });
+  for (const key of ['executionNum', 'continuationActive', 'fullyIdle']) assert.equal(Object.hasOwn(unexpected, key), false);
+  const claude = core.normalize('claude', { hook_event_name: 'Stop', executionNum: 0, fullyIdle: true });
+  for (const key of ['executionNum', 'fullyIdle']) assert.equal(Object.hasOwn(claude, key), false);
 
   // Without a later Stop, the pending invocation could belong to either the same or a new turn.
   assert.deepEqual(metrics([...first, invoke(3)]), [undefined, 1, undefined]);
@@ -337,7 +353,7 @@ test('Antigravity reconciles continuation stops rather than inventing prompts, t
   ]) assert.deepEqual(metrics(ambiguous), [undefined, undefined, undefined]);
 
   // Legacy normalized Stop events had no continuation metadata. They can't support these metrics.
-  const legacy = continued.map(({ executionNum, continuationActive, ...event }) => event);
+  const legacy = continued.map(({ executionNum, continuationActive, fullyIdle, ...event }) => event);
   const tool = native(5, 'PostToolUse', { error: '', toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } });
   const [old] = summarize([...legacy, tool]);
   for (const key of ['prompts', 'turns', 'promptGapMs']) assert.equal(Object.hasOwn(old, key), false, key);
@@ -1440,7 +1456,7 @@ test('a session summary counts what happened, times the waits, and leaves out wh
     { t: at(50), event: 'session.start', ...child },
     { t: at(51), event: 'invoke', ...child },
     { t: at(52), event: 'invoke', ...child },
-    { t: at(53), event: 'turn.end', executionNum: 0, continuationActive: false, ...child },
+    { t: at(53), event: 'turn.end', executionNum: 0, continuationActive: false, fullyIdle: true, ...child },
     { t: at(63), event: 'invoke', ...child },
     { t: at(64), event: 'turn.end', executionNum: 0, continuationActive: false, ...child },
     { t: at(70), event: 'turn.end', harness: 'claude' },
@@ -3354,13 +3370,18 @@ test('reserved and managed paths are rejected in authored and hand-edited defini
   const brain = brainFixture();
   const originalFile = path.join(brain, 'runtime/telemetry/harnesses.json');
   const original = fs.readFileSync(originalFile, 'utf8');
+  const local = path.join(brain, '.claude/settings.local.json');
+  writeJson(local, { fixture: 'project local override' });
+  const localBytes = fs.readFileSync(local);
   const configs = ['.agent-brain/install-state.json', '.agent-brain/tracing.json', 'models.json', 'package.json', 'manifest.json', '.agents/skills/example/config.json',
-    'models.json/hooks.json', 'PACKAGE.json/child.json', 'agents.md/hooks.json', 'SOUL.md/hooks.json', '.agent-brain/install-state.json/child.json', '.claude/settings.json/child.json'];
+    'models.json/hooks.json', 'PACKAGE.json/child.json', 'agents.md/hooks.json', 'SOUL.md/hooks.json', '.agent-brain/install-state.json/child.json', '.claude/settings.json/child.json',
+    '.claude/settings.local.json', '.CLAUDE/Settings.Local.json', '.claude/settings.local.json/hooks.json', '.Claude/Settings.Local.JSON/nested/hooks.json'];
   for (const config of configs) {
     const authored = cli(brain, ['onboard', 'newcli', '--like', 'codex', '--config', config, '--target', brain]);
     assert.equal(authored.status, 2, config);
     assert.match(authored.stderr, /reserved or managed path/);
     assert.equal(fs.readFileSync(originalFile, 'utf8'), original);
+    assert.deepEqual(fs.readFileSync(local), localBytes);
     const registry = JSON.parse(original);
     if (config.startsWith('.claude/')) delete registry.harnesses.claude; // The guard still writes this file.
     registry.harnesses.newcli = { ...registry.harnesses.codex, config };

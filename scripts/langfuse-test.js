@@ -1,12 +1,16 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const { RUNTIME_PATH, LEGACY_PI_PACKAGE, LEGACY_CLAUDE_PLUGIN, CLAUDE_HOOK_COMMAND, HOOK_EVENTS, planLangfuseMarker, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
+const { dependencyCacheDir, LOCK_FINGERPRINT } = require('../runtime/langfuse/dependencies.cjs');
+const releaseRuntime = path.resolve(__dirname, '../runtime/langfuse');
+const releaseBytes = file => fs.readFileSync(path.join(releaseRuntime, file));
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'brain-tracing-install-'));
@@ -23,7 +27,7 @@ function runtime(target) {
   for (const file of ['pi.js', 'claude.cjs', 'bootstrap.js', 'bootstrap-claude.cjs', 'brain-trace.cjs']) write(path.join(dir, file), '// synthetic runtime fixture\n');
   write(path.join(dir, 'package.json'), { name: 'synthetic-test', version: '1.0.0', dependencies: {} });
   write(path.join(dir, 'package-lock.json'), { name: 'synthetic-test', lockfileVersion: 3, packages: {} });
-  write(path.join(dir, 'dependencies.cjs'), "exports.dependencyCacheDir = ({home}) => require('node:path').join(home, 'dependency-cache');\n");
+  write(path.join(dir, 'dependencies.cjs'), '// Inert target fixture, not a dependency location provider.\n');
 }
 function runner(calls = []) {
   return (command, args, opts) => {
@@ -72,6 +76,45 @@ test('repeat setup is idempotent and the shared dependency cache is reused', t =
   assert.equal(fs.readFileSync(path.join(f.target, '.claude/settings.json'), 'utf8'), first);
   assert.equal(calls.filter(([command]) => command === 'npm').length, 1);
   assert.equal(json(path.join(f.target, '.pi/settings.json')).extensions.filter(entry => entry === '../.agent-brain/observability/pi.js').length, 1);
+});
+
+test('cache preparation uses release manifests and bootstrap bytes, never the distinct target fixtures', t => {
+  const f = fixture(t);
+  runtime(f.target);
+  const cache = dependencyCacheDir({ home: f.home });
+  const manifests = ['package.json', 'package-lock.json'];
+  const run = (command, _args, { cwd }) => {
+    assert.match(command, /^npm(?:\.cmd)?$/);
+    assert.equal(cwd, cache);
+    for (const file of manifests) {
+      assert.notDeepEqual(fs.readFileSync(path.join(f.target, RUNTIME_PATH, file)), releaseBytes(file));
+      assert.deepEqual(fs.readFileSync(path.join(cwd, file)), releaseBytes(file));
+    }
+    return { status: 0 };
+  };
+  installLangfuse(f.target, run, f.options);
+  const ready = path.join(cache, 'brain-ready.json');
+  assert.deepEqual(json(ready), { schema: 1, fingerprint: LOCK_FINGERPRINT });
+  const bootstrap = path.join(f.home, '.cache/agent-brain/bootstrap');
+  for (const file of ['bootstrap.js', 'bootstrap-claude.cjs', 'brain-trace.cjs']) {
+    assert.notDeepEqual(fs.readFileSync(path.join(f.target, RUNTIME_PATH, file)), releaseBytes(file));
+    assert.deepEqual(fs.readFileSync(path.join(bootstrap, file)), releaseBytes(file));
+  }
+
+  const second = fixture(t);
+  runtime(second.target);
+  const secondCache = dependencyCacheDir({ home: second.home });
+  const secondReady = path.join(secondCache, 'brain-ready.json');
+  fs.mkdirSync(secondCache, { recursive: true, mode: 0o700 });
+  write(secondReady, { schema: 1, fingerprint: LOCK_FINGERPRINT });
+  const drift = (_command, _args, { cwd }) => {
+    assert.equal(cwd, secondCache);
+    write(path.join(cwd, 'package.json'), { name: 'inert-cache-edit' });
+    return { status: 0 };
+  };
+  assert.throws(() => installLangfuse(second.target, drift, second.options), /cache not marked ready/);
+  assert.equal(fs.existsSync(secondReady), false);
+  assert.equal(fs.existsSync(markerPath(second.target)), false);
 });
 
 test('user bootstrap and legacy-user-package removal require explicit option', t => {
@@ -141,6 +184,77 @@ const { FULL_CAPTURE_POLICY: FULL, METADATA_CAPTURE_POLICY: META, findCapturePol
 const markerPath = target => path.join(target, '.agent-brain/tracing.json');
 const cli = (f, args) => spawnSync(process.execPath, [path.join(__dirname, 'agent-brain.js'), 'pull', '--target', f.target, ...args], {
   encoding: 'utf8', env: { ...process.env, HOME: f.home, PATH: '', PI_CODING_AGENT_DIR: f.options.agentDir, CLAUDE_CONFIG_DIR: f.options.claudeDir }
+});
+
+test('protected pull replans managed bytes after the native version checks', t => {
+  const f = fixture(t);
+  const first = cli(f, []);
+  assert.equal(first.status, 0, first.stderr);
+  const targetRuntime = path.join(fs.realpathSync.native(f.target), RUNTIME_PATH);
+  const edits = {
+    'dependencies.cjs': '// inert dependency module drift\n',
+    'package.json': '{"name":"inert-target-package"}\n',
+    'package-lock.json': '{"name":"inert-target-lock"}\n',
+    'bootstrap.js': '// inert bootstrap drift\n',
+  };
+  for (const file of Object.keys(edits)) assert.deepEqual(fs.readFileSync(path.join(targetRuntime, file)), releaseBytes(file));
+  const stub = path.join(f.root, 'preload.cjs');
+  write(stub, `const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const Module = require('node:module');
+const targetRuntime = ${JSON.stringify(targetRuntime)};
+const load = Module._load;
+Module._load = function (request, ...args) {
+  if (path.isAbsolute(request) && request.startsWith(targetRuntime + path.sep)) throw new Error('unexpected target module import');
+  return load.call(this, request, ...args);
+};
+const run = cp.spawnSync;
+cp.spawnSync = (command, args, options) => {
+  if (command === 'pi' && args[0] === '--version') {
+    for (const [file, value] of Object.entries(${JSON.stringify(edits)})) fs.writeFileSync(path.join(targetRuntime, file), value);
+    return { status: 0, stdout: '1.10.0' };
+  }
+  if (command === 'claude' && args[0] === '--version') return { status: 0, stdout: '2.1.304' };
+  if (['npm', 'npm.cmd'].includes(command) && args[0] === 'ci') return { status: 0 };
+  return run(command, args, options);
+};\n`);
+  const result = spawnSync(process.execPath, [path.join(__dirname, 'agent-brain.js'), 'pull', '--langfuse', '--target', f.target], {
+    encoding: 'utf8', env: { ...process.env, HOME: f.home, USERPROFILE: f.home, PI_CODING_AGENT_DIR: f.options.agentDir,
+      CLAUDE_CONFIG_DIR: f.options.claudeDir, NODE_OPTIONS: `--require=${stub}` },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Brain tracing:.*metadata-only/);
+  const state = json(path.join(f.target, '.agent-brain/install-state.json'));
+  for (const file of Object.keys(edits)) {
+    const installed = fs.readFileSync(path.join(targetRuntime, file));
+    assert.deepEqual(installed, releaseBytes(file));
+    const sha256 = createHash('sha256').update(installed).digest('hex');
+    assert.equal(state.files.find(item => item.path === `${RUNTIME_PATH}/${file}`).sha256, sha256);
+  }
+  const cache = dependencyCacheDir({ home: f.home });
+  for (const file of ['package.json', 'package-lock.json']) assert.deepEqual(fs.readFileSync(path.join(cache, file)), releaseBytes(file));
+  assert.deepEqual(fs.readFileSync(path.join(f.home, '.cache/agent-brain/bootstrap/bootstrap.js')), releaseBytes('bootstrap.js'));
+});
+
+test('pull refuses to attest a managed file that no longer matches at the state write', t => {
+  const { pullInstall } = require('./lib/pull-install');
+  const f = fixture(t);
+  pullInstall({ target: f.target });
+  const target = fs.realpathSync.native(f.target);
+  const file = path.join(target, RUNTIME_PATH, 'package-lock.json');
+  const state = path.join(target, '.agent-brain/install-state.json');
+  const bytes = fs.readFileSync(state), mtime = fs.statSync(state).mtimeMs;
+  const read = fs.readFileSync;
+  let observations = 0;
+  t.mock.method(fs, 'readFileSync', (filePath, ...args) => {
+    if (filePath === file && ++observations > 1) return Buffer.from('inert changed managed bytes');
+    return read(filePath, ...args);
+  });
+  assert.throws(() => pullInstall({ target }), error => error.code === 'PULL_CONFLICT' && /before writing install state/.test(error.message));
+  assert.equal(observations, 2);
+  assert.deepEqual(fs.readFileSync(state), bytes);
+  assert.equal(fs.statSync(state).mtimeMs, mtime);
 });
 
 test('the effective Pi profile is checked and pinned for target-relative and tilde overrides', t => {

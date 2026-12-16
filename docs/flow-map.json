@@ -1157,6 +1157,18 @@
           ""
         ],
         [
+          "Plan managed assets after native version checks and verify installed bytes before recording the install state",
+          "det",
+          "scripts/lib/pull-install.js",
+          ""
+        ],
+        [
+          "Prepare the private SDK and bootstrap cache from invoking release bytes without loading project modules; refuse readiness when the manifests drift",
+          "det",
+          "scripts/lib/langfuse.js",
+          ""
+        ],
+        [
           "Admit a checkpoint within the 2,048-file / 32 MiB adapter cap, reclaiming expired unreferenced state first",
           "det",
           "runtime/langfuse/flow.cjs",
@@ -1305,6 +1317,12 @@
           ""
         ],
         [
+          "Reject Claude local override paths and descendants regardless of case before authoring or loading any custom harness definition",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
           "Reject duplicate members and decoded unpaired surrogates in Codex JSON; keep valid Unicode and exact native numeric spellings",
           "det",
           "scripts/lib/telemetry-install.js",
@@ -1354,6 +1372,12 @@
         ],
         [
           "Count Pi completions only from final settlement, time gaps only to idle input, and never promote historical attempt ends to settlement",
+          "det",
+          "runtime/telemetry/read.cjs",
+          ""
+        ],
+        [
+          "Reconcile Antigravity continuations independently from idle gaps; start a gap only when the latest Stop explicitly reports fullyIdle",
           "det",
           "runtime/telemetry/read.cjs",
           ""

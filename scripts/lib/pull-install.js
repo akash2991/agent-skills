@@ -413,6 +413,15 @@ function applyPlan(targetRoot, plan, settingsScope) {
     chmodFromMode(path.join(targetRoot, rel), plan.desired.get(rel).mode);
   }
   settingsScope.ensureManagedParents(path.join(targetRoot, STATE_PATH));
+  // Record only bytes observed in the checkout, including files classified as unchanged.
+  for (const [rel, expected] of plan.nextState) {
+    try {
+      checkPathComponents(targetRoot, rel);
+      const actual = fileInfo(path.join(targetRoot, rel));
+      if (actual.sha256 === expected.sha256 && (process.platform === 'win32' || actual.mode === expected.mode)) continue;
+    } catch { /* Missing, unsafe, or unreadable files cannot be attested. */ }
+    throw Object.assign(new Error(`${rel}: managed file changed or could not be verified before writing install state; retry pull`), { code: 'PULL_CONFLICT' });
+  }
   writeStateAtomic(targetRoot, plan.nextState, plan.version);
 }
 
@@ -454,20 +463,23 @@ function pullInstall(options = {}) {
     const buildDir = path.join(tmp, 'build');
     buildBrain({ root: sourceRoot, out: buildDir });
     const settingsScope = projectSettingsScope(targetRoot);
-    const plan = planInstall(sourceRoot, targetRoot, buildDir);
-    try { plan.settings = planArtifactSyncSettings(targetRoot, settingsScope); }
+    let settings, settingsConflict;
+    try { settings = planArtifactSyncSettings(targetRoot, settingsScope); }
     catch (err) {
       if (err.code === 'NATIVE_SETTINGS_SIZE') throw err;
-      plan.conflicts.push(`artifact sync hook: ${err.message}`);
+      settingsConflict = `artifact sync hook: ${err.message}`;
     }
+    // Finish settings preflight (including native version subprocesses) before observing the
+    // managed files. Version checks can overlap edits to previously unchanged files.
+    const additionalSettings = settingsConflict ? undefined : options.planAdditionalSettings?.(targetRoot, settings, settingsScope);
+    const plan = planInstall(sourceRoot, targetRoot, buildDir);
+    plan.settings = settings;
+    if (settingsConflict) plan.conflicts.push(settingsConflict);
     if (plan.conflicts.length) {
       const err = new Error(formatConflicts(plan.conflicts));
       err.code = 'PULL_CONFLICT';
       throw err;
     }
-    // CLI stages that follow artifact sync must plan against exactly what that step would write.
-    // Finish that preflight before writing even the managed files or install state.
-    const additionalSettings = options.planAdditionalSettings?.(targetRoot, plan.settings, settingsScope);
     if (!dryRun) {
       assertInitialSettings(plan.settings);
       applyPlan(targetRoot, plan, settingsScope);
