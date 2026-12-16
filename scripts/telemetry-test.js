@@ -17,7 +17,7 @@ const core = require('../runtime/telemetry/core.cjs');
 const { load, summarize } = require('../runtime/telemetry/read.cjs');
 const piExtension = require('../runtime/telemetry/pi.cjs');
 const { createPiWriter, writeJob } = require('../runtime/telemetry/pi-writer.cjs');
-const { readSettings, atomicJSON, readSettingsSnapshot, planSettingsWrite, applySettingsWrite } = require('./lib/native-settings');
+const { readSettings, atomicJSON, readProjectedSettings, planSettingsWrite, applySettingsWrite, projectSettingsScope } = require('./lib/native-settings');
 const { planGuardSettings } = require('./lib/guard-install');
 const { planArtifactSyncSettings } = require('./lib/artifact-sync-settings');
 const { RUNTIME_PATH, LEGACY_CLAUDE_PLUGIN, LEGACY_PI_PACKAGE, planLangfuseSettings } = require('./lib/langfuse');
@@ -2306,8 +2306,9 @@ cp.spawnSync = (command, args, options) => {
       const initialState = fs.existsSync(path.join(target, '.agent-brain/install-state.json'));
       const out = run({ FIXTURE_PHASE: phase, FIXTURE_EDITS: JSON.stringify({ [editedFile]: bytes }) });
       assert.equal(out.status, 1, `${phase} / ${change}: ${out.stderr}`);
-      assert.match(out.stderr, /native settings changed since planning/);
-      assert.ok(out.stderr.includes(editedFile));
+      assert.match(out.stderr, /native settings(?: directory)? changed since planning/);
+      const conflicted = out.stderr.includes('settings directory') ? path.dirname(editedFile) : editedFile;
+      assert.ok(out.stderr.includes(`${conflicted}:`));
       assert.equal(fs.readFileSync(editedFile, 'utf8'), bytes);
       assert.doesNotMatch(out.stdout, /Brain tracing:|Legacy project exporters are disabled/);
       assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), initialState || phase === 'cache');
@@ -2319,7 +2320,7 @@ cp.spawnSync = (command, args, options) => {
 test('a settings edit during staging is not replaced even if its parsed value is unchanged', t => {
   const target = projectFixture(), file = path.join(target, 'settings.json');
   writeJson(file, { fixture: true });
-  const plan = planSettingsWrite(file, readSettingsSnapshot(file), { fixture: true, add: 'planned' });
+  const plan = planSettingsWrite(file, readProjectedSettings(projectSettingsScope(target), null, file), { fixture: true, add: 'planned' });
   const edited = '{"fixture":true}\n';
   const write = fs.writeFileSync;
   t.mock.method(fs, 'writeFileSync', (dest, ...args) => {
@@ -2329,6 +2330,41 @@ test('a settings edit during staging is not replaced even if its parsed value is
   assert.throws(() => applySettingsWrite(plan), { code: 'NATIVE_SETTINGS_CONFLICT' });
   assert.equal(fs.readFileSync(file, 'utf8'), edited);
   assert.equal(fs.readdirSync(target).some(name => name.endsWith('.tmp')), false);
+});
+
+test('settings directory identity drift refuses before staging and again before replacement', async t => {
+  for (const scenario of ['root-replaced', 'parent-replaced', 'unexpected-directory', 'parent-became-link', 'after-staging', 'before-rename']) {
+    await t.test(scenario, sub => {
+      const root = tmpDir('settings-directory-binding');
+      const parent = path.join(root, 'native'), file = path.join(parent, 'settings.json');
+      if (scenario !== 'unexpected-directory') writeJson(file, { fixture: 'same predecessor bytes' });
+      const scope = projectSettingsScope(root);
+      const plan = planSettingsWrite(file, readProjectedSettings(scope, null, file), { fixture: 'new value' });
+      const originalStat = fs.lstatSync;
+      const changedPath = scenario === 'root-replaced' ? root : parent;
+      const observed = fs.lstatSync(scenario === 'unexpected-directory' ? root : changedPath, { bigint: true });
+      const mutation = { 'after-staging': 'writeFileSync', 'before-rename': 'chmodSync' }[scenario];
+      let drift = !mutation;
+      const operations = [];
+      sub.mock.method(fs, 'lstatSync', (p, ...args) => {
+        if (!drift || p !== changedPath) return originalStat(p, ...args);
+        return {
+          dev: observed.dev, ino: observed.ino + 1n,
+          isDirectory: () => scenario !== 'parent-became-link',
+        };
+      });
+      for (const method of ['mkdirSync', 'writeFileSync', 'chmodSync', 'renameSync', 'unlinkSync']) {
+        sub.mock.method(fs, method, () => {
+          operations.push(method);
+          if (method === mutation) drift = true;
+        });
+      }
+      assert.throws(() => applySettingsWrite(plan), error => error.code === 'NATIVE_SETTINGS_CONFLICT' &&
+        error.message.includes(changedPath) && /directory changed/.test(error.message));
+      const allowed = mutation ? ['writeFileSync', ...(mutation === 'chmodSync' ? ['chmodSync'] : [])] : [];
+      assert.deepEqual(operations, allowed, 'no mutation through the changed path, including cleanup');
+    });
+  }
 });
 
 test('pull does not overwrite an edit made between two writes to the same settings file', () => {
@@ -3287,8 +3323,9 @@ if (PHASE === 'registry') {
     };
     const result = cli(brain, define, env);
     assert.equal(result.status, 1, `${phase}: ${result.stderr}`);
-    assert.match(result.stderr, /native settings changed since planning/);
-    assert.ok(result.stderr.includes(phase === 'registry' ? registry : settings));
+    assert.match(result.stderr, /native settings(?: directory)? changed since planning/);
+    const conflicted = phase === 'registry' ? registry : result.stderr.includes('settings directory') ? path.dirname(settings) : settings;
+    assert.ok(result.stderr.includes(`${conflicted}:`));
     if (phase === 'registry') {
       assert.equal(fs.readFileSync(registry, 'utf8'), edited);
       assert.equal(fs.existsSync(settings), false);

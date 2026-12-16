@@ -143,6 +143,70 @@ const cli = (f, args) => spawnSync(process.execPath, [path.join(__dirname, 'agen
   encoding: 'utf8', env: { ...process.env, HOME: f.home, PATH: '', PI_CODING_AGENT_DIR: f.options.agentDir, CLAUDE_CONFIG_DIR: f.options.claudeDir }
 });
 
+test('the effective Pi profile is checked and pinned for target-relative and tilde overrides', t => {
+  for (const override of ['profiles/pi', '~/profiles/pi']) {
+    const f = fixture(t);
+    const installer = path.join(f.root, 'installer');
+    const effective = path.join(override.startsWith('~') ? f.home : f.target, 'profiles/pi');
+    const wrong = path.join(installer, override);
+    const other = path.join(f.root, 'unselected-profile');
+    const profile = path.join(effective, 'settings.json');
+    const log = path.join(f.root, 'calls.jsonl'), preload = path.join(f.root, 'stub.cjs');
+    write(path.join(wrong, 'settings.json'), { theme: 'decoy' });
+    write(path.join(other, 'settings.json'), { theme: 'unselected' });
+    write(preload, `const fs = require('node:fs');
+const cp = require('node:child_process');
+const run = cp.spawnSync;
+cp.spawnSync = (command, args, options) => {
+  if (command === 'pi') {
+    fs.appendFileSync(process.env.FIXTURE_LOG, JSON.stringify([args[0], options.cwd, options.env?.PI_CODING_AGENT_DIR, args[1]]) + '\\n');
+    if (args[0] === '--version') process.env.PI_CODING_AGENT_DIR = process.env.FIXTURE_OTHER;
+    return { status: 0, stdout: '1.10.0' };
+  }
+  if (command === 'claude') return { status: 0, stdout: '2.1.304' };
+  if (['npm', 'npm.cmd'].includes(command)) return { status: 0, stdout: '' };
+  return run(command, args, options);
+};\n`);
+    const pull = (profileOverride = override) => spawnSync(process.execPath,
+      [path.join(__dirname, 'agent-brain.js'), 'pull', '--target', f.target, '--langfuse', '--worktree-bootstrap'], {
+        cwd: installer, encoding: 'utf8', env: { ...process.env, HOME: f.home, USERPROFILE: f.home,
+          CLAUDE_CONFIG_DIR: f.options.claudeDir, PI_CODING_AGENT_DIR: profileOverride,
+          NODE_OPTIONS: `--require=${preload}`, FIXTURE_OTHER: other, FIXTURE_LOG: log },
+      });
+    write(profile, { extensions: ['/fixture/@langfuse/pi-observability-plugin/inert.js'] });
+    const conflict = pull();
+    assert.equal(conflict.status, 2, `${override}: ${conflict.stderr}`);
+    assert.match(conflict.stderr, /direct legacy Pi Langfuse extension conflicts/);
+    assert.doesNotMatch(conflict.stdout, /Brain tracing:|Legacy project exporters are disabled/);
+    assert.equal(fs.existsSync(markerPath(f.target)), false);
+    assert.equal(fs.existsSync(log), false, 'the effective profile is validated before the version probe');
+
+    const ambiguous = pull('~someone/profiles/pi');
+    assert.equal(ambiguous.status, 2, ambiguous.stderr);
+    assert.match(ambiguous.stderr, /Ambiguous PI_CODING_AGENT_DIR/);
+    assert.equal(fs.existsSync(markerPath(f.target)), false);
+
+    write(profile, { packages: [LEGACY_PI_PACKAGE] });
+    const stable = pull();
+    assert.equal(stable.status, 0, `${override}: ${stable.stderr}`);
+    assert.match(stable.stdout, /Brain tracing:.*metadata-only/);
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(calls.map(([arg]) => arg), ['--version', 'remove', 'install']);
+    for (const [, cwd, dir] of calls) {
+      assert.equal(cwd, fs.realpathSync.native(f.target));
+      // Pull canonicalizes its target; on macOS the fixture's temporary path may have an /var alias.
+      assert.equal(fs.realpathSync.native(dir), fs.realpathSync.native(effective));
+      assert.ok(path.isAbsolute(dir));
+    }
+    assert.equal(calls[0][2], calls[1][2]);
+    assert.equal(calls[1][2], calls[2][2]);
+    assert.equal(calls[1][3], LEGACY_PI_PACKAGE);
+    assert.equal(json(path.join(f.target, '.pi/settings.json')).packages.find(entry => entry.source === LEGACY_PI_PACKAGE).autoload, false);
+    assert.deepEqual(json(path.join(wrong, 'settings.json')), { theme: 'decoy' });
+    assert.deepEqual(json(path.join(other, 'settings.json')), { theme: 'unselected' });
+  }
+});
+
 test('explicit full-content writes complete consent, retains it on reinstall and changes no permission/global settings', t => {
   const f = fixture(t); runtime(f.target); const calls = [], run = runner(calls);
   const globalPi = { defaultProjectTrust: 'always', packages: ['npm:unrelated'] };

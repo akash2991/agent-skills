@@ -1145,6 +1145,12 @@
       "summary": "Pi and Claude sessions in an opted-in project become Langfuse observations: bounded local state, then a flushed outbox.",
       "steps": [
         [
+          "Resolve the Pi profile once (relative to the target, or expand tilde against the home directory); validate that profile and pass the same absolute path to all Pi subprocesses",
+          "det",
+          "scripts/lib/langfuse.js",
+          ""
+        ],
+        [
           "Recheck the tracing marker and project, local, and user settings (including absent files and inputs with no planned write) after version checks and cache preparation; account for preceding installer stages and stop on drift",
           "det",
           "scripts/lib/langfuse.js",
@@ -1372,6 +1378,12 @@
         ],
         [
           "Use the same size limit for verified reads and writes; leave unchanged inputs untouched and refuse drift from the expected predecessor bytes or absence before replacement",
+          "det",
+          "scripts/lib/native-settings.js",
+          ""
+        ],
+        [
+          "Bind project settings to the selected root and parent directory identities; check before creating directories, staging or replacing, allowing only installer-created directories to advance an absent binding",
           "det",
           "scripts/lib/native-settings.js",
           ""

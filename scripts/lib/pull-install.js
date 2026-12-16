@@ -8,7 +8,7 @@ const { buildBrain } = require('./build-brain');
 const { lstatIfPresent, isWithin, canonicalPath, validateManagedRelPath } = require('./install-paths');
 const { nativePersona } = require('./persona-tools');
 const { planArtifactSyncSettings, applyArtifactSyncSettings } = require('./artifact-sync-settings');
-const { assertInitialSettings } = require('./native-settings');
+const { assertInitialSettings, projectSettingsScope } = require('./native-settings');
 const { parseVersion, readBrainVersion, sectionsBetween, formatSections, describeDrift } = require('./brain-version');
 
 const STATE_DIR = '.agent-brain';
@@ -389,14 +389,14 @@ function writeFileAtomic(destAbs, info) {
   chmodFromMode(destAbs, info.mode);
 }
 
-function applyPlan(targetRoot, plan) {
+function applyPlan(targetRoot, plan, settingsScope) {
   for (const rel of plan.prunes) {
     checkPathComponents(targetRoot, rel);
     fs.unlinkSync(path.join(targetRoot, rel));
     // Remove only empty directories left by previously managed files, never
     // recursively remove a consumer directory or sweep up untracked content.
     let dir = path.dirname(path.join(targetRoot, rel));
-    while (dir !== targetRoot) {
+    while (dir !== targetRoot && !settingsScope.tracksDirectory(dir)) {
       try { fs.rmdirSync(dir); }
       catch (err) { if (['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(err.code)) break; throw err; }
       dir = path.dirname(dir);
@@ -404,12 +404,15 @@ function applyPlan(targetRoot, plan) {
   }
   for (const rel of plan.writes) {
     checkPathComponents(targetRoot, rel);
-    writeFileAtomic(path.join(targetRoot, rel), plan.desired.get(rel));
+    const dest = path.join(targetRoot, rel);
+    settingsScope.ensureManagedParents(dest);
+    writeFileAtomic(dest, plan.desired.get(rel));
   }
   for (const rel of plan.adopts) {
     checkPathComponents(targetRoot, rel);
     chmodFromMode(path.join(targetRoot, rel), plan.desired.get(rel).mode);
   }
+  settingsScope.ensureManagedParents(path.join(targetRoot, STATE_PATH));
   writeStateAtomic(targetRoot, plan.nextState, plan.version);
 }
 
@@ -450,8 +453,9 @@ function pullInstall(options = {}) {
   try {
     const buildDir = path.join(tmp, 'build');
     buildBrain({ root: sourceRoot, out: buildDir });
+    const settingsScope = projectSettingsScope(targetRoot);
     const plan = planInstall(sourceRoot, targetRoot, buildDir);
-    try { plan.settings = planArtifactSyncSettings(targetRoot); }
+    try { plan.settings = planArtifactSyncSettings(targetRoot, settingsScope); }
     catch (err) {
       if (err.code === 'NATIVE_SETTINGS_SIZE') throw err;
       plan.conflicts.push(`artifact sync hook: ${err.message}`);
@@ -463,10 +467,10 @@ function pullInstall(options = {}) {
     }
     // CLI stages that follow artifact sync must plan against exactly what that step would write.
     // Finish that preflight before writing even the managed files or install state.
-    const additionalSettings = options.planAdditionalSettings?.(targetRoot, plan.settings);
+    const additionalSettings = options.planAdditionalSettings?.(targetRoot, plan.settings, settingsScope);
     if (!dryRun) {
       assertInitialSettings(plan.settings);
-      applyPlan(targetRoot, plan);
+      applyPlan(targetRoot, plan, settingsScope);
       applyArtifactSyncSettings(plan.settings);
     }
     return { targetRoot, dryRun, plan, additionalSettings, message: formatPlan(plan, dryRun) };

@@ -6,8 +6,9 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { METADATA_CAPTURE_POLICY, FULL_CAPTURE_POLICY } = require('../../runtime/langfuse/bootstrap.js');
-const { readSettings, readSettingsSnapshot, readProjectedSettings, planSettingsWrite, applySettingsWrite,
-  assertSettingsUnchanged, assertInitialSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
+const { readSettings, readProjectedSettings, planSettingsWrite, applySettingsWrite,
+  assertInitialSettings, atomicJSON, projectSettingsScope, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
+const { isWithin } = require('./install-paths');
 
 const RUNTIME_PATH = '.agent-brain/observability';
 const LEGACY_PI_PACKAGE = 'npm:@langfuse/pi-observability-plugin@0.1.2';
@@ -21,30 +22,36 @@ const OLD_CLAUDE = /^langfuse-observability@/;
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
 const sourceOf = entry => typeof entry === 'string' ? entry : entry?.source;
 
-function assertProjectSettingsPaths(target, recheck = false) {
-  for (const rel of ['.pi', '.claude', '.agent-brain']) {
-    const file = path.join(target, rel);
-    try {
-      const stat = fs.lstatSync(file);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe harness/settings path');
-    } catch (cause) {
-      if (cause.code === 'ENOENT') continue;
-      if (!recheck) throw cause;
-      const error = new Error(`${file}: native settings directory could not be verified after planning`, { cause });
-      error.code = 'NATIVE_SETTINGS_CONFLICT';
-      throw error;
-    }
+// Pi expands ~ using its home and opens relative profile paths from the subprocess cwd.
+// Refuse spellings that would require implementing Pi's URL or Windows shell-path normalization.
+function resolvePiProfile(target, home, override) {
+  const ambiguous = () => new Error('Ambiguous PI_CODING_AGENT_DIR; use an absolute native path, ~/path, or a target-relative path');
+  if (!path.isAbsolute(home)) throw ambiguous();
+  if (!override) return path.join(home, '.pi/agent');
+  if (typeof override !== 'string' || override.includes('\0') || /^file:/i.test(override)) throw ambiguous();
+  if (override === '~') return path.resolve(home);
+  if (override.startsWith('~/') || (process.platform === 'win32' && override.startsWith('~\\'))) {
+    return path.resolve(path.join(home, override.slice(2)));
   }
+  if (override.startsWith('~') || (process.platform === 'win32' && /^(?:[a-z]:(?![\\/])|[\\/](?![\\/]))/i.test(override))) throw ambiguous();
+  return path.resolve(target, override);
 }
 
-function checkNativeSettings(target, options = {}, projected) {
-  assertProjectSettingsPaths(target);
+function piEnvironment(agentDir) {
+  const env = { ...process.env };
+  if (process.platform === 'win32') for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PI_CODING_AGENT_DIR') delete env[key];
+  }
+  return { ...env, PI_CODING_AGENT_DIR: agentDir };
+}
+
+function checkNativeSettings(target, options = {}, projected, scope = projectSettingsScope(target)) {
   const home = options.home || os.homedir();
-  const agentDir = options.agentDir || process.env.PI_CODING_AGENT_DIR || path.join(home, '.pi/agent');
+  const agentDir = resolvePiProfile(target, home, options.agentDir || process.env.PI_CODING_AGENT_DIR);
   const claudeDir = options.claudeDir || process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
   const byFile = new Map();
   const snapshot = file => {
-    if (!byFile.has(file)) byFile.set(file, { ...readProjectedSettings(projected, file), file });
+    if (!byFile.has(file)) byFile.set(file, { ...readProjectedSettings(isWithin(target, file) ? scope : null, projected, file), file });
     return byFile.get(file);
   };
   const snapshots = {
@@ -110,7 +117,8 @@ function planLangfuseMarker(target, options = {}) {
 
 function preflightLangfuse(target, run = spawnSync, options = {}, plan = planLangfuseSettings(target, options), priorWrites = []) {
   for (const [command, label] of [['pi', 'Pi'], ['claude', 'Claude Code']]) {
-    const result = run(command, ['--version'], { cwd: target, encoding: 'utf8', timeout: 10000 });
+    const result = run(command, ['--version'], { cwd: target, encoding: 'utf8', timeout: 10000,
+      ...(command === 'pi' ? { env: piEnvironment(plan.settings.agentDir) } : {}) });
     if (result.error || result.status !== 0) throw new Error(`--langfuse requires ${label} on PATH. No brain files were changed.`);
     const version = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(result.stdout || '');
     const minimum = command === 'pi' ? [1, 3, 0] : [2, 1, 304];
@@ -121,7 +129,6 @@ function preflightLangfuse(target, run = spawnSync, options = {}, plan = planLan
   }
   // Project inputs can include projected artifact, guard or telemetry writes. Before applying
   // those writes, verify their initial disk predecessors instead of their projected bytes.
-  assertProjectSettingsPaths(target, true);
   assertInitialSettings([...priorWrites, ...plan.inputs]);
   return plan;
 }
@@ -168,8 +175,8 @@ function prepareCache(target, settings, run, options) {
   return { cache, bootstrap };
 }
 
-function planLangfuseSettings(target, options = {}, projected) {
-  const settings = checkNativeSettings(target, options, projected);
+function planLangfuseSettings(target, options = {}, projected, scope = projectSettingsScope(target)) {
+  const settings = checkNativeSettings(target, options, projected, scope);
   const runtimeSource = '../.agent-brain/observability';
   const packages = (settings.pi.packages || []).filter(entry => {
     const source = sourceOf(entry);
@@ -194,10 +201,10 @@ function planLangfuseSettings(target, options = {}, projected) {
   }
   const claude = { ...settings.claude, enabledPlugins: disabled, hooks };
   const file = path.resolve(target, '.agent-brain/tracing.json');
-  const before = readSettingsSnapshot(file, null);
+  const before = readProjectedSettings(scope, null, file, null);
   const markerPolicy = langfuseMarker(before.value, options);
-  const inputs = [{ file, expected: before.fingerprint }, ...Object.values(settings.snapshots)
-    .map(({ file, fingerprint }) => ({ file, expected: fingerprint }))];
+  const inputs = [{ ...before, file }, ...Object.values(settings.snapshots)]
+    .map(({ file, fingerprint, binding }) => ({ file, expected: fingerprint, binding }));
   const writes = [
     planSettingsWrite(settings.snapshots.pi.file, settings.snapshots.pi, pi),
     planSettingsWrite(settings.snapshots.claude.file, settings.snapshots.claude, claude),
@@ -208,28 +215,26 @@ function planLangfuseSettings(target, options = {}, projected) {
 
 function installLangfuse(target, run = spawnSync, options = {}, plan = planLangfuseSettings(target, options)) {
   const { settings, markerPolicy, inputs, writes } = plan;
-  const expected = new Map(inputs.map(({ file, expected }) => [file, expected]));
-  const revalidate = () => {
-    assertProjectSettingsPaths(target, true);
-    for (const [file, fingerprint] of expected) assertSettingsUnchanged(file, fingerprint);
-  };
+  const expected = new Map(inputs.map(input => [input.file, input]));
+  const revalidate = () => assertInitialSettings(expected.values());
   revalidate(); // Earlier installer stages have now applied their projected settings.
   const { bootstrap } = prepareCache(target, settings, run, options);
   revalidate(); // Cache preparation may overlap a new override, settings edit or refusal.
   for (const write of writes) {
     applySettingsWrite(write, { beforeReplace: revalidate });
-    expected.set(write.file, write.fingerprint);
+    expected.set(write.file, { file: write.file, expected: write.fingerprint, binding: write.binding });
   }
   if (writes.length) revalidate();
   if (options.worktreeBootstrap) {
+    const commandOptions = { cwd: target, encoding: 'utf8', timeout: 120000, env: piEnvironment(settings.agentDir) };
     for (const entry of settings.globalPi.packages || []) {
       const source = sourceOf(entry);
       if (typeof source === 'string' && OLD_PI.test(source)) {
-        const removed = run('pi', ['remove', source], { cwd: target, encoding: 'utf8', timeout: 120000 });
+        const removed = run('pi', ['remove', source], commandOptions);
         if (removed.error || removed.status !== 0) throw new Error('Project tracing configured, but legacy user-level exporter removal failed. Do not claim safe worktree tracing; reconcile native Pi packages.');
       }
     }
-    const installed = run('pi', ['install', bootstrap], { cwd: target, encoding: 'utf8', timeout: 120000 });
+    const installed = run('pi', ['install', bootstrap], commandOptions);
     if (installed.error || installed.status !== 0) throw new Error('Project tracing configured, but the explicit user-level worktree bootstrap failed. Retry --langfuse --worktree-bootstrap after native Pi reconciliation.');
     // The explicit Pi commands intentionally change this one input. Other inputs must still match.
     expected.delete(settings.snapshots.globalPi.file);

@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { readSettings, readProjectedSettings, planSettingsWrite, applySettingsWrite, assertInitialSettings, atomicJSON,
+const { readSettings, readProjectedSettings, planSettingsWrite, applySettingsWrite, assertInitialSettings, atomicJSON, projectSettingsScope,
   mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
 const { checkout, hasToolOutcomeSignal, physicalDirectory, usesPinnedLauncher } = require('../../runtime/telemetry/core.cjs');
@@ -499,17 +499,18 @@ function assertSettingsParents(root, file) {
 }
 
 // Reads and merges without writing, so a pull can refuse before it changes anything.
-function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registry = readRegistry(sourceRoot).registry, projected } = {}) {
+function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registry = readRegistry(sourceRoot).registry, projected, scope } = {}) {
   const plan = [];
   const installRoot = resolveTargetDirectory(target);
+  scope ??= projectSettingsScope(installRoot);
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (only && name !== only) continue;
     const file = path.join(installRoot, entry.config);
-    assertSettingsParents(installRoot, file);
-    const current = readProjectedSettings(projected, file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
+    const current = readProjectedSettings(scope, projected, file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
     const next = MERGE[entry.format](current.value, name, entry, dir, installRoot);
     const write = planSettingsWrite(file, current, next);
-    plan.push({ harness: name, label: entry.label, rel: entry.config, file, expected: current.fingerprint, next, changed: !!write, write });
+    plan.push({ harness: name, label: entry.label, rel: entry.config, file, expected: current.fingerprint, binding: current.binding,
+      next, changed: !!write, write });
   }
   if (only && !plan.length) throw new Error(`Unknown harness: ${only}. Known: ${Object.keys(registry.harnesses).join(', ')}`);
   return plan;
@@ -678,9 +679,11 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, allowTarge
 }
 
 // Stage a definition in the source registry in memory. The caller commits it only after settings preflight.
-function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
+function planHarnessDefinition(sourceRoot, name, { like, config, label }, scope = projectSettingsScope(sourceRoot)) {
   if (!HARNESS_NAME.test(name || '')) throw new Error('A harness name is lowercase letters, digits and hyphens, starting with a letter');
-  const { file, registry, fingerprint } = readRegistry(sourceRoot);
+  const binding = scope.bind(path.resolve(sourceRoot, SOURCE_PATH, 'harnesses.json'));
+  const { file, registry, fingerprint } = readRegistry(path.resolve(sourceRoot));
+  binding.check();
   if (Object.hasOwn(registry.harnesses, name)) throw new Error(`Harness ${name} is already in the registry`);
   if (!Object.hasOwn(registry.harnesses, like)) throw new Error(`--like must name a known harness: ${Object.keys(registry.harnesses).join(', ')}`);
   const base = registry.harnesses[like];
@@ -694,12 +697,12 @@ function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
   if (Buffer.byteLength(`${JSON.stringify(registry, null, 2)}\n`) > MAX_REGISTRY_BYTES) {
     throw new Error(`Telemetry registry would exceed ${MAX_REGISTRY_BYTES} bytes: ${file}`);
   }
-  return { file, registry, expected: fingerprint };
+  return { file, registry, expected: fingerprint, binding };
 }
 
-function applyHarnessDefinition({ file, registry, expected }, plan) {
+function applyHarnessDefinition({ file, registry, expected, binding }, plan) {
   assertInitialSettings(plan);
-  atomicJSON(file, registry, { expected, readBytes: readRegistryBytes, beforeReplace: () => assertInitialSettings(plan) });
+  atomicJSON(file, registry, { expected, binding, readBytes: readRegistryBytes, beforeReplace: () => assertInitialSettings(plan) });
 }
 
 const CANONICAL = {

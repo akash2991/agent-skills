@@ -8,7 +8,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { readProjectedSettings, planSettingsWrite, applySettingsWrite } = require('./native-settings');
+const { readProjectedSettings, planSettingsWrite, applySettingsWrite, projectSettingsScope } = require('./native-settings');
 
 const GUARD_PATH = '.agent-brain/guard';
 const CLAUDE_GUARD_MATCHER = '^(?:Bash|Monitor)$';
@@ -27,17 +27,11 @@ const isGuardHook = hook => hook && hook.command === CLAUDE_GUARD_COMMAND;
 const isGuardExtension = value => value === PI_GUARD_EXTENSION;
 const isAgyGuardHook = hook => hook && hook.command === AGY_GUARD_COMMAND;
 
-function checkGuardSettings(target, projected) {
-  for (const rel of ['.claude', '.pi', '.agents']) {
-    try {
-      const stat = fs.lstatSync(path.join(target, rel));
-      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe harness settings path: ${rel}`);
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  }
+function checkGuardSettings(target, projected, scope = projectSettingsScope(target)) {
   const snapshots = {
-    claude: readProjectedSettings(projected, path.join(target, '.claude/settings.json')),
-    pi: readProjectedSettings(projected, path.join(target, '.pi/settings.json')),
-    agy: readProjectedSettings(projected, path.join(target, '.agents/hooks.json')),
+    claude: readProjectedSettings(scope, projected, path.resolve(target, '.claude/settings.json')),
+    pi: readProjectedSettings(scope, projected, path.resolve(target, '.pi/settings.json')),
+    agy: readProjectedSettings(scope, projected, path.resolve(target, '.agents/hooks.json')),
   };
   const { claude: { value: claude }, pi: { value: pi }, agy: { value: agy } } = snapshots;
   if (claude.hooks !== undefined && (!claude.hooks || typeof claude.hooks !== 'object' || Array.isArray(claude.hooks))) throw new Error('Invalid Claude hook settings: hooks must be an object');
@@ -91,12 +85,12 @@ function withGuard({ claude, pi, agy = {} }, { claudeCommand = CLAUDE_GUARD_COMM
   };
 }
 
-function planGuardSettings(target, projected) {
-  const current = checkGuardSettings(target, projected);
+function planGuardSettings(target, projected, scope) {
+  const current = checkGuardSettings(target, projected, scope);
   const next = withGuard(current);
   const writes = [];
   for (const [key, rel] of [['claude', '.claude/settings.json'], ['pi', '.pi/settings.json'], ['agy', '.agents/hooks.json']]) {
-    const file = path.join(target, rel);
+    const file = path.resolve(target, rel);
     const write = planSettingsWrite(file, current.snapshots[key], next[key]);
     if (write) writes.push({ ...write, rel });
   }

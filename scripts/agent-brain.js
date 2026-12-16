@@ -5,8 +5,8 @@ const path = require('path');
 const { pullInstall, installStatus } = require('./lib/pull-install');
 const { RUNTIME_PATH, planLangfuseSettings, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
 const { GUARD_PATH, checkGuardSettings, planGuardSettings, installGuard } = require('./lib/guard-install');
-const { assertInitialSettings } = require('./lib/native-settings');
-const { isWithin } = require('./lib/install-paths');
+const { assertInitialSettings, projectSettingsScope } = require('./lib/native-settings');
+const { canonicalPath, isWithin } = require('./lib/install-paths');
 
 const SOURCE_ROOT = path.resolve(__dirname, '..');
 
@@ -92,7 +92,8 @@ function onboard(opts) {
   if (opts.like && !source) throw new Error('--like is only supported in the brain source checkout; define the harness there, commit the registry, and distribute it with agent-brain pull');
   const dir = telemetry.telemetryDir(target, { source });
   if (!dir && !opts.check) throw new Error(`No telemetry runtime in ${target}: run \`agent-brain pull --target ${target}\` first`);
-  const definition = opts.like ? telemetry.planHarnessDefinition(sourceRoot, opts.harness, opts) : null;
+  const scope = opts.check ? null : projectSettingsScope(target);
+  const definition = opts.like ? telemetry.planHarnessDefinition(sourceRoot, opts.harness, opts, scope) : null;
   const { registry } = definition || (dir ? telemetry.readRegistry(target, dir) : telemetry.readRegistry(sourceRoot));
   const names = opts.harness ? [opts.harness] : Object.keys(registry.harnesses);
   if (opts.check) {
@@ -133,7 +134,7 @@ function onboard(opts) {
     return silent ? 1 : 0;
   }
   // Preflight every selected settings file and pinned runtime before writing any settings or the registry.
-  const plan = telemetry.planTelemetry(target, { dir, only: opts.harness, registry });
+  const plan = telemetry.planTelemetry(target, { dir, only: opts.harness, registry, scope });
   telemetry.preflightOnboardRuntime(target, dir, plan, registry);
   if (definition) {
     telemetry.applyHarnessDefinition(definition, plan);
@@ -207,21 +208,21 @@ if (parsed.command === 'onboard') {
 try {
   const telemetry = require('./lib/telemetry-install');
   const tracingOptions = { worktreeBootstrap: parsed.worktreeBootstrap, captureMode: parsed.captureMode };
-  checkGuardSettings(parsed.target); // Keep the CLI's native-settings validation before the base pull plan.
+  checkGuardSettings(canonicalPath(parsed.target)); // Keep native-settings validation before the base pull plan.
   const telemetryUnsupported = telemetry.unsupportedReason();
   const registry = telemetryUnsupported ? null : telemetry.readRegistry(SOURCE_ROOT).registry;
   const result = pullInstall({
     target: parsed.target, dryRun: parsed.dryRun,
-    planAdditionalSettings(target, artifacts) {
+    planAdditionalSettings(target, artifacts, scope) {
       const projected = new Map(artifacts.map(write => [write.file, write]));
-      const guard = planGuardSettings(target, projected);
+      const guard = planGuardSettings(target, projected, scope);
       for (const write of guard) projected.set(write.file, write);
-      const telemetryPlan = registry ? telemetry.planTelemetry(target, { registry, projected }) : [];
+      const telemetryPlan = registry ? telemetry.planTelemetry(target, { registry, projected, scope }) : [];
       const telemetryWrites = telemetryPlan.flatMap(({ write }) => write ? [write] : []);
       for (const write of telemetryWrites) projected.set(write.file, write);
-      const tracing = parsed.langfuse ? planLangfuseSettings(target, tracingOptions, projected) : null;
+      const tracing = parsed.langfuse ? planLangfuseSettings(target, tracingOptions, projected, scope) : null;
       if (!parsed.dryRun) {
-        const priorWrites = [...artifacts, ...guard, ...telemetryWrites];
+        const priorWrites = [...artifacts, ...guard, ...telemetryPlan];
         if (tracing) preflightLangfuse(target, undefined, tracingOptions, tracing, priorWrites);
         else assertInitialSettings(priorWrites);
       }

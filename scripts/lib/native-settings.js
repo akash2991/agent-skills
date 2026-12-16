@@ -7,7 +7,74 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { isWithin } = require('./install-paths');
 const MAX_SETTINGS_BYTES = 1024 * 1024;
+
+function settingsConflict(file, reason, cause) {
+  return Object.assign(new Error(`${file}: ${reason}`, { cause }), { code: 'NATIVE_SETTINGS_CONFLICT' });
+}
+
+function directoryIdentity(dir, root) {
+  let stat;
+  try { stat = fs.lstatSync(dir, { bigint: true }); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  if (!stat.isDirectory()) throw new Error(`Unsafe harness settings path: ${path.relative(root, dir) || dir}`);
+  return `${stat.dev}:${stat.ino}`;
+}
+
+// A pull shares this ledger across asset and settings stages. Only mkdir performed by this
+// scope can advance an absent directory to a verified identity; an unexpected directory conflicts.
+function projectSettingsScope(root) {
+  root = path.resolve(root);
+  const identity = directoryIdentity(root, root);
+  if (identity === null) throw new Error(`Missing native settings project root: ${root}`);
+  const expected = new Map([[root, identity]]);
+  function parents(file) {
+    if (path.resolve(file) !== file || !isWithin(root, file) || file === root) throw new Error(`Native settings path must be inside the project: ${file}`);
+    const chain = [root];
+    let dir = root;
+    for (const name of path.relative(root, path.dirname(file)).split(path.sep).filter(Boolean)) {
+      dir = path.join(dir, name);
+      chain.push(dir);
+    }
+    return chain;
+  }
+  function conflict(dir, cause) {
+    return settingsConflict(dir, 'native settings directory changed since planning or could not be verified', cause);
+  }
+  function check(dir) {
+    let actual;
+    try { actual = directoryIdentity(dir, root); }
+    catch (error) { throw conflict(dir, error); }
+    if (actual !== expected.get(dir)) throw conflict(dir);
+  }
+  function ensure(chain) {
+    chain.forEach(check);
+    for (const [index, dir] of chain.entries()) {
+      if (expected.get(dir) !== null) continue;
+      chain.slice(0, index + 1).forEach(check);
+      try {
+        fs.mkdirSync(dir); // Nonrecursive: EEXIST must not adopt an intervening creation.
+        const created = directoryIdentity(dir, root);
+        if (created === null) throw new Error('Created directory is missing');
+        expected.set(dir, created);
+      } catch (error) { throw conflict(dir, error); }
+    }
+  }
+  return {
+    bind(file) {
+      const chain = parents(file);
+      for (const dir of chain) {
+        if (expected.has(dir)) check(dir);
+        else expected.set(dir, directoryIdentity(dir, root));
+      }
+      return { check: () => chain.forEach(check), ensure: () => ensure(chain) };
+    },
+    // Managed files may need a directory that settings have already observed as absent.
+    ensureManagedParents(file) { ensure(parents(file).filter(dir => expected.has(dir))); },
+    tracksDirectory(dir) { return expected.has(dir); },
+  };
+}
 
 function parseSettings(bytes) {
   try { return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
@@ -66,39 +133,50 @@ function settingsBytes(file, value) {
 // to exact bytes, including `null` for an absent predecessor and projections of earlier writes.
 function planSettingsWrite(file, before, value) {
   if (JSON.stringify(before.value) === JSON.stringify(value)) return null;
-  return { file, value, expected: before.fingerprint, fingerprint: fingerprint(settingsBytes(file, value)) };
+  if (!before.binding) throw new Error(`Missing directory binding for native settings: ${file}`);
+  return { file, value, expected: before.fingerprint, fingerprint: fingerprint(settingsBytes(file, value)), binding: before.binding };
 }
 
-function readProjectedSettings(projected, file, missingValue, parse) {
-  return projected?.has(file) ? projected.get(file) : readSettingsSnapshot(file, missingValue, parse);
+function readProjectedSettings(scope, projected, file, missingValue, parse) {
+  if (projected?.has(file)) {
+    const predecessor = projected.get(file);
+    predecessor.binding?.check();
+    return predecessor;
+  }
+  const binding = scope?.bind(file);
+  const snapshot = readSettingsSnapshot(file, missingValue, parse);
+  binding?.check();
+  return { ...snapshot, binding };
 }
 
 function assertSettingsUnchanged(file, expected, readBytes = readSettingsBytes) {
   let cause;
   try { if (fingerprint(readBytes(file)) === expected) return; }
   catch (error) { cause = error; }
-  const error = new Error(`${file}: native settings changed since planning or could not be verified; retry without overwriting the current file`, { cause });
-  error.code = 'NATIVE_SETTINGS_CONFLICT';
-  throw error;
+  throw settingsConflict(file, 'native settings changed since planning or could not be verified; retry without overwriting the current file', cause);
 }
 
 function assertInitialSettings(writes) {
   const seen = new Set();
-  for (const { file, expected } of writes) {
+  for (const { file, expected, binding } of writes) {
+    binding?.check();
     if (seen.has(file)) continue; // Later stages expect the previous planned stage, not the initial disk bytes.
     seen.add(file);
     assertSettingsUnchanged(file, expected);
   }
 }
 
-function applySettingsWrite({ file, value, expected }, options) {
-  atomicJSON(file, value, { ...options, expected });
+function applySettingsWrite({ file, value, expected, binding }, options) {
+  atomicJSON(file, value, { ...options, expected, binding });
 }
 
-function atomicJSON(file, value, { newMode, expected, readBytes, beforeReplace } = {}) {
+function atomicJSON(file, value, { newMode, expected, readBytes, beforeReplace, binding } = {}) {
   const bytes = settingsBytes(file, value);
+  if (expected !== undefined && !binding) throw new Error(`Missing directory binding for native settings: ${file}`);
+  binding?.check();
   if (expected !== undefined) assertSettingsUnchanged(file, expected, readBytes);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (binding) binding.ensure();
+  else fs.mkdirSync(path.dirname(file), { recursive: true });
   let mode = null;
   try {
     const stat = fs.lstatSync(file);
@@ -108,15 +186,20 @@ function atomicJSON(file, value, { newMode, expected, readBytes, beforeReplace }
   const temp = `${file}.${crypto.randomUUID()}.tmp`;
   // A new file gets what the umask allows; an existing file keeps its mode, which creation alone would cut by the umask.
   const exactMode = mode ?? newMode;
+  binding?.check();
   fs.writeFileSync(temp, bytes, { mode: exactMode ?? 0o644, flag: 'wx' });
   try {
+    binding?.check();
     if (exactMode !== undefined) fs.chmodSync(temp, exactMode);
     // Check after staging too. Portable rename is atomic replacement, not compare-and-swap.
     beforeReplace?.();
+    binding?.check();
     if (expected !== undefined) assertSettingsUnchanged(file, expected, readBytes);
+    binding?.check();
     fs.renameSync(temp, file);
   } catch (error) {
-    fs.unlinkSync(temp);
+    // Never clean up by pathname once it no longer names our directory.
+    try { binding?.check(); fs.unlinkSync(temp); } catch { /* retain the original refusal */ }
     throw error;
   }
 }
@@ -159,5 +242,5 @@ function mergeOwnedHookGroups(groups, isOwned, replacement) {
   return next;
 }
 
-module.exports = { readSettings, readSettingsSnapshot, readProjectedSettings, planSettingsWrite, applySettingsWrite,
-  assertSettingsUnchanged, assertInitialSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups };
+module.exports = { readSettings, readProjectedSettings, planSettingsWrite, applySettingsWrite,
+  assertSettingsUnchanged, assertInitialSettings, atomicJSON, projectSettingsScope, mergeOwnedEntries, mergeOwnedHookGroups };

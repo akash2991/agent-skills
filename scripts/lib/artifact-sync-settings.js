@@ -4,9 +4,8 @@
 // Claude Code gets Stop/SubagentStop and PostToolUse Read; the Pi extension handles both roles; Antigravity only
 // gets Stop. Only entries owned by this installer are added or replaced.
 
-const fs = require('fs');
 const path = require('path');
-const { readSettingsSnapshot, planSettingsWrite, applySettingsWrite } = require('./native-settings');
+const { readProjectedSettings, planSettingsWrite, applySettingsWrite, projectSettingsScope } = require('./native-settings');
 
 const CLAUDE_COMMAND = 'f="$CLAUDE_PROJECT_DIR/.claude/skills/documentation/scripts/artifact-sync.js"; [ ! -f "$f" ] || node "$f" hook';
 const CLAUDE_READ_COMMAND = 'f="$CLAUDE_PROJECT_DIR/.claude/skills/documentation/scripts/artifact-context.cjs"; [ ! -f "$f" ] || node "$f" || true';
@@ -17,8 +16,8 @@ const AGY_HOOK_NAME = 'agent-brain-artifact-sync';
 // Antigravity runs commands in .agents/hooks.json with cwd set to .agents/, and expects JSON on stdout.
 const AGY_COMMAND = 'f="./skills/documentation/scripts/artifact-sync.js"; if [ -f "$f" ]; then node "$f" hook --json; else printf \'{}\\n\'; fi';
 
-function readJson(file) {
-  return readSettingsSnapshot(file, {}, bytes => {
+function readJson(scope, file) {
+  return readProjectedSettings(scope, null, file, {}, bytes => {
     try { return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
     catch { throw new Error(`${file} is not valid JSON`); }
   });
@@ -84,19 +83,13 @@ function mergeAgy(settings) {
 }
 
 // Reads and merges without writing, so a pull can refuse before it changes anything.
-function planArtifactSyncSettings(targetRoot) {
-  for (const rel of ['.claude', '.pi', '.agents']) {
-    try {
-      const st = fs.lstatSync(path.join(targetRoot, rel));
-      if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(`${rel} is not a directory`);
-    } catch (err) { if (err.code !== 'ENOENT') throw err; }
-  }
-  const claudeFile = path.join(targetRoot, '.claude', 'settings.json');
-  const piFile = path.join(targetRoot, '.pi', 'settings.json');
-  const agyFile = path.join(targetRoot, '.agents', 'hooks.json');
-  const claudeBefore = readJson(claudeFile);
-  const piBefore = readJson(piFile);
-  const agyBefore = readJson(agyFile);
+function planArtifactSyncSettings(targetRoot, scope = projectSettingsScope(targetRoot)) {
+  const claudeFile = path.resolve(targetRoot, '.claude/settings.json');
+  const piFile = path.resolve(targetRoot, '.pi/settings.json');
+  const agyFile = path.resolve(targetRoot, '.agents/hooks.json');
+  const claudeBefore = readJson(scope, claudeFile);
+  const piBefore = readJson(scope, piFile);
+  const agyBefore = readJson(scope, agyFile);
   return [
     [claudeFile, claudeBefore, mergeClaude, '.claude/settings.json'],
     [piFile, piBefore, mergePi, '.pi/settings.json'],
