@@ -3,11 +3,10 @@
 
 const path = require('path');
 const { pullInstall, installStatus } = require('./lib/pull-install');
-const { RUNTIME_PATH, planLangfuseMarker, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
-const { GUARD_PATH, checkGuardSettings, installGuard } = require('./lib/guard-install');
+const { RUNTIME_PATH, planLangfuseSettings, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
+const { GUARD_PATH, checkGuardSettings, planGuardSettings, installGuard } = require('./lib/guard-install');
 const { atomicJSON } = require('./lib/native-settings');
 const { isWithin } = require('./lib/install-paths');
-const telemetry = require('./lib/telemetry-install');
 
 const SOURCE_ROOT = path.resolve(__dirname, '..');
 
@@ -84,6 +83,7 @@ function parse(argv) {
 
 // Registers telemetry hooks and probes only verified launchers or explicitly trusted targets.
 function onboard(opts) {
+  const telemetry = require('./lib/telemetry-install');
   const unsupported = telemetry.unsupportedReason();
   if (unsupported) throw new Error(`Factory telemetry unavailable: ${unsupported}`);
   const target = telemetry.resolveTargetDirectory(opts.target);
@@ -102,6 +102,7 @@ function onboard(opts) {
     const outsideCheckout = gitState === 'outside-checkout';
     if (!root && !outsideCheckout) console.warn('Checkout inspection was inconclusive; delivery cannot be verified for this target.');
     const events = (root || outsideCheckout ? load({ days: 7 }) : []).filter(event => {
+      if (!Object.hasOwn(registry.harnesses, event.harness)) return false;
       const location = sessionLocation(event, registry.harnesses[event.harness]);
       if (!location) return false;
       if (!root) {
@@ -204,29 +205,39 @@ if (parsed.command === 'onboard') {
 }
 
 try {
+  const telemetry = require('./lib/telemetry-install');
   const tracingOptions = { worktreeBootstrap: parsed.worktreeBootstrap, captureMode: parsed.captureMode };
-  const policy = parsed.langfuse ? planLangfuseMarker(parsed.target, tracingOptions) : null;
-  if (parsed.langfuse && !parsed.dryRun) preflightLangfuse(parsed.target, undefined, tracingOptions);
-  checkGuardSettings(parsed.target);
+  checkGuardSettings(parsed.target); // Keep the CLI's native-settings validation before the base pull plan.
   const telemetryUnsupported = telemetry.unsupportedReason();
-  if (!telemetryUnsupported) telemetry.planTelemetry(parsed.target, { sourceRoot: SOURCE_ROOT });
-  const result = pullInstall({ target: parsed.target, dryRun: parsed.dryRun });
+  const registry = telemetryUnsupported ? null : telemetry.readRegistry(SOURCE_ROOT).registry;
+  const result = pullInstall({
+    target: parsed.target, dryRun: parsed.dryRun,
+    planAdditionalSettings(target, artifacts) {
+      const projected = new Map(artifacts.map(({ file, value }) => [file, value]));
+      const guard = planGuardSettings(target, projected);
+      for (const { file, value } of guard) projected.set(file, value);
+      const telemetryPlan = registry ? telemetry.planTelemetry(target, { registry, projected }) : [];
+      for (const item of telemetryPlan) if (item.changed) projected.set(item.file, item.next);
+      const tracing = parsed.langfuse ? planLangfuseSettings(target, tracingOptions, projected) : null;
+      if (tracing && !parsed.dryRun) preflightLangfuse(target, undefined, tracingOptions, tracing);
+      return { guard, telemetryPlan, tracing };
+    },
+  });
+  const { guard, telemetryPlan, tracing } = result.additionalSettings;
   console.log(result.message);
   console.log(`target: ${result.targetRoot}`);
   console.log(parsed.dryRun
     ? `would register the branch guard from ${GUARD_PATH} in .claude/settings.json, .pi/settings.json, and .agents/hooks.json`
-    : installGuard(result.targetRoot));
+    : installGuard(result.targetRoot, guard));
   if (telemetryUnsupported) console.log(`Factory telemetry: ${parsed.dryRun ? 'would skip' : 'skipped'} registration (${telemetryUnsupported}).`);
-  else {
-    const telemetryPlan = telemetry.planTelemetry(result.targetRoot, { sourceRoot: SOURCE_ROOT });
-    console.log(parsed.dryRun
-      ? `would register factory telemetry from ${telemetry.TELEMETRY_PATH} for ${telemetryPlan.map(item => item.harness).join(', ')}`
-      : telemetry.applyTelemetry(telemetryPlan));
-  }
-  if (parsed.langfuse) {
+  else console.log(parsed.dryRun
+    ? `would register factory telemetry from ${telemetry.TELEMETRY_PATH} for ${telemetryPlan.map(item => item.harness).join(', ')}`
+    : telemetry.applyTelemetry(telemetryPlan));
+  if (tracing) {
+    const policy = tracing.markerPolicy;
     console.log(parsed.dryRun
       ? `would register Pi/Claude adapters from ${RUNTIME_PATH}; ${policy.enabled ? policy.captureMode : `disabled (configured ${policy.captureMode}; refusal preserved)`}; disable known legacy project exporters; no credentials copied${policy.captureMode === 'full-content' ? '\nfull-content consent retains PII; best-effort credential redaction, private durable retries and bounded available native content' : ''}${parsed.worktreeBootstrap ? '\nwould explicitly register a project-gated Pi user bootstrap for old worktrees and remove known legacy user package' : ''}`
-      : installLangfuse(result.targetRoot, undefined, tracingOptions));
+      : installLangfuse(result.targetRoot, undefined, tracingOptions, tracing));
   }
 } catch (err) {
   console.error(err.message);

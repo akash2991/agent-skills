@@ -3,7 +3,8 @@
 // Reading factory telemetry: the events of the last days, and one summary per agent session. Plain arithmetic over
 // the lines core.cjs wrote; anything a harness cannot report stays absent instead of becoming a zero.
 
-const { REGISTRY, readDay, sessionLocation, hasToolOutcomeSignal, allowedToolMetadata, ticketIn } = require('./core.cjs');
+const core = require('./core.cjs');
+const { readDay, sessionLocation, hasToolOutcomeSignal, allowedToolMetadata, ticketIn } = core;
 
 const DAY = 24 * 3600 * 1000;
 const SPAWN_LEAD_MS = 10 * 60 * 1000;
@@ -30,7 +31,7 @@ function load({ days = 7, env = process.env, now = Date.now() } = {}) {
 
 // Which event kinds a harness reports, so a reader can tell "none happened" from "cannot be seen".
 function reports(harness) {
-  return new Set(Object.values(REGISTRY.harnesses[harness]?.events || {}));
+  return new Set(Object.values(core.REGISTRY.harnesses[harness]?.events || {}));
 }
 
 // These intervals are only for tentative launch matches. A late event after shutdown may still count
@@ -182,6 +183,7 @@ function observeExecution(session, event, at) {
 }
 
 function summarize(events) {
+  const { REGISTRY } = core;
   const sessions = new Map();
   const occupancyByPane = new Map();
   const launchesByPane = new Map();

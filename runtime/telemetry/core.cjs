@@ -13,7 +13,10 @@ const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 
 const SCHEMA = 1;
-const REGISTRY = require('./harnesses.json');
+// Recorder defaults use the native registry (injected by pinned launchers). Importing location
+// helpers for the installer must not initialize it: the CLI reads registries through preflight.
+let registry;
+const nativeRegistry = () => registry ??= require('./harnesses.json');
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const NAME = /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/;
 const PERSONA = /^[a-z][a-z0-9-]{0,79}$/;
@@ -316,14 +319,14 @@ function usesProcessSessionCwd(harness, entry) {
 }
 
 // Older Codex records conflated tool cwd and session cwd. They still count as activity but cannot prove location.
-function sessionLocation(event, entry = REGISTRY.harnesses[event.harness]) {
+function sessionLocation(event, entry = nativeRegistry().harnesses[event.harness]) {
   const fromProcess = usesProcessSessionCwd(event.harness, entry);
   const cwd = fromProcess ? event.sessionCwd : event.cwd;
   if (fromProcess && (typeof cwd !== 'string' || !path.isAbsolute(cwd))) return null;
   return { cwd, root: event.root, physicalCwd: event.physicalCwd };
 }
 
-function derive(event, { env = process.env, run, entry = REGISTRY.harnesses[event.harness] } = {}) {
+function derive(event, { env = process.env, run, entry = nativeRegistry().harnesses[event.harness] } = {}) {
   const out = {};
   const location = sessionLocation(event, entry);
   const physical = location?.physicalCwd;
@@ -393,7 +396,7 @@ function hasToolOutcomeSignal(entry) {
 
 // A native payload, in any registered harness's spelling, as one event. Returns null for an event the harness's
 // entry does not map, so an unknown event is dropped instead of guessed.
-function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
+function normalize(harness, payload, entry = nativeRegistry().harnesses[harness]) {
   if (!entry || !payload || typeof payload !== 'object') return null;
   const native = pick(payload, ['hook_event_name', 'hookEventName', 'event']);
   const kind = typeof native === 'string' && Object.hasOwn(entry.events, native) ? entry.events[native] : undefined;
@@ -610,7 +613,7 @@ function prepareRecord(harness, payload, options = {}) {
   try {
     const env = options.env || process.env;
     if (/^(off|0|false)$/i.test(env.AGENT_BRAIN_TELEMETRY || '')) return null;
-    const entry = options.entry || REGISTRY.harnesses[harness];
+    const entry = options.entry || nativeRegistry().harnesses[harness];
     const event = normalize(harness, payload, entry);
     if (!event) return null;
     // In Codex the hook process runs in the session cwd; stdin cwd may be the tool's execution directory.
@@ -627,4 +630,4 @@ function record(harness, payload, options = {}) {
   return event && append(event, options) ? event : null;
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, prepareRecord, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal, allowedToolMetadata, usesPinnedLauncher };
+module.exports = { SCHEMA, get REGISTRY() { return nativeRegistry(); }, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, prepareRecord, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal, allowedToolMetadata, usesPinnedLauncher };

@@ -451,17 +451,23 @@ function pullInstall(options = {}) {
     buildBrain({ root: sourceRoot, out: buildDir });
     const plan = planInstall(sourceRoot, targetRoot, buildDir);
     try { plan.settings = planArtifactSyncSettings(targetRoot); }
-    catch (err) { plan.conflicts.push(`artifact sync hook: ${err.message}`); }
+    catch (err) {
+      if (err.code === 'NATIVE_SETTINGS_SIZE') throw err;
+      plan.conflicts.push(`artifact sync hook: ${err.message}`);
+    }
     if (plan.conflicts.length) {
       const err = new Error(formatConflicts(plan.conflicts));
       err.code = 'PULL_CONFLICT';
       throw err;
     }
+    // CLI stages that follow artifact sync must plan against exactly what that step would write.
+    // Finish that preflight before writing even the managed files or install state.
+    const additionalSettings = options.planAdditionalSettings?.(targetRoot, plan.settings);
     if (!dryRun) {
       applyPlan(targetRoot, plan);
       applyArtifactSyncSettings(plan.settings);
     }
-    return { targetRoot, dryRun, plan, message: formatPlan(plan, dryRun) };
+    return { targetRoot, dryRun, plan, additionalSettings, message: formatPlan(plan, dryRun) };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -40,7 +40,29 @@ function readSettings(file, missingValue = {}, parse = parseSettings) {
   return value;
 }
 
-function atomicJSON(file, value) {
+function settingsBytes(file, value) {
+  const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  if (bytes.length > MAX_SETTINGS_BYTES) {
+    const error = new Error(`${file}: planned native settings exceed ${MAX_SETTINGS_BYTES} bytes (${bytes.length} UTF-8 bytes)`);
+    error.code = 'NATIVE_SETTINGS_SIZE';
+    throw error;
+  }
+  return bytes;
+}
+
+// Only actual writes are constrained by pretty-printed size, not unchanged on-disk inputs.
+function settingsChanged(file, current, next) {
+  if (JSON.stringify(current) === JSON.stringify(next)) return false;
+  settingsBytes(file, next);
+  return true;
+}
+
+function readProjectedSettings(projected, file, missingValue, parse) {
+  return projected?.has(file) ? projected.get(file) : readSettings(file, missingValue, parse);
+}
+
+function atomicJSON(file, value, { newMode } = {}) {
+  const bytes = settingsBytes(file, value);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let mode = null;
   try {
@@ -50,8 +72,9 @@ function atomicJSON(file, value) {
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const temp = `${file}.${crypto.randomUUID()}.tmp`;
   // A new file gets what the umask allows; an existing file keeps its mode, which creation alone would cut by the umask.
-  fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: mode === null ? 0o644 : mode, flag: 'wx' });
-  if (mode !== null) fs.chmodSync(temp, mode);
+  const exactMode = mode ?? newMode;
+  fs.writeFileSync(temp, bytes, { mode: exactMode ?? 0o644, flag: 'wx' });
+  if (exactMode !== undefined) fs.chmodSync(temp, exactMode);
   fs.renameSync(temp, file);
 }
 
@@ -93,4 +116,4 @@ function mergeOwnedHookGroups(groups, isOwned, replacement) {
   return next;
 }
 
-module.exports = { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups };
+module.exports = { readSettings, readProjectedSettings, settingsChanged, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups };

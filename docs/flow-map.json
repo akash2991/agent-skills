@@ -1341,13 +1341,19 @@
           ""
         ],
         [
-          "Read the harness registry nonblocking through a verified regular descriptor and reject oversized or unsupported data",
+          "Initialize telemetry only for commands that use it; read registries nonblocking through verified regular descriptors and read pins only when needed",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
         ],
         [
-          "Read target settings from a bounded regular descriptor with verified identity before parsing",
+          "Preflight the serialized UTF-8 bytes of each successive settings write, including optional tracing, before mutating the target",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Use the same size limit for verified descriptor reads and actual settings writes; leave unchanged inputs untouched",
           "det",
           "scripts/lib/native-settings.js",
           ""

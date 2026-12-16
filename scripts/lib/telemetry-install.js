@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
+const { readSettings, readProjectedSettings, settingsChanged, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
 const { checkout, hasToolOutcomeSignal, physicalDirectory, usesPinnedLauncher } = require('../../runtime/telemetry/core.cjs');
 
@@ -222,7 +222,10 @@ const isolatedLocators = [
   [' "$c" 2>/dev/null; case $? in ', ' "$c" </dev/null 2>/dev/null; case $? in '],
 ];
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const builtInPins = ['collect.cjs', 'core.cjs'].map(file => digest(fs.readFileSync(path.join(__dirname, '../../runtime/telemetry', file))));
+let builtInPins;
+function releasePins() {
+  return builtInPins ??= ['collect.cjs', 'core.cjs'].map(file => digest(fs.readFileSync(path.join(__dirname, '../../runtime/telemetry', file))));
+}
 
 // The locator itself follows the quoted placement. Never rewrite a look-alike inside a path.
 function rewriteCodexLocators(location, name, reverse = false) {
@@ -236,7 +239,7 @@ function rewriteCodexLocators(location, name, reverse = false) {
 }
 
 function pinCodexCommand(command, name, entry) {
-  const args = [...builtInPins, Buffer.from(JSON.stringify(entry)).toString('base64url')].map(shellQuote).join(' ');
+  const args = [...releasePins(), Buffer.from(JSON.stringify(entry)).toString('base64url')].map(shellQuote).join(' ');
   const unpinned = `node "$f" ${name} >/dev/null`;
   const i = command.lastIndexOf(unpinned);
   if (i < 0) throw new Error('Cannot pin the Codex telemetry launcher');
@@ -491,16 +494,16 @@ function assertSettingsParents(root, file) {
 }
 
 // Reads and merges without writing, so a pull can refuse before it changes anything.
-function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registry = readRegistry(sourceRoot).registry } = {}) {
+function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registry = readRegistry(sourceRoot).registry, projected } = {}) {
   const plan = [];
   const installRoot = resolveTargetDirectory(target);
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (only && name !== only) continue;
     const file = path.join(installRoot, entry.config);
     assertSettingsParents(installRoot, file);
-    const current = readSettings(file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
+    const current = readProjectedSettings(projected, file, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
     const next = MERGE[entry.format](current, name, entry, dir, installRoot);
-    plan.push({ harness: name, label: entry.label, rel: entry.config, file, next, changed: JSON.stringify(next) !== JSON.stringify(current) });
+    plan.push({ harness: name, label: entry.label, rel: entry.config, file, next, changed: settingsChanged(file, current, next) });
   }
   if (only && !plan.length) throw new Error(`Unknown harness: ${only}. Known: ${Object.keys(registry.harnesses).join(', ')}`);
   return plan;
@@ -509,7 +512,7 @@ function planTelemetry(target, { sourceRoot, dir = TELEMETRY_PATH, only, registr
 // Onboard changes settings only, unlike pull which deliberately installs the matching runtime.
 function preflightOnboardRuntime(target, dir, plan, registry) {
   if (!plan.some(({ harness }) => usesPinnedLauncher(harness, registry.harnesses[harness]))) return;
-  if (!verifiedCodexSources(path.join(target, dir, 'collect.cjs'), ...builtInPins)) {
+  if (!verifiedCodexSources(path.join(target, dir, 'collect.cjs'), ...releasePins())) {
     throw new Error('Installed telemetry runtime does not match this CLI\'s release pins; use the matching CLI or deliberately run agent-brain pull before onboarding');
   }
 }

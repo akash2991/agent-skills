@@ -17,7 +17,10 @@ const core = require('../runtime/telemetry/core.cjs');
 const { load, summarize } = require('../runtime/telemetry/read.cjs');
 const piExtension = require('../runtime/telemetry/pi.cjs');
 const { createPiWriter, writeJob } = require('../runtime/telemetry/pi-writer.cjs');
-const { readSettings } = require('./lib/native-settings');
+const { readSettings, atomicJSON } = require('./lib/native-settings');
+const { planGuardSettings } = require('./lib/guard-install');
+const { planArtifactSyncSettings } = require('./lib/artifact-sync-settings');
+const { planLangfuseSettings } = require('./lib/langfuse');
 const inlineFixture = { createWriter: () => ({ enqueue: writeJob, close: () => {} }) };
 const install = require('./lib/telemetry-install');
 
@@ -2087,6 +2090,140 @@ const cli = (brain, args, env = {}) => spawnSync(process.execPath, [path.join(br
 const treeSnapshot = target => fs.readdirSync(target, { recursive: true }).sort().map(rel => {
   const entry = path.join(target, rel), stat = fs.statSync(entry);
   return [rel, stat.mtimeMs, stat.isFile() ? fs.readFileSync(entry) : null];
+});
+
+const settingsCap = 1024 * 1024;
+const prettySettings = value => `${JSON.stringify(value, null, 2)}\n`;
+function padSettings(value, key, bytes, format = prettySettings) {
+  const empty = { ...value, [key]: '' };
+  const budget = bytes - Buffer.byteLength(format(empty));
+  assert.ok(budget >= 0);
+  return { ...empty, [key]: 'é'.repeat(Math.floor(budget / 2)) };
+}
+
+function assertSettingsOverflow(target, args, env) {
+  const before = treeSnapshot(target);
+  const out = cli(ROOT, [...args, '--target', target], env);
+  assert.equal(out.status, 2, `${args.join(' ')}: ${out.stderr}`);
+  assert.match(out.stderr, /planned native settings exceed 1048576 bytes \(\d+ UTF-8 bytes\)/);
+  assert.deepEqual(treeSnapshot(target), before);
+}
+
+test('dry-run, pull and onboarding reject oversized Codex output and preserve unchanged compact settings', () => {
+  const target = projectFixture(), file = path.join(target, '.codex/hooks.json');
+  const commands = [['pull', '--dry-run'], ['pull'], ['onboard', 'codex']];
+  const seed = { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'inert project hook' }] }] } };
+  writeJson(file, padSettings(seed, 'description', settingsCap - 2));
+  assert.ok(fs.statSync(file).size <= settingsCap);
+  for (const args of commands) assertSettingsOverflow(target, args);
+  const noDir = path.join(target, 'unwritten');
+  assert.throws(() => atomicJSON(path.join(noDir, 'oversized.json'), { text: 'é'.repeat(settingsCap / 2) }), /planned native settings exceed/);
+  assert.equal(fs.existsSync(noDir), false, 'the writer rejects before creating even the parent directory');
+
+  writeJson(file, padSettings(seed, 'description', settingsCap - 80 * 1024));
+  for (const args of commands) {
+    const out = cli(ROOT, [...args, '--target', target]);
+    assert.equal(out.status, 0, `${args.join(' ')}: ${out.stderr}`);
+  }
+  const accepted = readSettings(file);
+  assert.ok(accepted.hooks.SessionStart.length > 0);
+  const compact = padSettings(accepted, 'description', settingsCap, JSON.stringify);
+  const raw = JSON.stringify(compact);
+  assert.ok(Buffer.byteLength(raw) <= settingsCap && Buffer.byteLength(prettySettings(compact)) > settingsCap);
+  fs.writeFileSync(file, raw);
+  const oldTime = new Date('2001-01-01T00:00:00Z');
+  fs.utimesSync(file, oldTime, oldTime);
+  for (const args of commands) {
+    const out = cli(ROOT, [...args, '--target', target]);
+    assert.equal(out.status, 0, `${args.join(' ')}: ${out.stderr}`);
+    assert.equal(fs.readFileSync(file, 'utf8'), raw);
+    assert.equal(fs.statSync(file).mtimeMs, oldTime.getTime());
+  }
+});
+
+test('pull sizes the successive artifact-sync, guard and telemetry writes as a single preflight', () => {
+  const target = projectFixture(), file = path.join(target, '.claude/settings.json');
+  const seed = { fixture: '', hooks: {} };
+  writeJson(file, padSettings(seed, 'fixture', settingsCap - 2));
+  for (const args of [['pull', '--dry-run'], ['pull']]) assertSettingsOverflow(target, args);
+  writeJson(file, seed);
+  const projected = new Map(planArtifactSyncSettings(target).map(({ file, value }) => [file, value]));
+  for (const { file, value } of planGuardSettings(target, projected)) projected.set(file, value);
+  const [telemetry] = install.planTelemetry(target, { sourceRoot: ROOT, projected, only: 'claude' });
+  const finalSize = Buffer.byteLength(prettySettings(telemetry.next));
+  writeJson(file, { ...seed, fixture: 'é'.repeat(Math.floor((settingsCap - finalSize + 4) / 2)) });
+  const actualProjection = new Map(planArtifactSyncSettings(target).map(({ file, value }) => [file, value]));
+  for (const { file, value } of planGuardSettings(target, actualProjection)) actualProjection.set(file, value);
+  assert.ok(install.planTelemetry(target, { sourceRoot: ROOT, only: 'claude' })[0].changed,
+    'the same telemetry write would fit if the preceding stages were ignored');
+  for (const args of [['pull', '--dry-run'], ['pull']]) assertSettingsOverflow(target, args);
+});
+
+test('optional tracing settings are also bounded in dry-run and before a real pull mutates the target', () => {
+  const target = projectFixture(), home = tmpDir('native-settings-tracing-home');
+  const env = { HOME: home, PI_CODING_AGENT_DIR: path.join(home, '.pi'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'), PATH: '' };
+  const base = cli(ROOT, ['pull', '--target', target]);
+  assert.equal(base.status, 0, base.stderr);
+  const file = path.join(target, '.pi/settings.json');
+  const seed = { ...readSettings(file), fixture: '' };
+  writeJson(file, seed);
+  const candidate = planLangfuseSettings(target, { home, agentDir: env.PI_CODING_AGENT_DIR, claudeDir: env.CLAUDE_CONFIG_DIR })
+    .writes.find(item => item.file === file).value;
+  const finalSize = Buffer.byteLength(prettySettings(candidate));
+  writeJson(file, { ...seed, fixture: 'é'.repeat(Math.floor((settingsCap - finalSize + 4) / 2)) });
+  assert.ok(fs.statSync(file).size <= settingsCap);
+  const without = cli(ROOT, ['pull', '--dry-run', '--target', target], env);
+  assert.equal(without.status, 0, without.stderr);
+  for (const args of [['pull', '--langfuse', '--dry-run'], ['pull', '--langfuse']]) assertSettingsOverflow(target, args, env);
+});
+
+test('CLI help and status are registry-independent, and source registry validation precedes pins or loading', () => {
+  const brain = brainFixture({ pull: true }), target = projectFixture();
+  const sourceRegistry = path.join(brain, 'runtime/telemetry/harnesses.json');
+  const sourceCollect = path.join(brain, 'runtime/telemetry/collect.cjs');
+  const ledger = tmpDir('lazy-cli-history');
+  fs.writeFileSync(sourceRegistry, 'inert malformed registry\n');
+  const spy = path.join(tmpDir('lazy-cli-spy'), 'preload.cjs');
+  fs.writeFileSync(spy, `const Module = require('node:module');
+const fs = require('node:fs');
+const { openSync, fstatSync, readFileSync } = fs;
+const load = Module._load;
+const sourceRegistry = ${JSON.stringify(sourceRegistry)};
+const sourceCollect = ${JSON.stringify(sourceCollect)};
+let registryFd;
+Module._load = function (request, ...args) {
+  if (request.endsWith('harnesses.json')) throw new Error('unexpected CommonJS registry load');
+  if (process.env.NO_TELEMETRY && (request.includes('/runtime/telemetry/') || request.endsWith('/telemetry-install'))) throw new Error('unexpected telemetry module initialization');
+  return load.call(this, request, ...args);
+};
+fs.readFileSync = (file, ...args) => {
+  if (file === sourceRegistry || file === sourceCollect) throw new Error('unexpected eager registry or pin read');
+  return readFileSync(file, ...args);
+};
+fs.openSync = (file, ...args) => {
+  const fd = openSync(file, ...args);
+  if (file === sourceRegistry) registryFd = fd;
+  return fd;
+};
+fs.fstatSync = (fd, ...args) => process.env.BAD_REGISTRY_DESCRIPTOR && fd === registryFd ? { isFile: () => false } : fstatSync(fd, ...args);\n`);
+  const run = (args, env = {}) => spawnSync(process.execPath, ['--require', spy, path.join(brain, 'scripts/agent-brain.js'), ...args], {
+    encoding: 'utf8', env: { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: ledger, ...env },
+  });
+  for (const args of [['--help'], ['status', '--target', target]]) {
+    const out = run(args, { NO_TELEMETRY: '1' });
+    assert.equal(out.status, 0, out.stderr);
+  }
+  for (const [env, error] of [[{}, /Invalid telemetry registry JSON/], [{ BAD_REGISTRY_DESCRIPTOR: '1' }, /Telemetry registry must be a regular file/]]) {
+    const before = treeSnapshot(target);
+    const out = run(['pull', '--dry-run', '--target', target], env);
+    assert.equal(out.status, 2, out.stderr);
+    assert.match(out.stderr, error);
+    assert.deepEqual(treeSnapshot(target), before);
+  }
+  assert.ok(core.record('pi', { event: 'session_start', cwd: target, sessionId: 'historical-evidence' }, { env: { AGENT_BRAIN_TELEMETRY_DIR: ledger } }));
+  const checked = run(['onboard', 'pi', '--check', '--target', target]);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.match(checked.stdout, /^pi: 1 events from 1 sessions/);
 });
 
 test('registry reads verify nonblocking regular descriptors and bound actual byte reads', async t => {

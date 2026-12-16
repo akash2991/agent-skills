@@ -4,9 +4,9 @@
 // Claude Code gets Stop/SubagentStop and PostToolUse Read; the Pi extension handles both roles; Antigravity only
 // gets Stop. Only entries owned by this installer are added or replaced.
 
-const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { readSettings, settingsChanged, atomicJSON } = require('./native-settings');
 
 const CLAUDE_COMMAND = 'f="$CLAUDE_PROJECT_DIR/.claude/skills/documentation/scripts/artifact-sync.js"; [ ! -f "$f" ] || node "$f" hook';
 const CLAUDE_READ_COMMAND = 'f="$CLAUDE_PROJECT_DIR/.claude/skills/documentation/scripts/artifact-context.cjs"; [ ! -f "$f" ] || node "$f" || true';
@@ -18,14 +18,10 @@ const AGY_HOOK_NAME = 'agent-brain-artifact-sync';
 const AGY_COMMAND = 'f="./skills/documentation/scripts/artifact-sync.js"; if [ -f "$f" ]; then node "$f" hook --json; else printf \'{}\\n\'; fi';
 
 function readJson(file) {
-  let st;
-  try { st = fs.lstatSync(file); } catch (err) { if (err.code === 'ENOENT') return {}; throw err; }
-  if (!st.isFile() || st.isSymbolicLink()) throw new Error(`${file} is not a regular file`);
-  let value;
-  try { value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')); }
-  catch { throw new Error(`${file} is not valid JSON`); }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${file} must be an object`);
-  return value;
+  return readSettings(file, {}, bytes => {
+    try { return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
+    catch { throw new Error(`${file} is not valid JSON`); }
+  });
 }
 
 function mergeClaude(settings) {
@@ -105,23 +101,14 @@ function planArtifactSyncSettings(targetRoot) {
   const claude = mergeClaude(claudeBefore);
   const pi = mergePi(piBefore);
   const agy = mergeAgy(agyBefore);
-  if (JSON.stringify(claude) !== JSON.stringify(claudeBefore)) writes.push({ rel: '.claude/settings.json', file: claudeFile, value: claude });
-  if (JSON.stringify(pi) !== JSON.stringify(piBefore)) writes.push({ rel: '.pi/settings.json', file: piFile, value: pi });
-  if (JSON.stringify(agy) !== JSON.stringify(agyBefore)) writes.push({ rel: '.agents/hooks.json', file: agyFile, value: agy });
+  if (settingsChanged(claudeFile, claudeBefore, claude)) writes.push({ rel: '.claude/settings.json', file: claudeFile, value: claude });
+  if (settingsChanged(piFile, piBefore, pi)) writes.push({ rel: '.pi/settings.json', file: piFile, value: pi });
+  if (settingsChanged(agyFile, agyBefore, agy)) writes.push({ rel: '.agents/hooks.json', file: agyFile, value: agy });
   return writes;
 }
 
 function applyArtifactSyncSettings(writes) {
-  for (const { file, value } of writes) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    // Keep the file's mode; a new file is readable by its owner and group only.
-    let mode = 0o640;
-    try { mode = fs.statSync(file).mode & 0o777; } catch (err) { if (err.code !== 'ENOENT') throw err; }
-    const tmp = `${file}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx', mode });
-    fs.chmodSync(tmp, mode);
-    fs.renameSync(tmp, file);
-  }
+  for (const { file, value } of writes) atomicJSON(file, value, { newMode: 0o640 });
 }
 
 module.exports = { CLAUDE_COMMAND, CLAUDE_READ_COMMAND, PI_EXTENSION, AGY_HOOK_NAME, AGY_COMMAND, mergeClaude, mergePi, mergeAgy, planArtifactSyncSettings, applyArtifactSyncSettings };

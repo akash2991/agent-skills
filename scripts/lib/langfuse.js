@@ -6,7 +6,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { METADATA_CAPTURE_POLICY, FULL_CAPTURE_POLICY } = require('../../runtime/langfuse/bootstrap.js');
-const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
+const { readSettings, readProjectedSettings, settingsChanged, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 
 const RUNTIME_PATH = '.agent-brain/observability';
 const LEGACY_PI_PACKAGE = 'npm:@langfuse/pi-observability-plugin@0.1.2';
@@ -20,7 +20,7 @@ const OLD_CLAUDE = /^langfuse-observability@/;
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
 const sourceOf = entry => typeof entry === 'string' ? entry : entry?.source;
 
-function checkNativeSettings(target, options = {}) {
+function checkNativeSettings(target, options = {}, projected) {
   for (const rel of ['.pi', '.claude', '.agent-brain']) {
     const file = path.join(target, rel);
     try {
@@ -28,8 +28,8 @@ function checkNativeSettings(target, options = {}) {
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe harness/settings path');
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  const pi = readSettings(path.join(target, '.pi/settings.json'));
-  const claude = readSettings(path.join(target, '.claude/settings.json'));
+  const pi = readProjectedSettings(projected, path.join(target, '.pi/settings.json'));
+  const claude = readProjectedSettings(projected, path.join(target, '.claude/settings.json'));
   const local = readSettings(path.join(target, '.claude/settings.local.json'));
   if (pi.packages !== undefined && !Array.isArray(pi.packages)) throw new Error('Pi packages must be an array');
   for (const settings of [claude, local]) {
@@ -65,11 +65,10 @@ function checkNativeSettings(target, options = {}) {
 
 // Validate before asset pulls, dependency preparation or native registration.
 // Existing refusal stays a refusal; choosing a policy never clears enabled:false.
-function planLangfuseMarker(target, options = {}) {
+function langfuseMarker(old, options) {
   if (options.captureMode !== undefined && !['metadata-only', 'full-content'].includes(options.captureMode)) {
     throw new Error('Invalid capture mode; expected metadata-only or full-content.');
   }
-  const old = readSettings(path.join(target, '.agent-brain/tracing.json'), null);
   if (old) {
     const expected = old.schema === 1 ? METADATA_CAPTURE_POLICY : old.schema === 2 ? FULL_CAPTURE_POLICY : null;
     if (!expected || typeof old.enabled !== 'boolean'
@@ -84,9 +83,11 @@ function planLangfuseMarker(target, options = {}) {
     enabled: old?.enabled !== false, runtime: old?.runtime || RUNTIME_PATH };
 }
 
-function preflightLangfuse(target, run = spawnSync, options = {}) {
-  checkNativeSettings(target, options);
-  planLangfuseMarker(target, options);
+function planLangfuseMarker(target, options = {}) {
+  return langfuseMarker(readSettings(path.join(target, '.agent-brain/tracing.json'), null), options);
+}
+
+function preflightLangfuse(target, run = spawnSync, options = {}, plan = planLangfuseSettings(target, options)) {
   for (const [command, label] of [['pi', 'Pi'], ['claude', 'Claude Code']]) {
     const result = run(command, ['--version'], { cwd: target, encoding: 'utf8', timeout: 10000 });
     if (result.error || result.status !== 0) throw new Error(`--langfuse requires ${label} on PATH. No brain files were changed.`);
@@ -97,6 +98,7 @@ function preflightLangfuse(target, run = spawnSync, options = {}) {
       throw new Error(`Protected tracing requires ${label} ${minimum.join('.')} or newer. No brain files were changed.`);
     }
   }
+  return plan;
 }
 
 function privateDir(dir) {
@@ -141,10 +143,8 @@ function prepareCache(target, settings, run, options) {
   return { cache, bootstrap };
 }
 
-function installLangfuse(target, run = spawnSync, options = {}) {
-  const settings = checkNativeSettings(target, options);
-  const markerPolicy = planLangfuseMarker(target, options);
-  const { bootstrap } = prepareCache(target, settings, run, options);
+function planLangfuseSettings(target, options = {}, projected) {
+  const settings = checkNativeSettings(target, options, projected);
   const runtimeSource = '../.agent-brain/observability';
   const packages = (settings.pi.packages || []).filter(entry => {
     const source = sourceOf(entry);
@@ -169,9 +169,20 @@ function installLangfuse(target, run = spawnSync, options = {}) {
   }
   const claude = { ...settings.claude, enabledPlugins: disabled, hooks };
   const marker = path.join(target, '.agent-brain/tracing.json');
-  if (JSON.stringify(pi) !== JSON.stringify(settings.pi)) atomicJSON(path.join(target, '.pi/settings.json'), pi);
-  if (JSON.stringify(claude) !== JSON.stringify(settings.claude)) atomicJSON(path.join(target, '.claude/settings.json'), claude);
-  atomicJSON(marker, markerPolicy);
+  const oldMarker = readSettings(marker, null);
+  const markerPolicy = langfuseMarker(oldMarker, options);
+  const writes = [
+    { file: path.join(target, '.pi/settings.json'), current: settings.pi, value: pi },
+    { file: path.join(target, '.claude/settings.json'), current: settings.claude, value: claude },
+    { file: marker, current: oldMarker, value: markerPolicy },
+  ].filter(({ file, current, value }) => settingsChanged(file, current, value));
+  return { settings, markerPolicy, writes };
+}
+
+function installLangfuse(target, run = spawnSync, options = {}, plan = planLangfuseSettings(target, options)) {
+  const { settings, markerPolicy, writes } = plan;
+  const { bootstrap } = prepareCache(target, settings, run, options);
+  for (const { file, value } of writes) atomicJSON(file, value);
   if (options.worktreeBootstrap) {
     for (const entry of settings.globalPi.packages || []) {
       const source = sourceOf(entry);
@@ -189,4 +200,4 @@ function installLangfuse(target, run = spawnSync, options = {}) {
   return `Brain tracing: first-party Pi extension and Claude hooks registered; ${markerPolicy.enabled ? markerPolicy.captureMode : `disabled (configured ${markerPolicy.captureMode}; existing refusal preserved)`}.\n${policyNotice}\nLegacy project exporters are disabled; no credentials were copied.\n${options.worktreeBootstrap ? 'Explicit project-gated Pi user bootstrap installed for old worktree bases; known legacy user package removed if present.' : 'For old worktree bases without the adapter, explicitly add --worktree-bootstrap (changes native Pi user package registration).'}\nConfigure shared private credentials and restart both harnesses. Registration/transport acceptance is not proof of Langfuse ingestion.\nDisable both adapters for a run with BRAIN_TRACING_ENABLED=false.`;
 }
 
-module.exports = { RUNTIME_PATH, LEGACY_PI_PACKAGE, LEGACY_CLAUDE_PLUGIN, CLAUDE_HOOK_COMMAND, HOOK_EVENTS, checkNativeSettings, planLangfuseMarker, preflightLangfuse, installLangfuse };
+module.exports = { RUNTIME_PATH, LEGACY_PI_PACKAGE, LEGACY_CLAUDE_PLUGIN, CLAUDE_HOOK_COMMAND, HOOK_EVENTS, checkNativeSettings, planLangfuseMarker, planLangfuseSettings, preflightLangfuse, installLangfuse };
