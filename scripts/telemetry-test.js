@@ -354,13 +354,13 @@ test('the Pi extension records through the same shape and returns nothing to Pi'
     const registered = [];
     piExtension({ on: (event, handler) => { handlers[event] = handler; }, registerTool: () => registered.push('tool'), registerCommand: () => registered.push('command') });
     assert.deepEqual(registered, []);
-    const ctx = { sessionManager: { getSessionId: () => 'PI-SESSION-1' }, model: { id: 'gpt-6.2-sol' } };
+    const ctx = { cwd: checkoutFixture(), sessionManager: { getSessionId: () => 'PI-SESSION-1' }, model: { id: 'gpt-6.2-sol' } };
     assert.equal(handlers.session_start({ reason: 'startup' }, ctx), undefined);
     assert.equal(handlers.input({ text: 'a private prompt', source: 'interactive' }, ctx), undefined);
     assert.equal(handlers.tool_call({ toolCallId: 'c1', toolName: 'bash', input: { command: SECRET } }, ctx), undefined);
     assert.equal(handlers.tool_execution_end({ toolCallId: 'c1', toolName: 'bash', isError: true, result: 'secret output' }, ctx), undefined);
     assert.equal(handlers.agent_end({}, ctx), undefined);
-    assert.equal(handlers.session_shutdown({}, { sessionManager: { getSessionId: () => { throw new Error('gone'); } } }), undefined);
+    assert.equal(handlers.session_shutdown({}, { cwd: ctx.cwd, sessionManager: { getSessionId: () => { throw new Error('gone'); } } }), undefined);
   } finally {
     for (const key of ['AGENT_BRAIN_TELEMETRY_DIR', 'AGENT_BRAIN_TELEMETRY', 'HERDR_ENV']) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
   }
@@ -432,6 +432,34 @@ test('a session summary counts what happened, times the waits, and leaves out wh
   for (const key of ['permissions', 'blockedMs', 'subagents', 'compactions', 'failedTurns', 'ended']) assert.equal(Object.hasOwn(c, key), false, key);
 });
 
+test('a successful waited dispatch can complete after a child turn without guessing on pane reuse', () => {
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const child = (seconds, event, session = 'child', pane = 'w1:p2') => ({ t: at(seconds), harness: 'pi', session, pane, event });
+  const timeline = [child(100, 'session.start'), child(110, 'prompt'), child(120, 'turn.end')];
+  const dispatch = (seconds, session = 'caller', harness = 'claude', native = 'PostToolUse') => ({
+    t: at(seconds), ...core.normalize(harness, {
+      hook_event_name: native, session_id: session, tool_name: 'Bash',
+      tool_input: { command: 'herdr agent prompt w1:p2 "fixture" --wait --timeout 300000' },
+    }),
+  });
+  const summaries = events => summarize(events.slice().sort((a, b) => Date.parse(a.t) - Date.parse(b.t)));
+  const forChild = events => summaries(events).find(s => s.session === 'child');
+  for (const seconds of [115, 121, 125]) {
+    const s = forChild([...timeline, dispatch(seconds)]);
+    assert.deepEqual([s.parent, s.parentFrom], ['caller', 'dispatch']);
+  }
+  for (const events of [
+    [...timeline, dispatch(125.001)],
+    [...timeline, dispatch(121, 'caller', 'claude', 'PostToolUseFailure')],
+    [...timeline, dispatch(121, 'caller', 'codex')],
+    [child(100, 'session.start'), child(120, 'prompt'), dispatch(121)],
+    [...timeline, dispatch(121), dispatch(122, 'another-caller')],
+    [...timeline, child(120.5, 'notify', 'child', 'w1:p3'), dispatch(121)],
+  ]) assert.equal(Object.hasOwn(forChild(events), 'parent'), false);
+  const reuse = [...timeline, child(120.5, 'session.start', 'replacement'), dispatch(121), child(123, 'prompt', 'replacement')];
+  for (const session of summaries(reuse)) assert.equal(Object.hasOwn(session, 'parent'), false, session.session);
+});
+
 test('a resumed Pi session reopens, keeps earlier counts, and can end again', () => {
   const timeline = [
     ['session_start', {}], ['input', { text: 'first' }],
@@ -483,6 +511,19 @@ test('load reads the last days in order and skips torn lines', () => {
   fs.writeFileSync(path.join(store, 'events-2026-11-01.jsonl'), `${JSON.stringify({ t: '2026-11-01T09:00:00Z', event: 'prompt', session: 'old' })}\n`, { mode: 0o600 });
   assert.deepEqual(load({ env, now, days: 7 }).map(event => event.event), ['prompt', 'turn.end']);
   assert.deepEqual(load({ env: { AGENT_BRAIN_TELEMETRY_DIR: path.join(store, 'missing') }, now }), []);
+});
+
+test('load applies the exact rolling cutoff within the oldest shard and excludes future events', () => {
+  const store = tmpDir('load-cutoff');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store };
+  const now = Date.parse('2026-12-06T10:00:00Z');
+  const cutoff = Date.parse('2026-11-29T10:00:00Z');
+  assert.equal(core.storeFile(cutoff - 1, env), core.storeFile(cutoff + 1, env));
+  for (const [time, session] of [[cutoff + 1, 'inside'], [cutoff - 1, 'old'], [cutoff, 'lower-bound'], [now + 1, 'future'], [now, 'upper-bound']]) {
+    assert.equal(core.append({ event: 'prompt', session }, { env, now: time }), true);
+  }
+  assert.deepEqual(load({ env, now }).map(event => event.session), ['lower-bound', 'inside', 'upper-bound']);
+  assert.deepEqual(load({ env, now, days: 0 }).map(event => event.session), ['upper-bound']);
 });
 
 test('registration adds only its own entries, keeps everything else, and is stable when repeated', () => {
@@ -622,6 +663,54 @@ function brainFixture({ pull = false } = {}) {
   return root;
 }
 const cli = (brain, args, env = {}) => spawnSync(process.execPath, [path.join(brain, 'scripts/agent-brain.js'), ...args], { encoding: 'utf8', env: { ...process.env, HERDR_ENV: '0', ...env } });
+
+test('Pi extension handlers attribute delivery to the native session cwd, not the process cwd', () => {
+  const launchCwd = projectFixture(), sessionCwd = projectFixture(), store = tmpDir('pi-session-cwd');
+  gitAt(launchCwd, 'symbolic-ref', 'HEAD', 'refs/heads/FAC-1-launch');
+  gitAt(sessionCwd, 'symbolic-ref', 'HEAD', 'refs/heads/FAC-2-session');
+  const entry = path.join(launchCwd, install.TELEMETRY_PATH, 'pi.cjs');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' };
+  const invoked = spawnSync(process.execPath, ['-e', `
+    const handlers = {};
+    require(process.argv[1])({ on: (name, handler) => { handlers[name] = handler; } });
+    const sessionManager = { getSessionId: () => 'restored-pi-session' };
+    handlers.session_start({ reason: 'resume' }, { cwd: process.argv[2], sessionManager });
+    handlers.session_start({ reason: 'resume' }, { sessionManager });
+    handlers.session_start({ reason: 'resume' }, { cwd: 'not-absolute', sessionManager });
+  `, entry, sessionCwd], { cwd: launchCwd, encoding: 'utf8', env: { ...process.env, ...env } });
+  assert.deepEqual([invoked.status, invoked.stdout, invoked.stderr], [0, '', '']);
+  const events = lines(store);
+  assert.equal(events.length, 1, 'invalid native cwd must not fall back to the launch checkout');
+  const [event] = events;
+  assert.deepEqual([event.session, event.cwd, event.root, event.project, event.ticket], ['restored-pi-session', sessionCwd, sessionCwd, sessionCwd, 'FAC-2']);
+  const check = target => cli(ROOT, ['onboard', 'pi', '--check', '--target', target], env);
+  const wrong = check(launchCwd), right = check(sessionCwd);
+  assert.deepEqual([wrong.status, right.status], [1, 0]);
+  assert.match(wrong.stdout, /no event from a real session/);
+  assert.match(right.stdout, /^pi: 1 events from 1 sessions in the last 7 days \(session\.start 1\)/);
+});
+
+test('onboard --check rejects a stale event even in the oldest selected day shard', () => {
+  const target = projectFixture(), store = tmpDir('check-cutoff');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store };
+  const now = Date.parse('2026-12-06T10:00:00Z');
+  const cutoff = Date.parse('2026-11-29T10:00:00Z');
+  const clock = path.join(tmpDir('check-clock'), 'freeze.cjs');
+  fs.writeFileSync(clock, `Date.now = () => ${now};\n`);
+  const check = () => spawnSync(process.execPath, ['--require', clock, path.join(ROOT, 'scripts/agent-brain.js'), 'onboard', 'pi', '--check', '--target', target], {
+    encoding: 'utf8', env: { ...process.env, HERDR_ENV: '0', ...env },
+  });
+  const record = (sessionId, time) => core.record('pi', { event: 'session_start', sessionId, cwd: target }, { env, now: time });
+  assert.equal(core.storeFile(cutoff - 60_000, env), core.storeFile(cutoff + 60_000, env));
+  assert.ok(record('stale', cutoff - 60_000));
+  const stale = check();
+  assert.equal(stale.status, 1);
+  assert.match(stale.stdout, /no event from a real session in the last 7 days/);
+  assert.ok(record('recent', cutoff + 60_000));
+  const recent = check();
+  assert.equal(recent.status, 0, recent.stderr);
+  assert.match(recent.stdout, /^pi: 1 events from 1 sessions in the last 7 days/);
+});
 
 test('agent-brain onboard registers, probes and reports a harness, and checks for real sessions', () => {
   const brain = brainFixture();

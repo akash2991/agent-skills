@@ -4,6 +4,8 @@
 // (core.cjs) in process. It registers no tool, command or status line, returns nothing from any handler,
 // and leaves the agent's context and behaviour untouched.
 
+const path = require('node:path');
+
 module.exports = function factoryTelemetry(pi) {
   let core;
   try { core = require('./core.cjs'); } catch { return; }
@@ -21,22 +23,26 @@ module.exports = function factoryTelemetry(pi) {
   for (const native of Object.keys(REGISTRY.harnesses.pi.events)) {
     pi.on(native, (event, ctx) => {
       try {
+        const input = native === 'tool_execution_end' ? inputs.get(event?.toolCallId) : undefined;
+        if (native === 'tool_execution_end') inputs.delete(event?.toolCallId);
+        // Pi can open a session in another checkout. Missing context must not fall back to the launch cwd.
+        const cwd = ctx?.cwd;
+        if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return undefined;
         let session;
         try { session = ctx?.sessionManager?.getSessionId?.(); } catch { session = undefined; }
         record('pi', {
           event: native,
           sessionId: typeof session === 'string' ? session.toLowerCase() : undefined,
-          cwd: process.cwd(),
+          cwd,
           model: ctx?.model?.id,
           text: typeof event?.text === 'string' ? event.text : undefined,
           source: event?.source,
           toolName: event?.toolName,
           toolCallId: event?.toolCallId,
-          input: native === 'tool_execution_end' ? inputs.get(event?.toolCallId) : undefined,
+          input,
           isError: event?.isError,
           reason: event?.reason,
         });
-        if (native === 'tool_execution_end') inputs.delete(event?.toolCallId);
       } catch { /* telemetry never fails a Pi event */ }
       return undefined;
     });

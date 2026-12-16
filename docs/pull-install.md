@@ -60,7 +60,7 @@ Application code, the project's `README.md`, and real `.env` files are untouched
 
 Default pull also installs [factory telemetry](../runtime/telemetry/README.md) and registers its four adapters in those three files and `.codex/hooks.json`, creating missing settings files. The pull itself does not record sessions. When a harness subsequently delivers events, the adapter writes local metadata to the user's private store. See the linked README for the store path, what is kept, and `AGENT_BRAIN_TELEMETRY=off`. Codex still requires native hook trust. Factory telemetry does not export to Langfuse.
 
-The explicit `--langfuse` option merges native project tracing declarations; `--worktree-bootstrap` additionally opts into native Pi user package registration. Settings and the tracing opt-in marker stay outside the brain's replace/prune manifest; runtime files under `.agent-brain/observability/` are managed. Authentication remains a separate step described in `references/tool-auth.md`. Authentication remains a separate step described in `references/tool-auth.md`.
+The explicit `--langfuse` option merges native project tracing declarations; `--worktree-bootstrap` additionally opts into native Pi user package registration. Settings and the tracing opt-in marker stay outside the brain's replace/prune manifest; runtime files under `.agent-brain/observability/` are managed. Authentication remains a separate step described in `references/tool-auth.md`.
 
 Commit or stash your work before pulling. Do not edit installed files or run another pull concurrently. The installer preflights paths and uses per-file atomic writes, but an interrupted update is not a repository-wide transaction.
 

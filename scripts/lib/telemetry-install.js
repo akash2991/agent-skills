@@ -238,7 +238,7 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
       Object.assign(process.env, { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' });
       try {
         require(path.join(target, dir, 'pi.cjs'))({ on: (event, handler) => { handlers[event] = handler; } });
-        const ctx = { sessionManager: { getSessionId: () => 'onboard-probe-0001' } };
+        const ctx = { cwd: target, sessionManager: { getSessionId: () => 'onboard-probe-0001' } };
         handlers.tool_call?.({ toolCallId: 'probe-1', toolName: 'bash', input: { command: 'npm test' } }, ctx);
         const returned = handlers.tool_execution_end?.({ toolCallId: 'probe-1', toolName: 'bash', isError: false }, ctx);
         if (returned !== undefined) stdout = JSON.stringify(returned);

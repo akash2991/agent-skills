@@ -7,17 +7,22 @@ const { REGISTRY, readDay, sessionLocation } = require('./core.cjs');
 
 const DAY = 24 * 3600 * 1000;
 const SPAWN_WINDOW_MS = 10 * 60 * 1000;
+const DISPATCH_EARLY_MS = 60_000;
+const DISPATCH_POST_TURN_MS = 5_000;
 
 function load({ days = 7, env = process.env, now = Date.now() } = {}) {
   const events = [];
-  for (let back = days; back >= 0; back -= 1) {
-    const body = readDay(now - back * DAY, env);
+  const cutoff = now - days * DAY;
+  if (!Number.isFinite(cutoff) || !Number.isFinite(+now) || cutoff > now) return events;
+  for (let shard = Math.floor(cutoff / DAY) * DAY; shard <= now; shard += DAY) {
+    const body = readDay(shard, env);
     if (!body) continue;
     for (const line of body.split('\n')) {
       if (!line) continue;
       try {
         const event = JSON.parse(line);
-        if (event && typeof event === 'object' && typeof event.event === 'string' && Number.isFinite(Date.parse(event.t))) events.push(event);
+        const at = Date.parse(event?.t);
+        if (typeof event?.event === 'string' && at >= cutoff && at <= now) events.push(event);
       } catch { /* a torn or foreign line is skipped */ }
     }
   }
@@ -29,9 +34,27 @@ function reports(harness) {
   return new Set(Object.values(REGISTRY.harnesses[harness]?.events || {}));
 }
 
+// A post-tool timestamp measures completion, not send time. A known-successful dispatch can finish just after
+// an observed child turn, for example after `herdr agent prompt --wait`. Never disambiguate competing callers.
+function dispatchParent(session, links) {
+  const callers = new Set();
+  let witnessed = false;
+  for (const link of links) {
+    if (link.act !== 'dispatch' || link.at < session.start - DISPATCH_EARLY_MS) continue;
+    const inWindow = link.at <= session.end;
+    const afterTurn = session.lastTurnEnd !== undefined && link.at <= session.lastTurnEnd + DISPATCH_POST_TURN_MS;
+    if (!inWindow && !afterTurn) continue;
+    callers.add(link.by);
+    if (callers.size > 1) return undefined;
+    witnessed ||= inWindow || link.ok === true;
+  }
+  return witnessed ? callers.values().next().value : undefined;
+}
+
 function summarize(events) {
   const sessions = new Map();
-  const spawns = [];
+  const sessionsByPane = new Map();
+  const linksByPane = new Map();
   for (const event of events) {
     if (!event.session) continue;
     const at = Date.parse(event.t);
@@ -57,6 +80,11 @@ function summarize(events) {
       sessions.set(event.session, s);
     }
     s.end = Math.max(s.end, at);
+    if (event.pane) {
+      if (!sessionsByPane.has(event.pane)) sessionsByPane.set(event.pane, new Set());
+      sessionsByPane.get(event.pane).add(event.session);
+      if (s.pane && s.pane !== event.pane) s.changedPane = true;
+    }
     for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
     if (sessionLocation(event)) {
       for (const key of ['project', 'root', 'branch', 'ticket', 'ticketFrom', 'sessionCwd']) if (event[key]) s[key] = event[key];
@@ -73,7 +101,9 @@ function summarize(events) {
       }
       s.awaitingPrompt = false;
     }
-    if (event.event === 'turn.end' && !event.agentId && s.turns !== undefined) { s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; }
+    if (event.event === 'turn.end' && !event.agentId && s.turns !== undefined) {
+      s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; s.lastTurnEnd = at;
+    }
     if (event.event === 'turn.fail' && s.failedTurns !== undefined) { s.failedTurns += 1; s.idleSince = at; s.awaitingPrompt = true; }
     if (event.event === 'permission' && s.permissions !== undefined) { s.permissions += 1; if (s.blockedSince === null) s.blockedSince = at; }
     if (event.event === 'compact' && s.compactions !== undefined) s.compactions += 1;
@@ -92,23 +122,26 @@ function summarize(events) {
           if (typeof event.ok !== 'boolean') delete s.testFails;
           else if (event.ok === false && s.testFails !== undefined) s.testFails += 1;
         }
-        if ((act === 'spawn' || act === 'dispatch') && event.ok !== false) for (const target of event.targets || []) spawns.push({ at, act, target, by: event.session });
+        if ((act === 'spawn' || act === 'dispatch') && event.ok !== false) for (const target of event.targets || []) {
+          if (!linksByPane.has(target)) linksByPane.set(target, []);
+          linksByPane.get(target).push({ at, act, by: event.session, ok: event.ok });
+        }
       }
       if (event.skill && !s.skills.includes(event.skill) && s.skills.length < 64) s.skills.push(event.skill);
     }
   }
   const list = [...sessions.values()];
-  // A session's parent is the session that started an agent in its pane shortly before it began, else the first
-  // other session to send that pane a prompt while it ran.
   for (const s of list) {
-    if (!s.pane) continue;
-    const mine = spawns.filter(x => x.target === s.pane && x.by !== s.session);
+    const mine = (linksByPane.get(s.pane) || []).filter(x => x.by !== s.session);
     const started = mine.filter(x => x.act === 'spawn' && x.at <= s.start + 60_000 && x.at >= s.start - SPAWN_WINDOW_MS).pop();
-    const sent = mine.find(x => x.act === 'dispatch' && x.at >= s.start - 60_000 && x.at <= s.end);
-    const parent = started || sent;
-    if (parent) { s.parent = parent.by; s.parentFrom = parent.act; }
+    if (started) { s.parent = started.by; s.parentFrom = 'spawn'; }
+    else if (!s.changedPane && sessionsByPane.get(s.pane)?.size === 1) {
+      // Without a send timestamp, no dispatch can distinguish successive occupants of an observed pane.
+      const sender = dispatchParent(s, mine);
+      if (sender) { s.parent = sender; s.parentFrom = 'dispatch'; }
+    }
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'lastTurnEnd', 'changedPane']) delete s[key];
   }
-  for (const s of list) { delete s.idleSince; delete s.blockedSince; delete s.awaitingPrompt; }
   return list.sort((a, b) => b.end - a.end);
 }
 
