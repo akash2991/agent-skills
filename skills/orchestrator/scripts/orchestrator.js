@@ -327,6 +327,7 @@ function describe(c) {
   const lines = [
     head,
     `  title: ${oneLine(r.title)}`,
+    `  worker: ${r.fixed_name} (W${r.worker_id})${r.parent_id ? ` · follows S${r.parent_id}` : ''}${r.delegated_by ? ` · delegated by S${r.delegated_by}` : ''}`,
     `  started ${ago(r.started_at)} · active ${ago(r.last_active_at)} · ${c.promptCount} prompts · compacted ${r.compactions}×` +
       `${r.last_compacted_at ? ` (last ${ago(r.last_compacted_at)})` : ''}${c.score === null ? '' : ` · match ${c.score}`}`,
     `  intent: ${oneLine(r.intent)}`,
@@ -398,6 +399,7 @@ function brief(row, request, { context } = {}) {
   const lines = [
     `[orchestrator S${row.id}] ${request}`,
     '',
+    `Worker: ${row.fixed_name} (W${row.worker_id}); assignment: ${row.title}${row.delegated_by ? `; delegated by S${row.delegated_by}` : ''}.`,
     'Handoff: `node "$ORCHESTRATOR_CLI" report --summary "<outcome; what remains or blocks>"`. ' +
       'Use `--finish-on-merge <PR URL>` if that merge finishes the assignment, or `--resolved` for confirmed completion.',
   ];
@@ -424,6 +426,7 @@ function priorContext(db, row, heading, { related = false } = {}) {
   return [
     `${heading} S${row.id} ("${row.title}")${row.ticket ? `, ticket ${row.ticket}` : ''}:`,
     `- intent: ${oneLine(row.intent, 400)}`,
+    ...(related ? [`- previous assignment status: ${row.status}${row.completion_pr ? `; final deliverable: ${row.completion_pr}` : ''}`] : []),
     row.summary ? `- where it stood: ${oneLine(row.summary, 800)}` : '- no summary was recorded',
     ...(related && row.worktree ? [`- worktree: ${row.worktree} (the earlier session's; create your own unless the user said to continue it)`] : []),
     ...prompts.map(p => `- asked ${ago(p.at)}: ${oneLine(p.text, 300)}`),
@@ -672,7 +675,9 @@ function clearForLaunch(db, row) {
 
 const transcriptExists = row => !!row.transcript_path && fs.existsSync(row.transcript_path);
 
+let dispatch = null; // scoped to one detached CLI invocation, never inherited by workers
 function print(value, opts) {
+  if (dispatch) { dispatch.result = value; return; }
   if (opts.json) process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
   else if (typeof value === 'string') process.stdout.write(`${value}\n`);
   else process.stdout.write(`${Object.entries(value).map(([k, v]) => `${k}: ${v}`).join('\n')}\n`);
@@ -690,6 +695,7 @@ function launchResult(id, action, launched, extra = {}) {
 // or why it failed. A failure that may have left a worker is `uncertain`.
 function decided(db, decision, run) {
   const id = store.addDecision(db, decision);
+  if (dispatch) db.prepare('UPDATE handoffs SET decision_id=?,session_id=?,updated_at=? WHERE id=?').run(id, decision.sessionId, store.now(), dispatch.id);
   // The outcome is bookkeeping: failing to write it never replaces the
   // route's result or its error, only adds a warning.
   const note = outcome => {
@@ -837,7 +843,81 @@ function requireOpen(row, verb) {
   if (row.status !== 'open') throw new CliError(`S${row.id} is ${row.status}; start a new session with --from S${row.id} instead of ${verb} it`);
 }
 
+const handoffVerbs = new Set(['new', 'resume', 'relaunch', 'send', 'deliver', 'status']);
+function handoffCaller(db, verb, opts) {
+  if (!process.env.ORCHESTRATOR_SESSION) { requireOwner(db); return null; }
+  if (verb !== 'new' || opts.from) throw new CliError('a worker may delegate a new child, not route other sessions');
+  const r = getRow(db, sessionArg({ _: [] }, { fromEnv: true }));
+  const p = r.pane_id === process.env.HERDR_PANE_ID && paneInfo(r.pane_id);
+  const native = p?.agent_session;
+  if (r.status !== 'open' || !r.agent_name || !r.launch_token || r.launch_token !== process.env.ORCHESTRATOR_LAUNCH ||
+      !p || p.tab_id !== r.tab_id || p.agent !== r.harness || !r.native_session_id || !(native?.value === r.native_session_id ||
+      native?.kind === 'path' && native.value === r.transcript_path && path.basename(native.value).endsWith(`_${r.native_session_id}.jsonl`))) throw new CliError('not a current open worker placement');
+  return r.id;
+}
+
 const commands = {
+  manager([verb, ...args]) {
+    if (handoffVerbs.has(verb) && (verb !== 'status' || args.includes('--ask'))) return commands.handoff([verb,...args]);
+    if (!['start','status','find','history','recover-handoff','release','stop','settle','resolve','reopen','reconcile'].includes(verb)) throw usageError('unknown manager operation');
+    return commands[verb](args);
+  },
+  history(argv) {
+    const opts = parseArgs(argv, ['json']);
+    return withDb(opts, db => print({ assignments: db.prepare('SELECT * FROM worker_history ORDER BY session_id').all(),
+      placements: db.prepare('SELECT * FROM placement_history ORDER BY id').all(),
+      handoffs: db.prepare('SELECT * FROM handoff_history ORDER BY id').all() }, { json: true }));
+  },
+  handoff([verb, ...raw]) {
+    if (!handoffVerbs.has(verb) || raw.includes('--db')) throw usageError('handoff needs new, resume, relaunch, send, deliver or status in the current project');
+    const args = raw.map(v => v === '-' ? fs.readFileSync(0, 'utf8').trim() : v);
+    const opts = parseArgs(args, ['json', 'ask']);
+    if (opts.db !== undefined) throw usageError('handoff cannot override the project record');
+    return withDb({}, (db, file) => {
+      const parent = handoffCaller(db, verb, opts);
+      const target = verb === 'new' ? null : getRow(db, sessionArg(opts)).id;
+      const at = store.now();
+      const id = Number(db.prepare(`INSERT INTO handoffs(action,state,delegated_by,session_id,caller_pane,created_at,updated_at,args)
+        VALUES (?,'queued',?,?,?,?,?,?)`).run(verb,parent,target,process.env.HERDR_PANE_ID,at,at,JSON.stringify(args)).lastInsertRowid);
+      const child = spawn(process.execPath, [__filename, 'run-handoff', String(id)], { detached: true, stdio: 'ignore', env: { ...process.env, ORCHESTRATOR_DB: file } });
+      child.unref(); child.on('error', () => { const d = store.open(file); try { d.prepare("UPDATE handoffs SET state='failed',args=NULL,updated_at=? WHERE id=? AND state='queued'").run(store.now(),id); } finally { d.close(); } });
+      print({ handoff: id, state: 'queued', delegated_by: parent, session_id: target }, opts);
+    });
+  },
+  'recover-handoff'(argv) {
+    const opts = parseArgs(argv,['json']);
+    const reason = required(opts,'reason');
+    return withDb(opts, db => {
+      requireOwner(db);
+      const id = Number(opts._[0]);
+      const job = db.prepare('SELECT state,runner_pid FROM handoffs WHERE id=?').get(id);
+      if (!job || !['queued','running'].includes(job.state)) throw new CliError('no unfinished handoff with that id');
+      if (job.state === 'running') {
+        try { process.kill(job.runner_pid,0); throw new CliError('runner is still present; not changing its receipt'); }
+        catch (err) { if (err.code !== 'ESRCH') throw err; }
+      }
+      if (!db.prepare("UPDATE handoffs SET state='interrupted',outcome=?,args=NULL,updated_at=? WHERE id=? AND state=?").run(reason,store.now(),id,job.state).changes) throw new CliError('handoff changed during recovery');
+      print({handoff:id,state:'interrupted',note:'No work retried; inspect the assignment and decision before a new route.'},opts);
+    });
+  },
+  'run-handoff'([id]) {
+    return withDb({}, db => {
+      const job = db.prepare('SELECT * FROM handoffs WHERE id=?').get(id);
+      if (!job || job.state !== 'queued' || job.caller_pane !== process.env.HERDR_PANE_ID) return;
+      if (!db.prepare("UPDATE handoffs SET state='running',runner_pid=?,args=NULL,updated_at=? WHERE id=? AND state='queued'").run(process.pid,store.now(),id).changes) return;
+      try {
+        const args = JSON.parse(job.args);
+        const caller = handoffCaller(db, job.action, parseArgs(args,['json','ask']));
+        if (caller !== job.delegated_by) throw new CliError('handoff caller changed');
+        dispatch = { id: job.id, parent: caller };
+        commands[job.action](args);
+        const state = dispatch.result?.action === 'waiting' ? 'waiting' : 'delivered';
+        db.prepare('UPDATE handoffs SET state=?,updated_at=? WHERE id=?').run(state,store.now(),id);
+      } catch (err) {
+        db.prepare("UPDATE handoffs SET state='failed',outcome=?,updated_at=? WHERE id=?").run(err.message,store.now(),id);
+      } finally { dispatch = null; }
+    });
+  },
   'cleanup-settled'([id, token, pane]) {
     if (!token || !pane || !process.env.ORCHESTRATOR_DB) return;
     herdr(['agent', 'wait', pane, '--until', 'idle', '--until', 'done', '--timeout', '120000']);
@@ -894,7 +974,8 @@ const commands = {
     const harness = (opts.harness || DEFAULT_HARNESS).toLowerCase();
     const defaults = DEFAULTS[harness] || { model: null, effort: null };
     return withDb(opts, (db, file) => {
-      requireOwner(db);
+      if (dispatch?.parent) handoffCaller(db, 'new', opts); else requireOwner(db);
+      if (opts['worker-name'] && (opts.from || !/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}$/u.test(opts['worker-name']) || /^Worker \d+$/i.test(opts['worker-name']))) throw usageError('--worker-name is a new worker’s unique fixed name, not an assignment or successor rename');
       const parent = opts.from ? getRow(db, sessionArg({ _: [opts.from] })) : null;
       const assigned = opts.worktree ? workingTree(path.resolve(opts.worktree)) : null;
       if (opts.worktree && (!assigned || assigned.main || assigned.top === store.getProjectRoot(db) || opts.cwd)) {
@@ -910,7 +991,7 @@ const commands = {
         ticket: opts.ticket || (parent && parent.ticket) || null,
         native_session_id: TRACKED.has(harness) ? crypto.randomUUID() : null,
         cwd: assigned?.top || path.resolve(opts.cwd || projectRoot()), worktree: assigned?.top,
-        parent_id: parent ? parent.id : null,
+        parent_id: parent ? parent.id : null, delegated_by: dispatch?.parent, fixed_name: opts['worker-name'],
       });
       const row = store.getSession(db, id);
       const context = parent ? priorContext(db, parent, 'Related earlier session', { related: true }) : null;
@@ -1335,6 +1416,9 @@ const commands = {
 const HELP = `Usage: orchestrator.js <command> [options]
 
 Orchestrator (needs ownership; run inside Herdr):
+  manager <command> [args]   manager interface: slow routes return a handoff receipt without waiting
+  handoff <route> [args]     acknowledge now; run new/resume/relaunch/send/deliver/status separately
+  history --json             worker assignments, succession, delegation and handoff states
   start                      own this project's orchestration, reconcile, list open sessions
   release                    give ownership up
   new --title T --request R --reason W [--intent I] [--persona P] [--ticket T]

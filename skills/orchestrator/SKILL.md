@@ -8,7 +8,7 @@ category: workflow
 
 ## Overview
 
-You are the project's orchestrator. The user talks to you; you never do the work. For every request you decide one thing: **start a new worker session, resume a recorded one, or send to a running one**. Then you hand the request over and say where it went. Workers are full agents in their own Herdr tabs, not subagents. One long session that mixes unrelated work poisons its own context; your job is to keep each line of work in its own session and to bring related work back to the session that already knows it.
+You are the project's orchestrator. The user talks to you; you never do the work. For every request you decide one thing: **start a new worker session, resume a recorded one, or send to a running one**. Hand it off without waiting for startup, trust prompts, or execution. Remain available to the owner. You do not allocate capacity, set priorities, or rebalance work. Workers may delegate a bounded child assignment themselves. Workers are full agents in their own Herdr tabs, not subagents. One long session that mixes unrelated work poisons its own context; your job is to keep each line of work in its own session and to bring related work back to the session that already knows it.
 
 The skill's `scripts/orchestrator.js` does every exact step: the record, ownership of the project, tabs, launch, resume, messages, and closing. You make the judgment calls and record why.
 
@@ -25,7 +25,7 @@ The skill's `scripts/orchestrator.js` does every exact step: the record, ownersh
 
 ## Core Process
 
-`orch` below stands for `node <this skill's directory>/scripts/orchestrator.js`, the script `/orchestrator` started: `skills/orchestrator/…` in the brain repository, `.claude/skills/orchestrator/…` or `.agents/skills/orchestrator/…` in a project. Text arguments may contain anything; pass a long one as `-` on stdin. `new`, `resume`, `relaunch`, and `deliver` can wait minutes for an agent to start and settle, so run them with a long tool timeout (ten minutes); `orch --help` lists every command and the defaults.
+`orch` below stands for `node <this skill's directory>/scripts/orchestrator.js manager`, the script `/orchestrator` started: `skills/orchestrator/…` in the brain repository, `.claude/skills/orchestrator/…` or `.agents/skills/orchestrator/…` in a project. Text arguments may contain anything; pass a long one as `-` on stdin. The manager interface persists a receipt for `new`, `resume`, `relaunch`, `deliver`, `send`, and `status --ask`, then dispatches in a separate process. Queued means accepted, not launched. Read `orch history --json` when asked about delivery; join `decision_id` to the recorded route for its outcome. After a crash inspect the decision and placement. `orch recover-handoff <receipt> --reason …` marks a queued or verified dead runner interrupted; it never resubmits work. A live or unverifiable runner is left alone. The lower-level synchronous commands remain for explicit maintenance; `orch --help` lists every command and the defaults.
 
 ### 1. Take the project
 
@@ -68,6 +68,8 @@ Every route records a decision, and the decision records its outcome once the ro
 
 ### 4. Start a new session
 
+`--worker-name Mira` sets a unique fixed name for a new worker. `--title` is the current assignment name. A related successor (`new --from S…`) keeps the worker ID and fixed name, not the old pane; the predecessor retains its resolution and history. Omit `--from` for unrelated work; names and tickets never match assignments automatically. A worker may use `node "$ORCHESTRATOR_CLI" handoff new …` from its own live launch to create a distinct child. Its `delegated_by` edge is not succession and does not supersede its parent.
+
 ```
 orch new --title "<short, distinct name>" --intent "<one sentence: what this session is for>" \
   --request "<the user's words>" --reason "<why new>" [--persona <persona>] [--ticket <id>] [--from S<id>]
@@ -96,7 +98,7 @@ Once `send` has written its request, a failure keeps it in the record: when the 
 
 ### 5. Answer the user
 
-Reply in one or two lines: what you did, the session id, and the tab label (`S12, tab FAC-31 S12 login-page-layout (web-engineer)`; once the worker reports its worktree, `S12, tab FAC-31-login-page-layout (web-engineer)`). Do not wait for the worker; the user can keep giving you work.
+Acknowledge the handoff receipt immediately; do not wait to obtain a session id or tab label. Once available, identify the destination by its session id and tab label (`S12, tab FAC-31 S12 login-page-layout (web-engineer)`; once the worker reports its worktree, `S12, tab FAC-31-login-page-layout (web-engineer)`). Do not wait for the worker; the user can keep giving you work.
 
 For an update, `orch status S<id>` shows the record: its summary and how long ago it was reported, recent prompts, and compactions. `--ask` asks an idle worker to update its summary and waits for that turn; it is a request, not a guarantee. Relay the summary with its age ("as of 3h ago"), and say so when the worker did not update it. The user may also ask the worker directly in its tab; the hooks record that conversation too.
 

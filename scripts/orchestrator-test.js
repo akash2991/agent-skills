@@ -1380,6 +1380,45 @@ test('settlement waiter repeats safely, including when the pane has already clos
   } finally { t.cleanup(); }
 });
 
+test('manager gets a receipt before launch settles; delegation and succession are separate histories', async () => {
+  const t = setup();
+  const history = () => json(t.run(['history']));
+  const gate = path.join(t.dir,'release');
+  try {
+    ok(t.run(['start']));
+    // The fake launcher cannot complete until the manager takes a second action.
+    t.patchHerdr(s => { s.onStart = `node -e 'const fs=require("fs"),end=Date.now()+7000;while(!fs.existsSync(${JSON.stringify(gate)}) && Date.now()<end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25)'`; });
+    const args = ['new','--harness','pi','--title','Inspect UI','--request','inspect','--reason','asked'];
+    const receipt = json(t.run(['manager',...args,'--worker-name','Mira','--json']));
+    assert.equal(receipt.state,'queued');
+    const waitFor = async predicate => { for (let i=0;i<100;i++) { const h=history(); if (predicate(h)) return h; await new Promise(r=>setTimeout(r,20)); } throw new Error('fake dispatcher failed to settle'); };
+    await waitFor(h=>h.handoffs[0].state==='running');
+    assert.match(t.run(['manager','recover-handoff','1','--reason','check']).stderr,/runner is still present/);
+    fs.writeFileSync(gate,'release');
+    await waitFor(h=>h.handoffs[0].state==='delivered');
+    const r=t.row(1), actor={ ORCHESTRATOR_SESSION:'1', ORCHESTRATOR_LAUNCH:r.launch_token, HERDR_PANE_ID:r.pane_id };
+    assert.equal(r.fixed_name,'Mira');
+    assert.notEqual(t.run(['handoff',...args,'--from','S1'],actor).status,0);
+    assert.notEqual(t.run(['handoff',...args],{...actor, ORCHESTRATOR_LAUNCH:'stale'}).status,0);
+    json(t.run(['handoff',...args,'--json'],actor));
+    const childHistory=await waitFor(h=>h.handoffs[1]?.state==='delivered');
+    assert.equal(childHistory.handoffs[1].delegated_by,1); assert.equal(childHistory.handoffs[1].session_id,2);
+    assert.equal(t.row(2).delegated_by,1); assert.equal(t.row(2).parent_id,null); assert.notEqual(t.row(2).worker_id,r.worker_id);
+    ok(t.run(['report','--summary','Header inspected','--resolved'],actor)); ok(t.run(['stop','S1']));
+    ok(t.run([...args,'--from','S1','--title','Header follow-up']));
+    assert.equal(t.row(1).status,'resolved'); assert.equal(t.row(1).pane_id,null);
+    assert.equal(t.row(3).worker_id,r.worker_id); assert.equal(t.row(3).fixed_name,'Mira'); assert.equal(t.row(3).parent_id,1);
+    assert.match(t.herdrState().prompts.at(-1).text,/Header inspected/);
+    ok(t.run(args)); assert.notEqual(t.row(4).worker_id,r.worker_id); assert.doesNotMatch(t.herdrState().prompts.at(-1).text,/Header inspected/);
+    assert.ok(history().placements.find(p=>p.session_id===1 && p.pane_id===r.pane_id && p.released_at));
+    assert.ok(history().handoffs.every(h=>!('args' in h) && !('outcome' in h)));
+    const deadPid=spawnSync(process.execPath,['-e','']).pid;
+    const d=t.open(); d.prepare("UPDATE handoffs SET state='running',runner_pid=? WHERE id=1").run(deadPid); d.close();
+    ok(t.run(['manager','recover-handoff','1','--reason','runner exited; inspected decision']));
+    assert.equal(history().handoffs[0].state,'interrupted'); assert.equal(history().assignments.length,4);
+  } finally { t.cleanup(); }
+});
+
 test('a resolved session is never resumed; new --from seeds a fresh one from it', () => {
   const t = setup();
   try {

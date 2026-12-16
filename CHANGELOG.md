@@ -2,6 +2,11 @@
 
 Every version of the brain a project can install, newest first. The version is `version` in `package.json` and follows semver: major when a project must act, minor when something is added, patch for fixes and rewording. The rules are in the brain repository's `AGENTS.md`, under "Versioning and changelog".
 
+## 1.3.0 - 2026-12-16
+
+### Added
+- PR-60 — The orchestrator manager returns handoff receipts without waiting for launch. Fixed worker identity, delegation, succession and placement history remain queryable after tabs close.
+
 ## 1.2.0 - 2026-12-14
 
 ### Added
