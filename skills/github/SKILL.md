@@ -38,7 +38,15 @@ The server entry is in this skill's `mcp.json`; copy it into your tool's MCP con
 | Merge: merge commit with the ticket id, delete the branch | Do not call `merge_pull_request` directly: it skips the gate | `git-workflow-and-versioning`'s `scripts/merge-pr.js <pr>`, which refuses a draft, checks the blast radius, CI, outstanding change requests, and (for a high PR, or with `--require-review`) the approval on the inspected head, prints the review that passed the gate, merges with a merge commit, and removes the branch |
 | Tag and release a surface, `<surface>-vX.Y.Z` | `create_release` | `git tag -a <surface>-vX.Y.Z -m "<Surface> X.Y.Z" && git push origin <surface>-vX.Y.Z && gh release create <surface>-vX.Y.Z --notes-file <changelog entry>` |
 
-With the checkout's guard `bin` first on `PATH`, the explicit, noninteractive CLI form above starts W12 after success for the current pushed same-repository head. Implicit repo/head, fork heads, unsupported flags or bypassing the shim are not automatic triggers. After creating a same-repository code PR through another path (including MCP, the web UI, or an unwrapped `gh`), hand off to the documentation sync from a trusted local checkout of **that PR's head branch** with its pushed tip available on `origin`: run `node .agents/skills/documentation/scripts/artifact-sync.js hook` (`node skills/documentation/scripts/artifact-sync.js hook` in BrainFab). This schedules work and returns; it does not wait for the model. If no such checkout or script is available, report that the handoff did not run. Creating a PR on GitHub alone cannot start a local agent.
+With the checkout's guard `bin` first on `PATH`, the explicit, noninteractive CLI form above starts W12 after success for the current pushed same-repository head. Implicit repo/head, fork heads, unsupported flags or bypassing the shim are not automatic triggers.
+
+After creating a code PR through MCP, the web UI, or an unwrapped `gh`, take `base_repo`, `head_repo`, `head_ref` and `head_sha` from **that PR at creation** (GitHub fields `base.repo.full_name`, `head.repo.full_name`, `head.ref`, `head.sha`). Use `owner/name` for both repositories, the exact head branch name and the full pushed commit SHA; do not infer them from the current checkout. From the root of a trusted local checkout of that same-repository PR, run:
+
+```sh
+node .agents/skills/documentation/scripts/artifact-sync.js handoff "$base_repo" "$head_repo" "$head_ref" "$head_sha"
+```
+
+In BrainFab use `skills/documentation/scripts/artifact-sync.js` instead. The command refuses forks, mismatched `origin` fetch/push repositories, or a checkout whose branch, `HEAD`, or `origin` tracking tip does not match. It returns once a local helper starts, without waiting for a busy lock or the model; the printed log records the outcome. Duplicate handoffs do not schedule a second run for the same head. If the identity, trusted checkout, or script is unavailable, or the handoff is refused, report that it did not run. Do not substitute the agent-finish `hook`. Creating a PR on GitHub alone cannot start a local agent.
 
 ## Interaction with other skills
 

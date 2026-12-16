@@ -189,7 +189,8 @@ test('an unpushed branch, a running sync, or a stale lock start nothing; a stale
 const SYNC_CLI = require.resolve('../skills/documentation/scripts/artifact-sync');
 
 // The real guard must see a GitHub origin, while every upload/receive uses the fixture's bare repository.
-function guardedHandoff(r) {
+const MANUAL_CLI = '.agents/skills/documentation/scripts/artifact-sync.js';
+function guardedHandoff(r, manual = false) {
   const bin = path.join(r.top, 'bin');
   fs.mkdirSync(bin);
   const put = (name, script) => {
@@ -214,11 +215,12 @@ fs.writeFileSync('docs/map.md', 'updated by fake agent\\n');
   put('gh', `console.log(process.argv[3] === 'list' ? '[]' : 'https://github.com/Owner/Repo/pull/1');\n`);
   const guard = path.join(r.root, '.agent-brain/guard');
   fs.cpSync(path.resolve(__dirname, '../runtime/guard'), guard, { recursive: true });
-  const installed = path.join(r.root, '.agents/skills/documentation/scripts/artifact-sync.js');
-  const trace = path.join(r.top, 'handoffs');
+  const installed = path.join(r.root, MANUAL_CLI);
+  const trace = manual ? stateFile(r.root, 'log') : path.join(r.top, 'handoffs');
   fs.mkdirSync(path.dirname(installed), { recursive: true });
   // Test-only observation of the detached invocation: record contention and completion without replacing the CLI.
-  fs.writeFileSync(installed, `
+  if (manual) fs.copyFileSync(SYNC_CLI, installed); // Run the documented installed command, with its own detached child.
+  else fs.writeFileSync(installed, `
 const fs = require('node:fs');
 const log = fs.openSync(${JSON.stringify(trace)}, 'a');
 const result = require('node:child_process').spawnSync(process.execPath, [${JSON.stringify(SYNC_CLI)}, ...process.argv.slice(2)],
@@ -236,7 +238,8 @@ process.exitCode = result.status ?? 1;
     assert.equal(result.stdout.trim(), 'https://github.com/Owner/Repo/pull/1');
     assert.equal(result.stderr, '');
   };
-  return { exec, create, trace, calls };
+  const handoff = (...identity) => exec('node', [MANUAL_CLI, 'handoff', ...identity]);
+  return { exec, create, handoff, trace, calls };
 }
 
 function readIfExists(file) {
@@ -252,18 +255,25 @@ async function waitFor(description, condition) {
   assert.fail(`Timed out waiting for ${description}`);
 }
 
-test('duplicate scoped gh handoffs for B survive A’s reservation and process B once after A fails obsolete', async () => {
+for (const method of ['scoped gh', 'manual']) test(`duplicate ${method} handoffs for B survive A’s reservation and process B once after A fails obsolete`, async () => {
   const r = repo();
   const launches = [];
   assert.match(sync.hook(r.root, {}, fakeLaunch(launches)), /started/);
   const lock = stateFile(r.root, 'lock');
   const aReservation = fs.readFileSync(lock, 'utf8');
   const b = pushChange(r.root);
-  const { exec, create, trace, calls } = guardedHandoff(r);
-  create();
-  create();
+  const manual = method === 'manual';
+  const { exec, create, handoff, trace, calls } = guardedHandoff(r, manual);
+  for (let i = 0; i < 2; i++) {
+    if (!manual) create();
+    else {
+      const result = handoff('Owner/Repo', 'Owner/Repo', BRANCH, b);
+      assert.equal(result.status, 0, result.error?.message || result.stderr);
+      assert.ok(result.stdout.includes(`at ${b}`));
+    }
+  }
   await waitFor('both detached B handoffs to see contention', () => (readIfExists(trace).match(/waiting for the active sync/g) || []).length === 2);
-  assert.doesNotMatch(readIfExists(trace), /handoff exited/, 'gh already returned, but both helpers still wait');
+  assert.doesNotMatch(readIfExists(trace), /handoff exited|already synced or attempted|started the artifact sync/, 'both callers already returned, but both helpers still wait');
   assert.equal(fs.readFileSync(lock, 'utf8'), aReservation);
   assert.equal(readState(r.root).attempted, r.head, 'B is not attempted until it owns the lock');
   assert.equal(readIfExists(calls), '');
@@ -273,7 +283,7 @@ test('duplicate scoped gh handoffs for B survive A’s reservation and process B
   assert.match(old.stderr, new RegExp(`is at ${b.slice(0, 7)} on origin, not ${r.head.slice(0, 7)}`));
   // Nothing triggers B after this release: the detached B helpers already have all the information they need.
   await waitFor('both handoffs to exit and B to finish', () =>
-    (readIfExists(trace).match(/handoff exited: 0/g) || []).length === 2 &&
+    (readIfExists(trace).match(manual ? /artifact-sync: (?:started the artifact sync|\w+ already synced or attempted)/g : /handoff exited: 0/g) || []).length === 2 &&
     readState(r.root).synced === b && !fs.existsSync(lock));
   assert.deepEqual(readIfExists(calls).trim().split('\n'), [b]);
   assert.equal(readState(r.root).attempted, b);
@@ -282,25 +292,52 @@ test('duplicate scoped gh handoffs for B survive A’s reservation and process B
   assert.equal(git(['rev-parse', `refs/heads/${BRANCH}-artifacts`], r.origin), published);
 });
 
-test('only scoped helpers wait, and they exit on a newer head, a different checkout, or a stale reservation', async () => {
-  for (const why of ['tip', 'branch', 'stale']) {
+test('manual handoff refuses ambiguous or mismatched PR identity before detaching', () => {
+  const r = repo();
+  const { handoff, trace, calls } = guardedHandoff(r, true);
+  const name = 'Owner/Repo';
+  const refused = (msg, ...args) => {
+    const result = handoff(...args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, msg);
+    assert.ok(!fs.existsSync(trace));
+  };
+  refused(/needs/, name, name, BRANCH);
+  refused(/needs/, name, name, BRANCH, r.head.slice(0, 7));
+  refused(/fork PR/, name, 'Fork/Repo', BRANCH, r.head);
+  refused(/origin does not match/, 'Other/Repo', 'Other/Repo', BRANCH, r.head);
+  refused(/checkout moved/, name, name, 'other', r.head);
+  refused(/checkout moved/, name, name, BRANCH, r.base);
+  git(['commit', '--allow-empty', '-qm', 'unpushed'], r.root);
+  refused(/checkout moved/, name, name, BRANCH, r.head);
+  git(['reset', '--soft', r.head], r.root);
+  git(['remote', 'set-url', '--push', 'origin', 'https://not-github.com/Owner/Repo'], r.root);
+  refused(/origin does not match/, name, name, BRANCH, r.head);
+  assert.equal(readIfExists(calls), '');
+});
+
+test('only scoped helpers wait, and they exit on a newer head, a different checkout or repository, or a stale reservation', async () => {
+  for (const why of ['tip', 'branch', 'stale', 'repo']) {
     const r = repo();
     sync.hook(r.root, {}, fakeLaunch([]));
     const lock = stateFile(r.root, 'lock');
     const reservation = fs.readFileSync(lock, 'utf8');
-    pushChange(r.root);
-    const { exec, create, trace, calls } = guardedHandoff(r);
+    const b = pushChange(r.root);
+    const manual = why === 'repo';
+    const { exec, create, handoff, trace, calls } = guardedHandoff(r, manual);
     const stop = exec(process.execPath, [SYNC_CLI, 'hook', '--cwd', r.root, '--json']);
     assert.equal(stop.status, 0, stop.error?.message);
     assert.equal(stop.stdout, '{}\n');
     assert.match(stop.stderr, /already running/);
-    create();
+    if (manual) assert.equal(handoff('Owner/Repo', 'Owner/Repo', BRANCH, b).status, 0);
+    else create();
     await waitFor('the scoped helper to wait', () => readIfExists(trace).includes('waiting for the active sync'));
     if (why === 'tip') git(['update-ref', `refs/remotes/origin/${BRANCH}`, r.head], r.root);
     if (why === 'branch') git(['checkout', '-q', 'main'], r.root);
     if (why === 'stale') fs.utimesSync(lock, new Date(0), new Date(0));
-    await waitFor(`the scoped helper to exit (${why})`, () => readIfExists(trace).includes('handoff exited: 0'));
-    assert.match(readIfExists(trace), why === 'stale' ? /stale lock.*remove .*\.lock/ : /checkout moved/);
+    if (why === 'repo') git(['remote', 'set-url', '--push', 'origin', 'git@github.com:Other/Repo.git'], r.root);
+    await waitFor(`the scoped helper to exit (${why})`, () => readIfExists(trace).includes(manual ? 'origin does not match' : 'handoff exited: 0'));
+    if (!manual) assert.match(readIfExists(trace), why === 'stale' ? /stale lock.*remove .*\.lock/ : /checkout moved/);
     assert.equal(fs.readFileSync(lock, 'utf8'), reservation, 'the waiter never takes over the old reservation');
     assert.equal(readIfExists(calls), '');
   }

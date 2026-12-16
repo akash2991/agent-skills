@@ -565,13 +565,13 @@
       "summary": "W12 schedules updates to mapped artifacts in a separate PR. Readers check source coverage in their own checkout, independently of the job.",
       "steps": [
         [
-          "After local code PR creation or agent finish, compare pushed commits since the baseline with the artifact map in models.json",
+          "For PRs created outside the gh shim, run the local handoff with the PR’s base and head repositories, branch and pushed SHA. Verify the same-repository checkout before detaching the helper",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"
         ],
         [
-          "If an older sync holds the branch lock, retry the detached PR handoff only while its branch and pushed tip still match; agent-finish hooks never wait",
+          "On a PR handoff or agent finish, compare pushed commits since the baseline with models.json. If an older sync holds the branch lock, only a detached PR helper retries, while its pinned checkout still matches; agent-finish hooks never wait",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"

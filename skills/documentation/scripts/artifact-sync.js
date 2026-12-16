@@ -6,6 +6,8 @@
 //
 //   hook [--cwd <dir>]                    an agent finished: when committed code since the last sync touches an
 //                                         artifact's sources, start `run` in the background and return at once
+//   handoff <base-owner/repo> <head-owner/repo> <head-branch> <head-sha>
+//                                         after PR creation: validate the PR identity locally and detach a scoped hook
 //   run --root <dir> --branch <b> --base <sha> --head <sha>
 //                                         (background) update the artifacts in a fresh worktree at <head>, commit once,
 //                                         push that commit to <b>-artifacts, and open a PR into <b>
@@ -281,8 +283,21 @@ function attemptedTip(state, head) {
   }
 }
 
-// What `hook` would do now, and with what. Never writes anything; `hook` repeats it under the lock.
-function plan(cwd, env = process.env, expected = {}) {
+// For a manual PR handoff both fetch and *all* push destinations must identify one GitHub repo.
+// Anchor the whole URL: local paths, lookalike hosts and multiple remote URLs are ambiguous here.
+function scopeMismatch(root, branch, head, expected) {
+  if (expected.repo) {
+    const url = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9-]+\/[a-z0-9_.-]+?)(?:\.git)?\/?$/i;
+    for (const flags of [[], ['--push']]) {
+      const dest = tryGit(['remote', 'get-url', ...flags, '--all', 'origin'], root);
+      if (url.exec(dest || '')?.[1].toLowerCase() !== expected.repo.toLowerCase()) return 'origin does not match the PR repository';
+    }
+    if (tryGit(['rev-parse', '--verify', 'HEAD^{commit}'], root) !== expected.head) return 'the checkout moved since PR creation';
+  }
+  if ((expected.branch && expected.branch !== branch) || (expected.head && expected.head !== head)) return 'the checkout moved since PR creation';
+}
+
+function checkoutTarget(cwd, env, expected) {
   if (env[ENV_FLAG]) return { skip: 'this is the sync agent' };
   const root = tryGit(['rev-parse', '--show-toplevel'], cwd);
   if (!root) return { skip: 'not a git repository' };
@@ -292,8 +307,17 @@ function plan(cwd, env = process.env, expected = {}) {
   if (branch === main || branch === 'main' || branch.endsWith(SUFFIX)) return { skip: `branch ${branch} is not a code branch` };
   // Only published code is synced: the remote-tracking tip, never local commits that are not pushed yet.
   const head = pushedHead(root, branch);
-  if ((expected.branch && expected.branch !== branch) || (expected.head && expected.head !== head)) return { skip: 'the checkout moved since PR creation' };
+  const mismatch = scopeMismatch(root, branch, head, expected);
+  if (mismatch) return { skip: mismatch };
   if (!head) return { skip: `${branch} is not on origin yet` };
+  return { root, branch, head };
+}
+
+// What `hook` would do now, and with what. Never writes anything; `hook` repeats it under the lock.
+function plan(cwd, env = process.env, expected = {}) {
+  const target = checkoutTarget(cwd, env, expected);
+  if (target.skip) return target;
+  const { root, branch, head } = target;
   const config = configAt(root, head);
   if (!config || !config.artifacts.length) return { skip: `no artifacts in ${CONFIG} at ${head.slice(0, 7)}` };
   if (!config.sync) return { skip: `no artifact-sync model in ${CONFIG}` };
@@ -323,7 +347,7 @@ function tryHook(cwd, env, launch, expected) {
   let handedOff = false;
   try {
     // Plan again under the lock: a sync that just finished may have moved the state.
-    const p = plan(cwd, env);
+    const p = plan(cwd, env, expected);
     if (p.skip) return { message: p.skip };
     if (p.branch !== first.branch || p.head !== first.head) return { message: 'the checkout moved during hook planning' };
     if (!p.due.length) {
@@ -356,7 +380,7 @@ function hook(cwd, env = process.env, launch = spawn, expected = {}) {
   return tryHook(cwd, env, launch, expected).message;
 }
 
-// Only the scoped PR-create helper (already detached by the gh shim) waits. Native Stop hooks never wait. A retry
+// Only the scoped PR-create helper (detached by the shim or manual handoff) waits. Native Stop hooks never wait. A retry
 // belongs to the original branch and pushed head, not to whatever is current after release. Duplicate helpers all
 // go through the same lock and attempted-head check, so at most one can schedule that tip.
 async function scopedHook(cwd, env, expected) {
@@ -366,7 +390,8 @@ async function scopedHook(cwd, env, expected) {
     console.error(`artifact-sync: waiting for the active sync before trying ${head.slice(0, 7)}`);
     for (;;) {
       await new Promise(resolve => setTimeout(resolve, HANDOFF_POLL_MS));
-      if (tryGit(['branch', '--show-current'], root) !== branch || pushedHead(root, branch) !== head) return 'the checkout moved since PR creation';
+      const mismatch = scopeMismatch(root, tryGit(['branch', '--show-current'], root), pushedHead(root, branch), expected);
+      if (mismatch) return mismatch;
       const attempted = attemptedTip(readState(dir, branch), head);
       if (attempted) return attempted;
       const held = lockStatus(lock);
@@ -986,6 +1011,28 @@ function option(args, name) {
 
 async function main(argv) {
   const [cmd, ...args] = argv;
+  if (cmd === 'handoff') {
+    const [baseRepo, repo, branch, head] = args;
+    if (args.length !== 4 || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo) || !branch || !/^[0-9a-f]{40}$/.test(head)) {
+      console.error('handoff needs <base-owner/repo> <head-owner/repo> <head-branch> <full-head-sha> from the created PR');
+      return 2;
+    }
+    if (baseRepo.toLowerCase() !== repo.toLowerCase()) { console.error('cannot hand off a fork PR'); return 1; }
+    const target = checkoutTarget(process.cwd(), process.env, { repo, branch, head });
+    if (target.skip) { console.error(`handoff refused: ${target.skip}`); return 1; }
+    const dir = stateDir(target.root);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${safeName(branch)}.log`);
+    const log = fs.openSync(file, 'a');
+    try {
+      const child = spawn(process.execPath, [__filename, 'hook', '--cwd', target.root, '--expect-repo', repo, '--expect-branch', branch, '--expect-head', head],
+        { cwd: target.root, detached: true, stdio: ['ignore', log, log] });
+      await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+      child.unref();
+    } finally { fs.closeSync(log); }
+    console.log(`Handed off ${repo}:${branch} at ${head}; see ${file}`);
+    return 0;
+  }
   if (cmd === 'hook') {
     // A hook never fails the agent: whatever happens, exit 0. Claude and Antigravity pass cwd on stdin, Pi with --cwd.
     // Antigravity expects a JSON object on stdout (--json).
@@ -994,7 +1041,7 @@ async function main(argv) {
       let cwd = option(args, '--cwd');
       if (!cwd) { try { cwd = JSON.parse(await readStdin() || '{}').cwd; } catch { /* no payload */ } }
       cwd ||= process.cwd();
-      const expected = { branch: option(args, '--expect-branch'), head: option(args, '--expect-head') };
+      const expected = { repo: option(args, '--expect-repo'), branch: option(args, '--expect-branch'), head: option(args, '--expect-head') };
       const message = expected.branch && expected.head ? await scopedHook(cwd, process.env, expected) : hook(cwd, process.env, spawn, expected);
       console.error(`artifact-sync: ${message}`);
     } catch (err) { console.error(`artifact-sync: ${err.message}`); }
@@ -1042,7 +1089,7 @@ async function main(argv) {
     console.log(`PR #${pr} merged at ${merged}`);
     return 0;
   }
-  console.error('usage: artifact-sync.js hook [--cwd <dir>] | due [--cwd <dir>] | context --path <file> [--cwd <dir>] | scope --pr <number> | merge --pr <number> | run --root <dir> --branch <b> --base <sha> --head <sha>');
+  console.error('usage: artifact-sync.js hook [--cwd <dir>] | handoff <base-owner/repo> <head-owner/repo> <head-branch> <head-sha> | due [--cwd <dir>] | context --path <file> [--cwd <dir>] | scope --pr <number> | merge --pr <number> | run --root <dir> --branch <b> --base <sha> --head <sha>');
   return 2;
 }
 
