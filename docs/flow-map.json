@@ -850,8 +850,14 @@
       "id": "orchestrate",
       "name": "Orchestrate worker sessions",
       "area": "Brain upkeep",
-      "summary": "/orchestrator: one session per project routes each request to a new, resumed, or running worker in its own Herdr tab and never does the work.",
+      "summary": "/orchestrator: the manager acknowledges handoffs without waiting for workers. Explicit successors keep worker identity; delegation creates a separate child assignment.",
       "steps": [
+        [
+          "Persist the handoff and return a receipt before launching or prompting in a detached process",
+          "det",
+          "skills/orchestrator/scripts/orchestrator.js",
+          ""
+        ],
         [
           "Claim the project's one orchestrator in the record and reconcile it with live tabs",
           "det",
