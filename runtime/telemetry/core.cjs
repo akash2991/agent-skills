@@ -264,11 +264,10 @@ function derive(event, { env = process.env, run } = {}) {
   for (const [source, ticket] of sources) {
     if (ticket) { out.ticket = ticket; out.ticketFrom = source; break; }
   }
+  const tabPersona = /\(([a-z][a-z0-9-]{0,79})\)\s*$/.exec(label || '')?.[1];
+  if (label !== undefined && !tabPersona) out.tabPersonaMissing = true;
   if (personaFile(place.root, event.agentType)) { out.persona = event.agentType; out.personaFrom = 'agent-type'; }
-  else {
-    const named = /\(([a-z][a-z0-9-]{0,79})\)\s*$/.exec(label || '');
-    if (named) { out.persona = named[1]; out.personaFrom = 'tab'; }
-  }
+  else if (tabPersona) { out.persona = tabPersona; out.personaFrom = 'tab'; }
   return out;
 }
 

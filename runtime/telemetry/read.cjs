@@ -74,7 +74,7 @@ function unconfirmedSpawns(launchesByPane, occupancyByPane) {
       const candidates = spawnCandidates(link, occupants);
       for (const [window, session] of candidates) {
         // All windows constrain matching, but a reopen cannot earn or overwrite an origin candidate.
-        if (!window.origin || !window.fresh || session.harness !== link.launchHarness || session.changedPane) continue;
+        if (!window.origin || !window.fresh || session.harness !== link.launchHarness || session.changedPane || session.childLifecycle) continue;
         if (matches.has(session.session) || candidates.length !== 1) matches.set(session.session, null);
         else matches.set(session.session, link.by);
       }
@@ -105,7 +105,7 @@ function discardCycles(candidates) {
   }
 }
 
-function updateAttribution(session, event) {
+function updateAttribution(session, event, separateSubagentSessions) {
   const location = sessionLocation(event);
   // A physical cwd can prove a move out of Git; an event with neither a checkout nor a physical cwd
   // is sparse, not proof that the prior checkout disappeared. Legacy Codex events supply no location.
@@ -113,11 +113,16 @@ function updateAttribution(session, event) {
   const checkoutChanged = checkoutObserved && session.root !== event.root;
   const branchChanged = location && (checkoutObserved || event.branch) && session.branch !== event.branch;
   const tabChanged = event.tab && session.tab && event.tab !== session.tab;
-  const tabTicketless = event.tab && event.tab === session.tab && event.tabTicketless === true;
+  const sameTab = event.tab && event.tab === session.tab;
+  const tabTicketless = sameTab && event.tabTicketless === true;
   if ((session.ticketFrom === 'branch' && (checkoutChanged || branchChanged)) ||
     (session.ticketFrom === 'worktree' && checkoutChanged) || (session.ticketFrom === 'tab' && (tabChanged || tabTicketless))) {
     delete session.ticket;
     delete session.ticketFrom;
+  }
+  if (session.personaFrom === 'tab' && (tabChanged || (sameTab && event.tabPersonaMissing === true))) {
+    delete session.persona;
+    delete session.personaFrom;
   }
   if (!location) return;
   for (const key of ['project', 'root', 'branch', 'sessionCwd']) {
@@ -129,8 +134,12 @@ function updateAttribution(session, event) {
     if (event.ticketFrom) session.ticketFrom = event.ticketFrom;
     else delete session.ticketFrom;
   }
-  // A subagent shares its parent's session; only the session's own events name its persona.
-  if (event.persona && !event.agentId) { session.persona = event.persona; session.personaFrom = event.personaFrom; }
+  // Shared-session subagent events (Claude) must not replace the owning session's persona.
+  if (event.persona && (!event.agentId || separateSubagentSessions)) {
+    session.persona = event.persona;
+    if (event.personaFrom) session.personaFrom = event.personaFrom;
+    else delete session.personaFrom;
+  }
 }
 
 function summarize(events) {
@@ -140,29 +149,41 @@ function summarize(events) {
   for (const event of events) {
     if (!event.session) continue;
     const at = Date.parse(event.t);
+    const entry = REGISTRY.harnesses[event.harness];
+    const separateSubagentSessions = entry?.separateSubagentSessions === true;
+    const childTurnEnd = separateSubagentSessions && event.event === 'subagent.stop';
+    const childLifecycle = childTurnEnd || (separateSubagentSessions && event.event === 'subagent.start');
     let s = sessions.get(event.session);
     if (!s) {
       const known = reports(event.harness);
       s = { session: event.session, harness: event.harness, start: at, end: at,
         idleSince: null, blockedSince: null, awaitingPrompt: true, occupancy: [] };
-      if (known.has('session.end')) s.ended = false;
+      if (known.has('session.end') && !separateSubagentSessions) s.ended = false;
       if (known.has('prompt') || known.has('invoke')) s.prompts = 0;
-      if (known.has('turn.end')) s.turns = 0;
+      if (known.has('turn.end') || (separateSubagentSessions && known.has('subagent.stop'))) s.turns = 0;
       if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.promptGapMs = 0;
       if (known.has('tool') || known.has('tool.fail')) {
         Object.assign(s, { tools: 0, acts: {}, skills: [] });
-        const entry = REGISTRY.harnesses[event.harness];
         if (hasToolOutcomeSignal(entry)) Object.assign(s, { toolFails: 0, testFails: 0 });
         if (entry?.toolOutcome === 'isError') s.toolOutcomeFrom = 'final-reported-status';
       }
-      if (known.has('subagent.start')) s.subagents = 0;
+      if (known.has('subagent.start') && !separateSubagentSessions) s.subagents = 0;
       if (known.has('permission')) Object.assign(s, { permissions: 0, blockedMs: 0 });
       if (known.has('compact')) s.compactions = 0;
       if (known.has('turn.fail')) s.failedTurns = 0;
       sessions.set(event.session, s);
     }
     s.end = Math.max(s.end, at);
-    const ownTurnEnd = event.event === 'turn.end' && !event.agentId && s.turns !== undefined;
+    const ownTurnEnd = s.turns !== undefined && (childTurnEnd || (event.event === 'turn.end' && !event.agentId));
+    // Codex child hooks use the child's own session ID and never supply SessionEnd. A stream of
+    // only prompts or tools cannot establish root shutdown coverage either.
+    if (childLifecycle) {
+      s.childLifecycle = true;
+      delete s.ended;
+    } else if (separateSubagentSessions && entry.events.SessionEnd === 'session.end' && !s.childLifecycle && s.ended === undefined &&
+      (event.event === 'session.start' || ownTurnEnd || event.event === 'session.end')) {
+      s.ended = false;
+    }
     const window = observeOccupancy(s.occupancy, event, at);
     if (event.pane) {
       if (window) {
@@ -171,7 +192,7 @@ function summarize(events) {
       }
       if (s.pane && s.pane !== event.pane) s.changedPane = true;
     }
-    updateAttribution(s, event);
+    updateAttribution(s, event, separateSubagentSessions);
     for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
     const prompt = event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt);
@@ -219,7 +240,7 @@ function summarize(events) {
   for (const s of list) {
     const candidate = candidates.get(s.session);
     if (candidate) s.unconfirmedSpawnFrom = candidate;
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane']) delete s[key];
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }

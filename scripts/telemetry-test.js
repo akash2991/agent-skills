@@ -302,32 +302,75 @@ test('Antigravity uses only its explicit native error string for tool outcomes',
   assert.ok(install.coverage(harnesses.antigravity).reports.includes('native tool outcomes'));
 });
 
-test('Codex 0.172 lifecycle payloads reach the store, with one event for a compaction and bounded shutdown', () => {
+test('Codex 0.172 counts native root and child turn stops on their separate session IDs', () => {
   const cwd = projectFixture();
   const store = tmpDir('codex-lifecycle');
   install.applyTelemetry(install.planTelemetry(cwd, { sourceRoot: ROOT, only: 'codex' }));
-  const common = { cwd, session_id: 'codex-session', transcript_path: '/private/PARENT_CANARY' };
-  const turn = { ...common, turn_id: 'turn-1', model: 'codex-model' };
-  const subagent = { ...turn, agent_id: 'child-1', agent_type: 'worker', permission_mode: 'default' };
+  const root = { cwd, session_id: 'root-session', transcript_path: '/private/PARENT_CANARY', turn_id: 'root-turn-1', model: 'codex-model' };
+  const child = { ...root, session_id: 'child-1', agent_id: 'child-1', agent_type: 'worker', permission_mode: 'default', turn_id: 'child-turn-1' };
+  fs.mkdirSync(path.join(cwd, '.agents/agents'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.agents/agents/worker.md'), '# Worker\n');
+  const childStop = { ...child, hook_event_name: 'SubagentStop', stop_hook_active: false,
+    agent_transcript_path: '/private/AGENT_CANARY', last_assistant_message: 'PRIVATE_REPLY' };
   const native = [
-    { hook_event_name: 'SubagentStart', ...subagent },
-    { hook_event_name: 'SubagentStop', ...subagent, stop_hook_active: false, agent_transcript_path: '/private/AGENT_CANARY', last_assistant_message: 'PRIVATE_REPLY' },
-    { hook_event_name: 'PostCompact', ...turn, trigger: 'manual' },
-    { hook_event_name: 'SessionEnd', ...common, reason: 'other' },
+    { ...root, hook_event_name: 'SessionStart', source: 'startup' },
+    { ...child, hook_event_name: 'SubagentStart', transcript_path: '/private/AGENT_CANARY' },
+    childStop,
+    { ...childStop, turn_id: 'child-turn-2' },
+    { ...root, hook_event_name: 'Stop', stop_hook_active: false },
+    { ...root, hook_event_name: 'PostCompact', trigger: 'manual' },
+    { ...root, hook_event_name: 'SessionEnd' },
   ];
   for (const payload of native) {
     const result = launch(cwd, 'codex', payload, store);
     assert.deepEqual([result.status, result.stdout, result.stderr], [0, '{}', '']);
   }
   assert.equal(registered(cwd, 'codex', 'SessionEnd').timeout, 3);
-  assert.equal(core.normalize('codex', { ...turn, hook_event_name: 'PreCompact', trigger: 'manual' }), null);
+  assert.equal(core.normalize('codex', { ...root, hook_event_name: 'PreCompact', trigger: 'manual' }), null);
   const events = lines(store);
-  assert.deepEqual(events.map(event => event.event), ['subagent.start', 'subagent.stop', 'compact', 'session.end']);
-  assert.deepEqual(events.slice(0, 2).map(event => [event.agentId, event.agentType]), [['child-1', 'worker'], ['child-1', 'worker']]);
+  assert.deepEqual(events.map(event => event.event), ['session.start', 'subagent.start', 'subagent.stop', 'subagent.stop', 'turn.end', 'compact', 'session.end']);
+  assert.deepEqual(events.slice(1, 4).map(event => [event.session, event.agentId, event.agentType]),
+    Array.from({ length: 3 }, () => ['child-1', 'child-1', 'worker']));
   assert.doesNotMatch(JSON.stringify(events), /CANARY|PRIVATE_REPLY/);
-  const [s] = summarize(events);
-  assert.deepEqual([s.subagents, s.compactions, s.ended], [1, 1, true]);
-  for (const key of ['toolFails', 'testFails', 'failedTurns', 'waitMs']) assert.equal(Object.hasOwn(s, key), false, key);
+  const summaries = new Map(summarize(events).map(s => [s.session, s]));
+  const parent = summaries.get('root-session'), worker = summaries.get('child-1');
+  assert.deepEqual([parent.turns, parent.compactions, parent.ended], [1, 1, true]);
+  assert.equal(summarize(events.slice(0, -1)).find(s => s.session === 'root-session').ended, false);
+  assert.deepEqual([worker.turns, worker.persona, worker.personaFrom], [2, 'worker', 'agent-type']);
+  assert.equal(Object.hasOwn(worker, 'ended'), false);
+  for (const s of [parent, worker]) {
+    for (const key of ['subagents', 'parent', 'parentFrom', 'unconfirmedSpawnFrom', 'toolFails', 'testFails', 'failedTurns']) {
+      assert.equal(Object.hasOwn(s, key), false, `${s.session}.${key}`);
+    }
+  }
+  const [withoutStart] = summarize(events.filter(event => event.event === 'subagent.stop'));
+  assert.equal(withoutStart.turns, 2);
+  assert.equal(Object.hasOwn(withoutStart, 'ended'), false);
+  const [ambiguous] = summarize([{ t: events[0].t, ...core.normalize('codex', { ...root, hook_event_name: 'UserPromptSubmit' }) }]);
+  assert.equal(Object.hasOwn(ambiguous, 'ended'), false, 'a prompt alone does not establish root shutdown coverage');
+});
+
+test('Claude native subagent hooks retain shared-session accounting and the owning persona', () => {
+  const cwd = checkoutFixture('main');
+  fs.mkdirSync(path.join(cwd, '.agents/agents'), { recursive: true });
+  for (const role of ['tester', 'worker']) fs.writeFileSync(path.join(cwd, `.agents/agents/${role}.md`), `# ${role}\n`);
+  const own = { session_id: 'root-session', cwd, agent_type: 'tester' };
+  const child = { ...own, agent_id: 'child-1', agent_type: 'worker' };
+  const events = [
+    { ...own, hook_event_name: 'SessionStart', source: 'startup' },
+    { ...child, hook_event_name: 'SubagentStart' },
+    { ...child, hook_event_name: 'SubagentStop' },
+    { ...own, hook_event_name: 'Stop' },
+    { ...own, hook_event_name: 'SessionEnd' },
+  ].map((payload, index) => {
+    const event = core.normalize('claude', payload);
+    return { ...event, ...core.derive(event, { env: {} }), t: new Date((index + 1) * 1000).toISOString() };
+  });
+  assert.equal(events[1].persona, 'worker');
+  const summary = summarize(events);
+  assert.equal(summary.length, 1);
+  const [s] = summary;
+  assert.deepEqual([s.session, s.persona, s.personaFrom, s.subagents, s.turns, s.ended], ['root-session', 'tester', 'agent-type', 1, 1, true]);
 });
 
 test('nested model ids are considered after invalid model strings or objects', () => {
@@ -410,6 +453,61 @@ test('an observed ticketless rename clears a tab ticket but skipped and failed l
   emit('input', tabLabel(''));
   assert.equal(Object.hasOwn(read(), 'ticketFrom'), false, 'an empty title is also an observed ticketless label');
   assert.doesNotMatch(JSON.stringify(lines(store)), /PRIVATE_/);
+});
+
+test('tab personas and their provenance follow observed tab changes and successful label lookups', () => {
+  const cwd = checkoutFixture('main');
+  fs.mkdirSync(path.join(cwd, '.agents/agents'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.agents/agents/worker.md'), '# Worker\n');
+  const store = tmpDir('tab-persona');
+  const label = value => () => JSON.stringify({ result: { tab: { label: value } } });
+  let now = Date.parse('2026-12-16T10:00:00Z');
+  const record = (event, tab, run) => core.record('pi', { sessionId: 'persona-session', event, cwd }, {
+    env: { AGENT_BRAIN_TELEMETRY_DIR: store, HERDR_ENV: '1', HERDR_TAB_ID: tab }, now: now++, run,
+  });
+  let skippedLookups = 0;
+  const noLookup = () => { skippedLookups += 1; return label('PRIVATE_UNEXPECTED_LOOKUP')(); };
+  const initial = record('session_start', 'w1:t1', label('FAC-57 PRIVATE_INITIAL (tester)'));
+  const skipped = record('agent_end', 'w1:t1', noLookup);
+  const failed = record('input', 'w1:t1', () => { throw new Error('PRIVATE_LOOKUP_FAILURE'); });
+  const malformed = record('input', 'w1:t1', () => JSON.stringify({ result: { tab: {} } }));
+  for (const event of [skipped, failed, malformed]) assert.equal(Object.hasOwn(event, 'tabPersonaMissing'), false);
+  const [unchanged] = summarize(lines(store));
+  assert.deepEqual([unchanged.tab, unchanged.persona, unchanged.personaFrom], ['w1:t1', 'tester', 'tab']);
+
+  const renamed = record('input', 'w1:t1', label('FAC-58 PRIVATE_TICKET_ONLY'));
+  assert.deepEqual([renamed.tabPersonaMissing, renamed.ticket, renamed.tabTicketless], [true, 'FAC-58', undefined]);
+  const [cleared] = summarize(lines(store));
+  assert.equal(cleared.ticket, 'FAC-58');
+  assert.equal(Object.hasOwn(cleared, 'persona') || Object.hasOwn(cleared, 'personaFrom'), false);
+
+  const replacement = record('input', 'w1:t1', label('FAC-58 PRIVATE_REPLACEMENT (scout)'));
+  assert.equal(Object.hasOwn(replacement, 'tabPersonaMissing'), false);
+  const [updated] = summarize(lines(store));
+  assert.deepEqual([updated.persona, updated.personaFrom], ['scout', 'tab']);
+  const [replacedDirectly] = summarize([initial, replacement]);
+  assert.deepEqual([replacedDirectly.persona, replacedDirectly.personaFrom], ['scout', 'tab']);
+
+  for (const event of [record('input', 'w1:t2', label('PRIVATE_OTHER_TAB')), record('agent_end', 'w1:t3', noLookup)]) {
+    const [moved] = summarize([replacement, event]);
+    assert.equal(moved.tab, event.tab);
+    assert.equal(Object.hasOwn(moved, 'persona') || Object.hasOwn(moved, 'personaFrom'), false);
+  }
+  assert.equal(skippedLookups, 0, 'turn-end events do not query the tab');
+  assert.doesNotMatch(JSON.stringify(lines(store)), /PRIVATE_/);
+
+  const observeClaude = (hook_event_name, tab, title, extra) => {
+    const event = core.normalize('claude', { hook_event_name, session_id: 'agent-session', cwd, ...extra });
+    return { t: new Date(now++).toISOString(), ...event,
+      ...core.derive(event, { env: { HERDR_ENV: '1', HERDR_TAB_ID: tab }, run: label(title) }) };
+  };
+  const owningStart = observeClaude('SessionStart', 'w1:t1', 'PRIVATE_INDEPENDENT (tester)', { agent_type: 'worker' });
+  const owningPrompt = observeClaude('UserPromptSubmit', 'w1:t2', 'PRIVATE_BARE_TITLE');
+  assert.equal(owningPrompt.tabPersonaMissing, true);
+  assert.equal(owningPrompt.persona, undefined);
+  const [independent] = summarize([owningStart, owningPrompt]);
+  assert.deepEqual([independent.tab, independent.persona, independent.personaFrom], ['w1:t2', 'worker', 'agent-type']);
+  assert.doesNotMatch(JSON.stringify([owningStart, owningPrompt]), /PRIVATE_/);
 });
 
 test('a linked worktree reports its own root and the main checkout as its project', () => {
@@ -954,7 +1052,7 @@ test('summary distinguishes an observable zero from absent or incomplete coverag
   const coverage = {
     claude: ['subagents', 'permissions', 'blockedMs', 'toolFails', 'testFails', 'compactions', 'failedTurns', 'ended'],
     pi: ['toolFails', 'testFails', 'compactions', 'ended'],
-    codex: ['subagents', 'permissions', 'blockedMs', 'compactions', 'ended'],
+    codex: ['permissions', 'blockedMs', 'compactions', 'ended'],
     antigravity: ['toolFails', 'testFails'],
   };
   for (const [harness, s] of byHarness) {
@@ -1562,7 +1660,7 @@ test('agent-brain onboard registers, probes and reports a harness, and checks fo
   const target = projectFixture();
   const one = cli(brain, ['onboard', 'codex', '--target', target]);
   assert.equal(one.status, 0, one.stderr);
-  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe: one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; prompts; tool calls; permission prompts; subagents; turn end; compactions; session end\n {2}not recorded by this adapter: native tool outcomes; failed turns\n {2}note: Codex runs a project's hooks only after a person trusts them/);
+  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe: one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; prompts; tool calls; permission prompts; child session starts; root and child turn ends; compactions; root session shutdown\n {2}not recorded by this adapter: native tool outcomes; failed turns; child session shutdown; per-parent subagent totals\n {2}note: Codex runs a project's hooks only after a person trusts them/);
   assert.equal(fs.existsSync(path.join(target, '.claude/settings.json')), false, 'only the named harness is registered');
 
   const all = cli(brain, ['onboard', '--target', target]);

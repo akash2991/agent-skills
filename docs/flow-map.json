@@ -1299,7 +1299,7 @@
           ""
         ],
         [
-          "Capture the physical session directory and derive checkout, ticket, persona and pane; mark a ticketless tab lookup without storing its label",
+          "Capture the physical session directory and derive checkout, ticket, persona and pane; mark a successful tab lookup with no ticket or persona without storing its label",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Total activity across lifecycles and clear stale attribution; report launch matches only as unconfirmed and never infer ancestry from dispatch attempts",
+          "Count root and child turns on their owning sessions, clear stale tab attribution, and report only unconfirmed launch matches; dispatch attempts never imply ancestry",
           "det",
           "runtime/telemetry/read.cjs",
           ""

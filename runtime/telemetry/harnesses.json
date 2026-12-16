@@ -46,6 +46,7 @@
       "sessionEndTimeout": 3,
       "shell": { "tools": ["Bash"], "name": "tool_name", "input": "tool_input", "argument": "command" },
       "toolOutcome": "unknown",
+      "separateSubagentSessions": true,
       "sessionStart": { "field": "source", "fresh": ["startup"], "reopen": ["resume", "compact"] },
       "events": {
         "SessionStart": "session.start",
@@ -60,7 +61,8 @@
       },
       "notes": [
         "Codex runs a project's hooks only after a person trusts them in Codex; until then no event arrives.",
-        "Lifecycle mappings follow the Codex 0.172.0 hook schemas. The probe does not exercise live Codex hook discovery or trust."
+        "Codex 0.172.0 child turns use their own session ID. The hooks do not identify a parent for child totals or report child shutdown.",
+        "The probe does not exercise live Codex hook discovery or trust."
       ]
     },
     "antigravity": {

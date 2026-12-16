@@ -451,11 +451,20 @@ function coverage(entry) {
   if (kinds.has('invoke')) kinds.add('prompt');
   if (kinds.has('tool.fail')) kinds.add('tool');
   if (kinds.has('tool') && hasToolOutcomeSignal(entry)) kinds.add('toolOutcome');
-  return {
-    reports: Object.keys(CANONICAL).filter(kind => kinds.has(kind))
-      .map(kind => kind === 'toolOutcome' && entry.toolOutcome === 'isError' ? 'final reported tool status' : CANONICAL[kind]),
-    missing: Object.keys(CANONICAL).filter(kind => !kinds.has(kind)).map(kind => CANONICAL[kind]),
-  };
+  const labels = { ...CANONICAL };
+  if (entry.toolOutcome === 'isError') labels.toolOutcome = 'final reported tool status';
+  if (entry.separateSubagentSessions === true) {
+    labels['subagent.start'] = 'child session starts';
+    labels['session.end'] = 'root session shutdown';
+    if (kinds.has('subagent.stop')) {
+      labels['turn.end'] = kinds.has('turn.end') ? 'root and child turn ends' : 'child turn ends';
+      kinds.add('turn.end');
+    } else labels['turn.end'] = 'root turn ends';
+  }
+  const reports = Object.keys(labels).filter(kind => kinds.has(kind)).map(kind => labels[kind]);
+  const missing = Object.keys(labels).filter(kind => !kinds.has(kind)).map(kind => labels[kind]);
+  if (entry.separateSubagentSessions === true) missing.push('child session shutdown', 'per-parent subagent totals');
+  return { reports, missing };
 }
 
 module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, planHarnessDefinition, coverage };
