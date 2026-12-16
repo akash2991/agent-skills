@@ -1323,7 +1323,19 @@
           ""
         ],
         [
-          "Preflight settings and installed runtime pins before onboarding writes; compare linked-worktree Codex's main declaration read-only; skip disabled or unconsented unverified probes and read session history without target execution",
+          "Preflight settings and installed runtime pins before onboarding writes; compare linked-worktree Codex's main declaration read-only; skip disabled or unconsented unverified probes",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Bind default probe tools before spawning with a minimal environment",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
+          "Check session history without target execution; require positive non-Git evidence on both sides",
           "det",
           "scripts/agent-brain.js",
           ""

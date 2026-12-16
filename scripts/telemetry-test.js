@@ -1790,6 +1790,53 @@ test('a probe runs each registered hook and proves an event arrives with nothing
   }
 });
 
+test('default pinned probes bind the interpreter and helpers before spawning, without inheriting startup environment', t => {
+  const target = projectFixture();
+  const [item] = install.planTelemetry(target, { sourceRoot: ROOT, only: 'codex' });
+  install.applyTelemetry([item]);
+  const before = fs.readFileSync(item.file, 'utf8');
+  const injected = { PATH: '.:/inert-path', BASH_ENV: '/inert-startup', ENV: '/inert-profile', NODE_OPTIONS: '--inert',
+    NODE_PATH: '/inert-modules', GIT_DIR: '/inert-git', DYLD_INSERT_LIBRARIES: '/inert-dyld', LD_PRELOAD: '/inert-ld', TMPDIR: '/inert-tmp' };
+  const saved = Object.fromEntries(Object.keys(injected).map(key => [key, process.env[key]]));
+  const calls = [];
+  const run = (...args) => { calls.push(args); return { status: 0, stdout: '{}', stderr: '' }; };
+  Object.assign(process.env, injected);
+  try {
+    assert.deepEqual(install.probe(target, 'codex', { run }), { ok: false, reason: 'expected one event, found 0' });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  assert.equal(calls.length, 1);
+  const [[program, args, opts]] = calls;
+  assert.equal(program, '/bin/sh');
+  assert.equal(args[0], '-c');
+  const node = fs.realpathSync.native(process.execPath).replaceAll("'", "'\\''");
+  assert.ok(args[1].includes(`command '${node}' -e `));
+  assert.equal(opts.cwd, target);
+  assert.deepEqual(Object.keys(opts.env).sort(), [
+    'AGENT_BRAIN_TELEMETRY', 'AGENT_BRAIN_TELEMETRY_DIR', 'CLAUDE_PROJECT_DIR', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'HERDR_ENV', 'LC_ALL', 'PATH',
+  ]);
+  assert.equal(opts.env.PATH, '/usr/bin:/bin');
+  assert.ok(opts.env.AGENT_BRAIN_TELEMETRY_DIR.startsWith('/tmp/agent-brain-telemetry-probe-'));
+  assert.ok(!fs.existsSync(opts.env.AGENT_BRAIN_TELEMETRY_DIR));
+  assert.equal(fs.readFileSync(item.file, 'utf8'), before, 'probe-only helper binding cannot rewrite the native command');
+
+  const access = fs.accessSync;
+  for (const unavailable of ['sh', 'git']) {
+    const stub = t.mock.method(fs, 'accessSync', (file, mode) => {
+      if (typeof file === 'string' && path.basename(file) === unavailable && mode === fs.constants.X_OK) {
+        throw Object.assign(new Error('mock helper unavailable'), { code: 'EACCES' });
+      }
+      return access(file, mode);
+    });
+    try {
+      assert.deepEqual(install.probe(target, 'codex', { run, allowTargetCode: true }),
+        { ok: false, reason: 'trusted system shell or helpers unavailable; no probe started' });
+      assert.equal(calls.length, 1, 'no subprocess may start on refusal');
+    } finally { stub.mock.restore(); }
+  }
+});
+
 test('unverified collector and Pi probes require explicit consent, including a misleading registry layout', () => {
   const target = projectFixture();
   install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT }));
@@ -2189,7 +2236,7 @@ test('Pi delivery resolves an aliased native session cwd, not the launch checkou
   assert.equal(check(nativeCwd).status, 1, 'retargeting the alias cannot move earlier delivery');
 });
 
-test('non-Git delivery uses a captured physical directory and does not reassign legacy aliases', () => {
+test('non-Git delivery requires recorded checkout absence and a captured physical directory', () => {
   const parent = tmpDir('physical-non-git'), store = tmpDir('physical-store');
   const target = path.join(parent, 'pkg'), sibling = path.join(parent, 'pkg-other'), alias = path.join(parent, 'alias');
   fs.mkdirSync(target);
@@ -2197,20 +2244,22 @@ test('non-Git delivery uses a captured physical directory and does not reassign 
   fs.symlinkSync(target, alias);
   const env = { AGENT_BRAIN_TELEMETRY_DIR: store };
   const event = core.record('pi', { event: 'session_start', sessionId: 'recorded', cwd: alias }, { env });
-  assert.deepEqual([event.cwd, event.physicalCwd, event.root], [alias, target, undefined]);
+  assert.deepEqual([event.cwd, event.physicalCwd, event.root, event.gitState], [alias, target, undefined, 'outside-checkout']);
   assert.ok(core.append({ event: 'session.start', harness: 'pi', session: 'legacy-direct', cwd: target }, { env }));
+  assert.ok(core.append({ event: 'session.start', harness: 'pi', session: 'legacy-physical', cwd: target, physicalCwd: target }, { env }));
+  assert.ok(core.append({ event: 'session.start', harness: 'pi', session: 'missing-physical', cwd: target, gitState: 'outside-checkout' }, { env }));
   assert.ok(core.append({ event: 'session.start', harness: 'pi', session: 'legacy-alias', cwd: alias }, { env }));
   const check = dir => cli(ROOT, ['onboard', 'pi', '--check', '--target', dir], env);
   for (const dir of [target, alias]) {
     const right = check(dir);
     assert.equal(right.status, 0, right.stderr);
-    assert.match(right.stdout, /^pi: 2 events from 2 sessions/);
+    assert.match(right.stdout, /^pi: 1 events from 1 sessions/);
   }
   assert.equal(check(sibling).status, 1);
   fs.unlinkSync(alias);
   fs.symlinkSync(sibling, alias);
   assert.equal(check(alias).status, 1, 'a legacy alias cannot prove delivery to its new target');
-  assert.match(check(target).stdout, /^pi: 2 events from 2 sessions/);
+  assert.match(check(target).stdout, /^pi: 1 events from 1 sessions/);
 });
 
 test('a nested Git checkout cannot satisfy delivery for an independently installed non-Git ancestor', () => {
@@ -2226,6 +2275,7 @@ test('a nested Git checkout cannot satisfy delivery for an independently install
   const env = { AGENT_BRAIN_TELEMETRY_DIR: store };
   const emit = (cwd, sessionId) => core.record('pi', { event: 'session_start', cwd, sessionId }, { env });
   assert.equal(emit(path.join(inner, 'src'), 'inside-git').root, inner);
+  assert.ok(core.append({ event: 'session.start', harness: 'pi', session: 'unresolved-cwd', cwd: outsideGit, physicalCwd: outsideGit }, { env }));
   const check = target => cli(ROOT, ['onboard', 'pi', '--check', '--target', target], env);
   const wrong = check(outer);
   assert.equal(wrong.status, 1);
@@ -2236,11 +2286,25 @@ test('a nested Git checkout cannot satisfy delivery for an independently install
   const local = emit(outsideGit, 'non-git-subdir');
   assert.ok(local);
   assert.equal(local.root, undefined);
+  assert.equal(local.gitState, 'outside-checkout');
   for (const target of [outer, outsideGit, inner]) {
     const result = check(target);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /^pi: 1 events from 1 sessions/, target);
   }
+
+  const spy = path.join(tmpDir('check-unresolved-root'), 'deny-lstat.cjs');
+  fs.writeFileSync(spy, `const fs = require('node:fs');
+const lstat = fs.lstatSync;
+fs.lstatSync = (file, ...args) => {
+  if (file === ${JSON.stringify(path.join(outer, '.git'))}) throw Object.assign(new Error('inert scan error'), { code: 'EACCES' });
+  return lstat(file, ...args);
+};\n`);
+  const unknown = spawnSync(process.execPath, ['--require', spy, path.join(ROOT, 'scripts/agent-brain.js'),
+    'onboard', 'pi', '--check', '--target', outer], { encoding: 'utf8', env: { ...process.env, ...env } });
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Checkout inspection was inconclusive/);
+  assert.match(unknown.stdout, /no event from a real session/);
 });
 
 test('onboard --check rejects a stale event even in the oldest selected day shard', () => {

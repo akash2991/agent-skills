@@ -185,7 +185,7 @@ function startVerifiedCodex(verify) {
 }
 
 const codexVerifier = `(${startVerifiedCodex})(${verifiedCodexSources});`;
-const verifiedPrefix = name => `NODE_OPTIONS= NODE_PATH= command node -e ${shellQuote(codexVerifier)} -- "$f" ${shellQuote(name)} `;
+const verifiedPrefix = (name, node = 'node') => `NODE_OPTIONS= NODE_PATH= command ${node} -e ${shellQuote(codexVerifier)} -- "$f" ${shellQuote(name)} `;
 // Empty and relative PATH entries make the turn directory an executable lookup location.
 const codexPathGuard = entry => 'q=${PATH-}; while :; do case "${q%%:*}" in /*) ;; *) ' + noOp(entry) +
   '; exit 0;; esac; case "$q" in *:*) q=${q#*:};; *) break;; esac; done; ';
@@ -524,8 +524,47 @@ function samplePayload(entry, native, cwd) {
   return { hook_event_name: native, session_id: 'onboard-probe-0001', cwd, tool_name: 'Bash', tool_use_id: 'probe-1', tool_input: { command: 'npm test' } };
 }
 
-// Runs the registered command under sh (or loads the extension) with sample input and a private store.
-// This does not exercise the harness's native session shell, discovery, or trust.
+// Default command probes have an earlier boundary than the approved launcher: the CLI must
+// select the interpreter and helpers before the launcher can check anything. Do not resolve
+// tools through the target cwd or the caller's PATH, or pass shell startup/loader variables.
+function trustedProbeTools() {
+  const systemDirs = ['/usr/bin', '/bin'];
+  const protectedSystemStat = stat => stat.uid === 0 && !(stat.mode & 0o022);
+  const executable = file => {
+    const real = fs.realpathSync.native(file);
+    const stat = fs.statSync(real);
+    fs.accessSync(file, fs.constants.X_OK);
+    return stat.isFile() ? { real, stat } : null;
+  };
+  const systemExecutable = file => {
+    const candidate = executable(file);
+    return candidate && systemDirs.includes(path.dirname(candidate.real)) && protectedSystemStat(candidate.stat);
+  };
+  try {
+    for (const directory of ['/', '/usr', ...systemDirs]) {
+      const real = fs.realpathSync.native(directory);
+      const stat = fs.statSync(real);
+      if (![directory, ...systemDirs].includes(real) || !stat.isDirectory() || !protectedSystemStat(stat)) return null;
+    }
+    const shell = '/bin/sh';
+    if (!systemExecutable(shell)) return null;
+    for (const helper of ['git', 'grep']) {
+      // Verify the first PATH match. Even a different usable binary later on PATH is not a fallback.
+      const match = systemDirs.map(directory => path.join(directory, helper)).find(file => {
+        try { fs.lstatSync(file); return true; }
+        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+      });
+      if (!match || !systemExecutable(match)) return null;
+    }
+    // Reuse the Node running this CLI, not a `node` discovered in the target or helper PATH.
+    if (!path.isAbsolute(process.execPath)) return null;
+    const node = executable(process.execPath);
+    return node && { shell, node: node.real, path: systemDirs.join(path.delimiter) };
+  } catch { return null; }
+}
+
+// Runs a local probe with sample input and a private store. This does not exercise the harness's
+// native session shell, discovery, or trust. Unverified probes require explicit target-code consent.
 function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, loadExtension = require, allowTargetCode = false } = {}) {
   target = resolveTargetDirectory(target);
   const { registry } = readRegistry(target, dir);
@@ -540,11 +579,15 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, loadExtens
       return { ok: false, disabled: true, reason: `${entry.config} sets ${ANTIGRAVITY_NAME}.enabled to false` };
     }
   }
-  if (!usesPinnedLauncher(name, entry) && allowTargetCode !== true) {
+  const pinned = usesPinnedLauncher(name, entry);
+  if (!pinned && allowTargetCode !== true) {
     return { ok: false, consentRequired: true, reason: 'target code is not release-verified; use --allow-target-code only for a trusted target' };
   }
-  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-brain-telemetry-probe-'));
-  const env = { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', CLAUDE_PROJECT_DIR: target, HERDR_ENV: '0' };
+  const tools = pinned ? trustedProbeTools() : null;
+  if (pinned && !tools) return { ok: false, reason: 'trusted system shell or helpers unavailable; no probe started' };
+  const store = fs.mkdtempSync(path.join(tools ? '/tmp' : os.tmpdir(), 'agent-brain-telemetry-probe-'));
+  const baseEnv = tools ? { PATH: tools.path, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } : process.env;
+  const env = { ...baseEnv, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', CLAUDE_PROJECT_DIR: target, HERDR_ENV: '0' };
   try {
     let stdout = '';
     if (entry.format === 'pi-extension') {
@@ -569,7 +612,15 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync, loadExtens
       const launcher = groups.flatMap(group => group.hooks || [group]).find(hook => hook?.command === expectedCommand);
       if (!launcher) return { ok: false, reason: `no registered tool hook in ${entry.config}` };
       const cwd = agy ? path.dirname(configFile) : target;
-      const result = run('sh', ['-c', launcher.command], { cwd, env, input: JSON.stringify(samplePayload(entry, native, target)), encoding: 'utf8', timeout: 10_000 });
+      let command = launcher.command;
+      if (tools) {
+        // Bind the local probe only; the exact registered command and its native approval are unchanged.
+        const prefix = verifiedPrefix(name);
+        const i = command.lastIndexOf(prefix);
+        if (i < 0) return { ok: false, reason: 'cannot bind trusted Node to the registered launcher; no probe started' };
+        command = command.slice(0, i) + verifiedPrefix(name, shellQuote(tools.node)) + command.slice(i + prefix.length);
+      }
+      const result = run(tools?.shell || 'sh', ['-c', command], { cwd, env, input: JSON.stringify(samplePayload(entry, native, target)), encoding: 'utf8', timeout: 10_000 });
       if (result.status !== 0) return { ok: false, reason: `the hook command exited ${result.status === null ? 'on a signal or timeout' : result.status}` };
       if (result.stderr) return { ok: false, reason: 'the hook wrote to stderr' };
       stdout = result.stdout || '';
