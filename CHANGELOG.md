@@ -5,7 +5,7 @@ Every version of the brain a project can install, newest first. The version is `
 ## 1.3.0 - 2026-12-16
 
 ### Added
-- PR-56 — The orchestrator manager returns handoff receipts without waiting for launch. Fixed worker identity, delegation, succession and placement history remain queryable after tabs close.
+- PR-60 — The orchestrator manager returns handoff receipts without waiting for launch. Fixed worker identity, delegation, succession and placement history remain queryable after tabs close.
 
 ## 1.2.0 - 2026-12-14
 
