@@ -782,6 +782,39 @@ for (const s of JSON.parse(text)) fs.writeFileSync(s.path, 'scope checked: ' + s
   runLarge(pushChange(r.root), a, ['src/a.js', ...names.map(n => `src/new/${n}`)], old);
 });
 
+test('mapping byte budget includes its sources and outputs, allows 128 MiB exactly and rejects one byte more', () => {
+  const r = repo(), source = path.join(r.root, 'src/a.js');
+  const other = ['src/b.js', 'docs/map.md', 'docs/map.html'].reduce((sum, file) => sum + fs.statSync(path.join(r.root, file)).size, 0);
+  const pushSource = () => {
+    git(['commit', '-qam', 'size boundary'], r.root);
+    git(['push', '-q', 'origin', BRANCH], r.root);
+    return git(['rev-parse', 'HEAD'], r.root);
+  };
+  fs.truncateSync(source, 128 * 1024 * 1024 - other);
+  runIt(r, { head: pushSource(), edit: cwd => fs.writeFileSync(path.join(cwd, 'docs/map.md'), 'v2\n') });
+  land(r);
+  assert.equal(context(r.root).status, 'current');
+  fs.appendFileSync(source, 'x');
+  const calls = [];
+  assert.match(runIt(r, { head: pushSource(), calls }), /exceeds 128 MiB/);
+  assert.equal(calls.length, 0);
+  assert.match(sync.plan(r.root, {}).skip, /exceeds 128 MiB/);
+});
+
+test('shared sparse settings refuse the whole run rather than modifying the caller config', () => {
+  const r = repo();
+  git(['config', '--local', 'core.sparseCheckout', 'true'], r.root);
+  fs.writeFileSync(path.join(r.root, '.git/info/sparse-checkout'), '/docs/\n');
+  git(['read-tree', '-mu', 'HEAD'], r.root);
+  const config = path.join(r.root, '.git/config'), before = fs.readFileSync(config);
+  const calls = [];
+  assert.throws(() => runIt(r, { calls }), /cannot materialize sparse sources without worktree-local config/);
+  assert.equal(calls.length, 0);
+  assert.match(readState(r.root).error, /worktree-local config/);
+  assert.deepEqual(fs.readFileSync(config), before);
+  assert.equal(fs.existsSync(path.join(r.root, 'src/a.js')), false);
+});
+
 test('sparse caller stays sparse while the updater can read the excluded source before certification', () => {
   const r = repo();
   const source = 'src/a.js';
