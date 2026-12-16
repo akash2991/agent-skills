@@ -1,4 +1,6 @@
 -- Inert example, not an installed schedule. Adapt base, scope, caps and zone before approval.
+-- Never approve for a default Claude profile: provision and verify a read-only,
+-- hook-free runner first (including Stop hooks, MCP and transcript exporters).
 herdr.caps { agents_per_run = 1, tokens_per_day = 20000, wall_time = "10m" }
 herdr.cron("0 9 * * mon", { tz = "UTC" }, function(fire)
   agent {
