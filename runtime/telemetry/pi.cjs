@@ -10,7 +10,8 @@ module.exports = function factoryTelemetry(pi) {
   let core;
   try { core = require('./core.cjs'); } catch { return; }
   const { REGISTRY, record } = core;
-  // Pi reports a tool's input when the call starts and its outcome when it ends; the input is held until then.
+  // Hold input from tool_call until tool_execution_end. That event reports the final agent-visible status,
+  // after tool_result overrides, not the shell's original outcome.
   const inputs = new Map();
   pi.on('tool_call', event => {
     try {

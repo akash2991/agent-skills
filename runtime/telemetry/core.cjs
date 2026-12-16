@@ -84,12 +84,6 @@ const WRAPPERS = new Set(['sudo', 'time', 'exec', 'command', 'env', 'nice']);
 const HERDR_KINDS = new Map([['pi', 'pi'], ['claude', 'claude'], ['codex', 'codex'], ['agy', 'antigravity']]);
 const START_OPTIONS = new Set(['--pane', '--kind', '--timeout']);
 const TRACE_OPTIONS = new Set(['--pane', '--actor', '--harness', '--name', '--cwd', '--model', '--effort', '--persona', '--ticket', '--timeout']);
-const PROMPT_STATES = new Set(['idle', 'working', 'blocked', 'done', 'unknown']);
-const MAX_PROMPT_TIMEOUT = (1n << 64n) - 1n; // Herdr's millisecond option is an unsigned 64-bit integer.
-
-function destination(arg) {
-  return arg && !arg.dynamic && !arg.value.startsWith('-') && PANE.test(arg.value) ? arg.value : undefined;
-}
 
 // Validate only the supported static CLI shapes; a valid shape is not evidence of a native session ID.
 // Herdr accepts --flag=value. Brain trace's launch parser accepts only separate option/value pairs.
@@ -109,9 +103,10 @@ function launchTarget(args, trace) {
     if (!slot?.value || slot.dynamic || slot.split || slot.value.startsWith('--')) return undefined;
     flags.set(flag, slot.value);
   }
-  const pane = destination({ value: flags.get('--pane') || '' });
+  const pane = flags.get('--pane') || '';
+  if (!PANE.test(pane) || pane.startsWith('-')) return undefined;
   const timeout = flags.get('--timeout');
-  if (!pane || (timeout && (!/^\d+$/.test(timeout) || +timeout < (trace ? 1000 : 1) || +timeout > (trace ? 60000 : 300000)))) return undefined;
+  if (timeout && (!/^\d+$/.test(timeout) || +timeout < (trace ? 1000 : 1) || +timeout > (trace ? 60000 : 300000))) return undefined;
   if (!trace) {
     const harness = HERDR_KINDS.get(flags.get('--kind'));
     return harness && names.length === 1 && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(names[0]) ? { pane, harness } : undefined;
@@ -123,35 +118,6 @@ function launchTarget(args, trace) {
     !matches('--ticket', /^[A-Z][A-Z0-9]{1,15}-[1-9]\d*$/) || !matches('--effort', /^(off|minimal|low|medium|high|xhigh|max)$/) ||
     !matches('--model', /^(?!.*(?:[sp]k-|:\/\/))[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/)) return undefined;
   return { pane, harness };
-}
-
-function promptTarget(args) {
-  const positional = [];
-  let literal = false, wait = false, timeout = false, until = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg.dynamic || arg.split) return undefined;
-    if (literal || !arg.value.startsWith('-')) positional.push(arg);
-    else if (arg.value === '--') literal = true;
-    else if (arg.value === '--wait') {
-      if (wait) return undefined;
-      wait = true;
-    } else {
-      const eq = arg.value.indexOf('=');
-      const flag = eq < 0 ? arg.value : arg.value.slice(0, eq);
-      if (flag !== '--timeout' && flag !== '--until') return undefined;
-      const slot = eq < 0 ? args[++i] : { value: arg.value.slice(eq + 1) };
-      if (!slot || slot.dynamic || slot.split) return undefined;
-      if (flag === '--timeout') {
-        if (timeout || !/^\d{1,20}$/.test(slot.value) || BigInt(slot.value) > MAX_PROMPT_TIMEOUT || BigInt(slot.value) === 0n) return undefined;
-        timeout = true;
-      } else {
-        if (!PROMPT_STATES.has(slot.value)) return undefined;
-        until = true;
-      }
-    }
-  }
-  return positional.length === 2 && positional[1].value.trim() && (!until || wait) ? destination(positional[0]) : undefined;
 }
 
 function pick(object, keys, accept = value => value !== undefined && value !== null && value !== '') {
@@ -170,8 +136,7 @@ function classify(command) {
   const shell = shellCommands(command);
   if (!shell) return {};
   const acts = new Set();
-  const targets = new Set();
-  let launchHarness, dispatchValidated;
+  let launch;
   for (const words of shell.commands) {
     let start = 0;
     while (start < words.length && ((!words[start].dynamic && WRAPPERS.has(words[start].value)) || /^[A-Za-z_]\w*=/.test(words[start].value))) start += 1;
@@ -181,29 +146,23 @@ function classify(command) {
     const shape = argv.map(arg => arg.value.replace(/\s/g, '\0')).join(' ');
     for (const [kind, pattern] of ACTS) if (pattern.test(shape)) acts.add(kind);
     const [cmd, sub, verb, ...rest] = argv;
-    let kind, target, launch;
-    if (cmd.value === 'herdr' && !sub?.dynamic && !verb?.dynamic) {
-      // A generic `pane run` sends shell text, not evidence of a native agent launch.
-      if (sub?.value === 'agent' && verb?.value === 'start') { kind = 'spawn'; launch = launchTarget(rest, false); }
-      if (sub?.value === 'agent' && verb?.value === 'prompt') { kind = 'dispatch'; target = promptTarget(rest); }
+    // Only a standalone invocation supplies a tentative launch target. Prompt commands are counted
+    // as attempts only; neither their arguments nor a generic tool outcome confirm a dispatch.
+    const standalone = shell.direct && start === 0;
+    if (cmd.value === 'herdr' && !sub?.dynamic && sub?.value === 'agent' && !verb?.dynamic) {
+      if (verb?.value === 'start') {
+        acts.add('spawn');
+        if (standalone) launch = launchTarget(rest, false);
+      } else if (verb?.value === 'prompt') acts.add('dispatch');
     } else if (cmd.value === 'node' && /(?:^|\/)brain-trace\.cjs$/.test(sub?.value || '') && !sub.split && !verb?.dynamic && verb?.value === 'launch') {
-      kind = 'spawn'; launch = launchTarget(rest, true);
-    }
-    if (kind) acts.add(kind);
-    // A whole-tool result cannot establish execution or success for a segment of a list, pipeline,
-    // background job, or wrapper. Keep static act kinds, but no lineage destination in those cases.
-    if (shell.direct && start === 0) {
-      if (launch) { targets.add(launch.pane); launchHarness = launch.harness; }
-      else if (target) { targets.add(target); dispatchValidated = true; }
+      acts.add('spawn');
+      if (standalone) launch = launchTarget(rest, true);
     }
   }
   const ordered = [...ACTS.map(([kind]) => kind), 'spawn', 'dispatch'].filter(kind => acts.has(kind));
   return {
     ...(ordered.length ? { acts: ordered } : {}),
-    // The event has one target list, so do not attach it to two different kinds of act.
-    ...(targets.size && !(acts.has('spawn') && acts.has('dispatch')) ? { targets: [...targets].slice(0, 8) } : {}),
-    ...(launchHarness ? { launchHarness } : {}),
-    ...(dispatchValidated ? { dispatchValidated } : {}),
+    ...(launch ? { targets: [launch.pane], launchHarness: launch.harness } : {}),
   };
 }
 
@@ -332,17 +291,6 @@ function shellCommand(payload, shell) {
   return nativeField(args, shell.argument);
 }
 
-// Record only a recognized foreground request mode, never infer it from a generic tool outcome or result text.
-function foregroundShell(payload, shell) {
-  const policy = shell?.foreground;
-  if (!policy || nativeField(payload, shell.name) !== policy.tool) return false;
-  if (!policy.backgroundFlag) return true;
-  const args = nativeField(payload, shell.input);
-  // Claude Bash's optional run_in_background flag defaults to false. Mistyped or inherited flags aren't evidence.
-  return args && typeof args === 'object' &&
-    (!(policy.backgroundFlag in args) || nativeField(args, policy.backgroundFlag) === false);
-}
-
 function allowedToolMetadata(entry, tool) {
   const tools = entry?.toolMetadata?.tools;
   return tools && typeof tool === 'string' && Object.hasOwn(tools, tool) ? tools[tool] : undefined;
@@ -395,9 +343,9 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
         for (const key of ['skill', 'subagent']) set(key, nativeField(args, fields[key]), NAME);
       }
       Object.assign(event, classify(shellCommand(payload, entry.shell)));
-      if (event.dispatchValidated === true && foregroundShell(payload, entry.shell)) event.dispatchForeground = true;
       event.event = 'tool';
-      // Record only explicit native tool outcomes, never result text or a presumed subprocess exit code.
+      // Record only the harness-reported status, never result text or a presumed subprocess exit code.
+      // Pi's isError is the final agent-visible status, after any tool_result overrides.
       if (entry.toolOutcome === 'event') event.ok = kind !== 'tool.fail';
       if (entry.toolOutcome === 'isError' && typeof payload.isError === 'boolean') event.ok = !payload.isError;
       if (entry.toolOutcome === 'error-string' && kind === 'tool' && Object.hasOwn(payload, 'error') && typeof payload.error === 'string') {

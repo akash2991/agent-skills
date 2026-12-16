@@ -1293,7 +1293,7 @@
           ""
         ],
         [
-          "Normalize native events to metadata; validate standalone shell forms and mark recognized foreground dispatch requests without retaining command text or output",
+          "Normalize native events to metadata; count dispatch attempts without retaining prompt arguments, and record Pi's final reported tool status",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Total activity across lifecycles and clear stale attribution; report unconfirmed launch matches and infer first-lifecycle dispatch only with validated arguments, foreground evidence and native tool success",
+          "Total activity across lifecycles and clear stale attribution; report launch matches only as unconfirmed and never infer ancestry from dispatch attempts",
           "det",
           "runtime/telemetry/read.cjs",
           ""

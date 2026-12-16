@@ -452,7 +452,8 @@ function coverage(entry) {
   if (kinds.has('tool.fail')) kinds.add('tool');
   if (kinds.has('tool') && hasToolOutcomeSignal(entry)) kinds.add('toolOutcome');
   return {
-    reports: Object.keys(CANONICAL).filter(kind => kinds.has(kind)).map(kind => CANONICAL[kind]),
+    reports: Object.keys(CANONICAL).filter(kind => kinds.has(kind))
+      .map(kind => kind === 'toolOutcome' && entry.toolOutcome === 'isError' ? 'final reported tool status' : CANONICAL[kind]),
     missing: Object.keys(CANONICAL).filter(kind => !kinds.has(kind)).map(kind => CANONICAL[kind]),
   };
 }

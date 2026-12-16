@@ -11,7 +11,7 @@
       "config": ".claude/settings.json",
       "layout": "claude-project",
       "stdout": "",
-      "shell": { "tools": ["Bash", "Monitor"], "name": "tool_name", "input": "tool_input", "argument": "command", "foreground": { "tool": "Bash", "backgroundFlag": "run_in_background" } },
+      "shell": { "tools": ["Bash", "Monitor"], "name": "tool_name", "input": "tool_input", "argument": "command" },
       "toolMetadata": {
         "name": "tool_name",
         "input": "tool_input",
@@ -86,7 +86,7 @@
       "label": "Pi",
       "format": "pi-extension",
       "config": ".pi/settings.json",
-      "shell": { "tools": ["bash"], "name": "toolName", "input": "input", "argument": "command", "foreground": { "tool": "bash" } },
+      "shell": { "tools": ["bash"], "name": "toolName", "input": "input", "argument": "command" },
       "toolOutcome": "isError",
       "promptSource": "pi-input",
       "sessionStart": { "field": "reason", "fresh": ["new"], "reopen": ["resume", "reload", "fork"] },

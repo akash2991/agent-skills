@@ -8,8 +8,6 @@ const { REGISTRY, readDay, sessionLocation, hasToolOutcomeSignal, allowedToolMet
 const DAY = 24 * 3600 * 1000;
 const SPAWN_LEAD_MS = 10 * 60 * 1000;
 const SPAWN_COMPLETION_MS = 60_000;
-const DISPATCH_EARLY_MS = 60_000;
-const DISPATCH_POST_TURN_MS = 5_000;
 
 function load({ days = 7, env = process.env, now = Date.now() } = {}) {
   const events = [];
@@ -35,28 +33,27 @@ function reports(harness) {
   return new Set(Object.values(REGISTRY.harnesses[harness]?.events || {}));
 }
 
-// These intervals are only for lineage. A late event after shutdown may still count toward session totals,
-// but cannot reopen the pane's observed occupancy. Only a new native start can do that.
-function observeOccupancy(windows, event, at, ownTurnEnd) {
+// These intervals are only for tentative launch matches. A late event after shutdown may still count
+// toward session totals, but only a native start can reopen a pane's observed occupancy.
+function observeOccupancy(windows, event, at) {
   let window = windows.at(-1);
   if (!window || event.event === 'session.start') {
     if (window && window.closedAt === undefined) window.closedAt = at;
     const nativeStart = event.event === 'session.start';
     const reopen = nativeStart && (event.sessionOrigin === 'reopen' || ['resume', 'reload'].includes(event.reason) ||
       ['resume', 'compact'].includes(event.source));
-    window = { start: at, end: at, origin: !window, fresh: nativeStart && event.sessionOrigin === 'fresh' && !reopen, reopen };
+    window = { start: at, end: at, origin: !window, fresh: nativeStart && event.sessionOrigin === 'fresh' && !reopen };
     windows.push(window);
   }
   if (window.closedAt !== undefined) return;
   window.end = at;
-  if (ownTurnEnd) window.lastTurnEnd = at;
   if (event.event === 'session.end') window.closedAt = at;
   return window;
 }
 
 // A completion in an observed occupancy must not be reused for a future occupant, even if the current
 // one is too old to be a launch candidate. A recent start is still an ambiguity after shutdown: the
-// post-tool hook might have arrived late, but that tail cannot establish parentage for either occupant.
+// tool hook might have arrived late, but that tail cannot nominate a launch match for either occupant.
 function spawnCandidates(link, occupants) {
   const present = occupants.filter(([window]) => window.start <= link.at &&
     link.at <= Math.max(window.closedAt ?? window.end, window.start + SPAWN_COMPLETION_MS));
@@ -69,12 +66,11 @@ function spawnCandidates(link, occupants) {
     window.start > link.at && window.start <= link.at + SPAWN_LEAD_MS);
 }
 
-function unconfirmedSpawns(linksByPane, occupancyByPane) {
+function unconfirmedSpawns(launchesByPane, occupancyByPane) {
   const matches = new Map();
-  for (const [pane, links] of linksByPane) {
+  for (const [pane, launches] of launchesByPane) {
     const occupants = [...(occupancyByPane.get(pane) || [])];
-    for (const link of links) {
-      if (link.act !== 'spawn') continue;
+    for (const link of launches) {
       const candidates = spawnCandidates(link, occupants);
       for (const [window, session] of candidates) {
         // All windows constrain matching, but a reopen cannot earn or overwrite an origin candidate.
@@ -87,39 +83,21 @@ function unconfirmedSpawns(linksByPane, occupancyByPane) {
   return matches;
 }
 
-// A post-tool timestamp measures completion, not send time. Only the first observed lifecycle can
-// acquire a session-level inference; a message to a reopened session cannot parent its earlier work.
-function dispatchParent(window, links) {
-  if (!window || window.reopen) return undefined;
-  const earliest = window.start - DISPATCH_EARLY_MS;
-  const callers = new Set();
-  for (const link of links) {
-    if (link.act !== 'dispatch' || link.at < earliest || (window.closedAt !== undefined && link.at >= window.closedAt)) continue;
-    const inWindow = link.at <= window.end;
-    const afterTurn = window.lastTurnEnd !== undefined && link.at <= window.lastTurnEnd + DISPATCH_POST_TURN_MS;
-    if (!inWindow && !afterTurn) continue;
-    callers.add(link.by);
-    if (callers.size > 1) return undefined;
-  }
-  return callers.values().next().value;
-}
-
-// Analyze each evidence type separately. Unconfirmed launches neither compete with dispatch nor
-// establish a parent. Within each set, discard cycles instead of favoring an arbitrary caller.
-function discardCycles(parents) {
+// Omit cyclic launch guesses instead of favoring an arbitrary caller.
+function discardCycles(candidates) {
   const seen = new Set();
-  for (const session of parents.keys()) {
+  for (const session of candidates.keys()) {
     const path = new Set();
     let cursor = session;
-    while (parents.get(cursor) && !seen.has(cursor) && !path.has(cursor)) {
+    while (candidates.get(cursor) && !seen.has(cursor) && !path.has(cursor)) {
       path.add(cursor);
-      cursor = parents.get(cursor);
+      cursor = candidates.get(cursor);
     }
     if (path.has(cursor)) {
       const first = cursor;
       do {
-        const by = parents.get(cursor);
-        parents.delete(cursor);
+        const by = candidates.get(cursor);
+        candidates.delete(cursor);
         cursor = by;
       } while (cursor !== first);
     }
@@ -157,9 +135,8 @@ function updateAttribution(session, event) {
 
 function summarize(events) {
   const sessions = new Map();
-  const sessionsByPane = new Map();
   const occupancyByPane = new Map();
-  const linksByPane = new Map();
+  const launchesByPane = new Map();
   for (const event of events) {
     if (!event.session) continue;
     const at = Date.parse(event.t);
@@ -174,7 +151,9 @@ function summarize(events) {
       if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.promptGapMs = 0;
       if (known.has('tool') || known.has('tool.fail')) {
         Object.assign(s, { tools: 0, acts: {}, skills: [] });
-        if (hasToolOutcomeSignal(REGISTRY.harnesses[event.harness])) Object.assign(s, { toolFails: 0, testFails: 0 });
+        const entry = REGISTRY.harnesses[event.harness];
+        if (hasToolOutcomeSignal(entry)) Object.assign(s, { toolFails: 0, testFails: 0 });
+        if (entry?.toolOutcome === 'isError') s.toolOutcomeFrom = 'final-reported-status';
       }
       if (known.has('subagent.start')) s.subagents = 0;
       if (known.has('permission')) Object.assign(s, { permissions: 0, blockedMs: 0 });
@@ -184,14 +163,12 @@ function summarize(events) {
     }
     s.end = Math.max(s.end, at);
     const ownTurnEnd = event.event === 'turn.end' && !event.agentId && s.turns !== undefined;
-    const window = observeOccupancy(s.occupancy, event, at, ownTurnEnd);
+    const window = observeOccupancy(s.occupancy, event, at);
     if (event.pane) {
       if (window) {
         if (!occupancyByPane.has(event.pane)) occupancyByPane.set(event.pane, new Map());
         occupancyByPane.get(event.pane).set(window, s);
       }
-      if (!sessionsByPane.has(event.pane)) sessionsByPane.set(event.pane, new Set());
-      sessionsByPane.get(event.pane).add(event.session);
       if (s.pane && s.pane !== event.pane) s.changedPane = true;
     }
     updateAttribution(s, event);
@@ -225,13 +202,11 @@ function summarize(events) {
           if (typeof event.ok !== 'boolean') delete s.testFails;
           else if (event.ok === false && s.testFails !== undefined) s.testFails += 1;
         }
-        // A successful background-task acknowledgement is not prompt submission. Legacy records lack
-        // foreground evidence and cannot be rechecked without the original input.
-        const validated = act === 'dispatch' ? event.dispatchValidated === true && event.dispatchForeground === true
-          : act === 'spawn' && event.launchHarness;
-        if (event.ok === true && validated) for (const target of event.targets || []) {
-          if (!linksByPane.has(target)) linksByPane.set(target, []);
-          linksByPane.get(target).push({ at, act, by: event.session, launchHarness: event.launchHarness });
+        // Even historical dispatch targets/foreground flags have no reliable receipt or recipient identity.
+        // A reported positive status can support only an unconfirmed spawn match, never a parent edge.
+        if (act === 'spawn' && event.ok === true && event.launchHarness) for (const target of event.targets || []) {
+          if (!launchesByPane.has(target)) launchesByPane.set(target, []);
+          launchesByPane.get(target).push({ at, by: event.session, launchHarness: event.launchHarness });
         }
       }
       if (allowedToolMetadata(REGISTRY.harnesses[event.harness], event.tool)?.skill &&
@@ -239,21 +214,11 @@ function summarize(events) {
     }
   }
   const list = [...sessions.values()];
-  const candidates = unconfirmedSpawns(linksByPane, occupancyByPane);
-  const parents = new Map();
-  for (const s of list) {
-    if (s.changedPane || sessionsByPane.get(s.pane)?.size !== 1) continue;
-    const mine = (linksByPane.get(s.pane) || []).filter(x => x.by !== s.session);
-    const by = dispatchParent(s.occupancy[0], mine);
-    if (by) parents.set(s.session, by);
-  }
+  const candidates = unconfirmedSpawns(launchesByPane, occupancyByPane);
   discardCycles(candidates);
-  discardCycles(parents);
   for (const s of list) {
     const candidate = candidates.get(s.session);
     if (candidate) s.unconfirmedSpawnFrom = candidate;
-    const by = parents.get(s.session);
-    if (by) { s.parent = by; s.parentFrom = 'dispatch'; }
     for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
