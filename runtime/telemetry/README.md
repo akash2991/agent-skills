@@ -55,7 +55,9 @@ A reader gets no zero for what a harness cannot report: the field is absent.
 
 ## Registering
 
-`agent-brain pull` registers every harness in the registry, keeping every other setting and preserving project handlers and their order even inside Antigravity's telemetry group. To register one, prove it, and see what it reports:
+`agent-brain pull` registers every harness in the registry, keeping every other setting and preserving project handlers and their order even inside Antigravity's telemetry group. Antigravity's named `agent-brain-telemetry` definition preserves its optional [boolean `enabled` setting](https://antigravity.google/docs/hooks#hook-definition-fields). Set it to `false` to disable that definition without removing its handlers. Pull and onboarding leave `true`, `false`, or omission unchanged and reject non-boolean values before writing.
+
+To register one, probe it when enabled, and see what it can report:
 
 ```bash
 agent-brain onboard                      # every known harness
@@ -65,7 +67,7 @@ agent-brain onboard codex --check        # events real Codex sessions sent from 
 agent-brain onboard newcli --like codex --config .newcli/hooks.json --label "New CLI"
 ```
 
-The probe runs the registered command hook once under `sh` (or loads the Pi extension directly) with a sample tool call and a throwaway store. An `sh`-only pass does not verify the native session shell, discovery, or trust. It requires one normalized event without command text and exactly the harness's no-op stdout with no stderr. A missing or broken collector (or missing Node) returns the same quiet no-op, but fails the probe because no event arrived. Use `--check` to verify that real sessions reach the store.
+If Antigravity's definition is disabled, onboarding reports that it skipped the probe and verified no delivery. Registration still succeeds without running the command. Otherwise the probe runs the registered command hook once under `sh` (or loads the Pi extension directly) with a sample tool call and a throwaway store. An `sh`-only pass does not verify the native session shell, discovery, or trust. It requires one normalized event without command text and exactly the harness's no-op stdout with no stderr. A missing or broken collector (or missing Node) returns the same quiet no-op, but fails the probe because no event arrived. Use `--check` to see whether real sessions reached the store during the lookback. Historical events may predate disabling a hook; they do not verify current delivery.
 
 **Codex must use a POSIX-compatible session shell.** Codex 0.172.0 [runs hooks through its environment shell](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/session/mod.rs#L6358-L6382). The installed command uses POSIX syntax and will not run in a PowerShell session, even if `sh` is on `PATH`. Installed Codex launchers in Git repositories embed only the install position relative to the worktree root. From the hook process's session directory they resolve that position in the current worktree, without falling back to a different install. A sibling worktree or clone with the same tracked settings and collector at the same relative position needs no re-pull. This requires Git on the hook's PATH and assumes Codex discovers and trusts the config in that checkout. Source launchers use the authoring checkout's Git root directly. If Codex loads and runs both trusted root and nested hook settings for the same event, both collectors can record it, inflating activity and delivery counts. Records are not deduplicated across config layers; native dual-layer delivery has not been verified.
 

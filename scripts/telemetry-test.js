@@ -2509,6 +2509,77 @@ test('real pulls preserve Antigravity project handlers and matcher groups within
   assert.equal(fs.statSync(file).mtimeMs, freeze.getTime(), 'repeated pull does not rewrite Antigravity settings');
 });
 
+test('Antigravity dry-run, pull and onboarding preserve the optional enabled setting', async t => {
+  const key = install.ANTIGRAVITY_NAME;
+  const owned = { type: 'command', command: install.hookCommand('antigravity', harnesses.antigravity, install.TELEMETRY_PATH), timeout: 5 };
+  const project = { type: 'command', command: 'node project-hook.cjs' };
+  const beforeGroup = { matcher: '^read_file$', hooks: [project] };
+  const afterGroup = { matcher: '^write_file$', hooks: [project] };
+  const foreign = { enabled: false, Stop: [project] };
+  for (const [label, enabled] of [['disabled flag only', false], ['disabled with project hooks', false], ['explicitly enabled', true], ['enabled by default', undefined]]) {
+    await t.test(label, () => {
+      const target = projectFixture(), file = path.join(target, '.agents/hooks.json');
+      const flag = enabled === undefined ? {} : { enabled };
+      const mixed = label !== 'disabled flag only';
+      writeJson(file, { project: foreign, [key]: { ...flag, ...(mixed ? { PostToolUse: [beforeGroup, afterGroup] } : {}) } });
+      const original = fs.readFileSync(file, 'utf8');
+      const pull = (...args) => cli(ROOT, ['pull', '--target', target, ...args]);
+      const dry = pull('--dry-run');
+      assert.equal(dry.status, 0, dry.stderr);
+      assert.match(dry.stdout, /would register factory telemetry/);
+      assert.equal(fs.readFileSync(file, 'utf8'), original);
+      assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), false);
+      const first = pull();
+      assert.equal(first.status, 0, first.stderr);
+      const settings = readJson(file);
+      assert.deepEqual(settings.project, foreign);
+      assert.equal(Object.hasOwn(settings[key], 'enabled'), enabled !== undefined);
+      assert.equal(settings[key].enabled, enabled);
+      const managed = { matcher: '*', hooks: [owned] };
+      assert.deepEqual(settings[key].PostToolUse, mixed ? [beforeGroup, afterGroup, managed] : [managed]);
+
+      const registered = fs.readFileSync(file, 'utf8');
+      const freeze = new Date('2001-01-01T00:00:00Z');
+      fs.utimesSync(file, freeze, freeze);
+      const repeated = pull();
+      assert.equal(repeated.status, 0, repeated.stderr);
+      assert.match(repeated.stdout, /Factory telemetry:.*already registered/);
+      const onboard = cli(ROOT, ['onboard', 'antigravity', '--target', target]);
+      assert.equal(onboard.status, 0, onboard.stderr);
+      if (enabled === false) {
+        let ran = false;
+        const result = install.probe(target, 'antigravity', { run: () => { ran = true; } });
+        assert.equal(ran, false, 'a disabled definition must not launch a synthetic hook');
+        assert.deepEqual(result, { ok: false, disabled: true, reason: '.agents/hooks.json sets agent-brain-telemetry.enabled to false' });
+        assert.match(onboard.stdout, /probe \(sh-only\): skipped \(disabled: .*enabled to false\); no delivery verified/);
+        assert.match(onboard.stdout, /when enabled, reports:/);
+        assert.doesNotMatch(onboard.stdout, /one normalized event recorded|FAILED:/);
+      } else {
+        assert.match(onboard.stdout, /probe \(sh-only\): one normalized event recorded/);
+      }
+      assert.equal(fs.readFileSync(file, 'utf8'), registered);
+      assert.equal(fs.statSync(file).mtimeMs, freeze.getTime(), 'neither repeat pull nor onboard rewrites settings');
+    });
+  }
+});
+
+test('invalid Antigravity enabled types fail preflight before pull or onboarding writes', () => {
+  const target = projectFixture(), file = path.join(target, '.agents/hooks.json');
+  for (const enabled of [null, 'false', 0, [], {}]) {
+    writeJson(file, { [install.ANTIGRAVITY_NAME]: { enabled } });
+    const original = fs.readFileSync(file, 'utf8');
+    for (const args of [['pull', '--dry-run'], ['pull'], ['onboard']]) {
+      const result = cli(ROOT, [...args, '--target', target]);
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /agent-brain-telemetry\.enabled must be a boolean/);
+      assert.equal(fs.readFileSync(file, 'utf8'), original);
+      for (const unwritten of ['.agent-brain/install-state.json', '.claude/settings.json', '.codex/hooks.json', '.pi/settings.json']) {
+        assert.equal(fs.existsSync(path.join(target, unwritten)), false, unwritten);
+      }
+    }
+  }
+});
+
 test('pull preflight refuses an invalid Antigravity tool group without writing', () => {
   const target = projectFixture(), file = path.join(target, '.agents/hooks.json');
   const invalid = { [install.ANTIGRAVITY_NAME]: { PostToolUse: [{ type: 'command', command: 'keep this' }] } };

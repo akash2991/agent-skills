@@ -3,7 +3,7 @@
 // Registers factory telemetry (runtime/telemetry, installed at .agent-brain/telemetry) in a project's native harness
 // settings, for every harness in runtime/telemetry/harnesses.json: command hooks for Claude Code, Codex and
 // Antigravity, an extension entry for Pi. `agent-brain pull` registers all of them; `agent-brain onboard` registers
-// one, proves an event arrives, and can add a harness that uses one of the known hook formats.
+// one, probes it if enabled, and can add a harness that uses one of the known hook formats.
 //
 // Only the entries this installer writes are added or replaced. Every other key, hook and extension is kept, and a
 // file whose content would not change is not written. An invalid settings file is refused before anything is written.
@@ -305,13 +305,23 @@ function mergeClaudeHooks(settings, name, entry, dir, target) {
   return { ...settings, hooks };
 }
 
+function antigravityDefinition(settings, entry) {
+  const label = `${entry.config} ${ANTIGRAVITY_NAME}`;
+  const definition = settings[ANTIGRAVITY_NAME];
+  assertObject(definition, label);
+  if (definition && Object.hasOwn(definition, 'enabled') && typeof definition.enabled !== 'boolean') {
+    throw new Error(`${label}.enabled must be a boolean`);
+  }
+  return definition || {};
+}
+
 function mergeAntigravityHooks(settings, name, entry, dir, target) {
   const label = `${entry.config} ${ANTIGRAVITY_NAME}`;
-  assertObject(settings[ANTIGRAVITY_NAME], label);
-  const hooks = { ...settings[ANTIGRAVITY_NAME] };
+  const hooks = { ...antigravityDefinition(settings, entry) };
   const handler = { type: 'command', command: hookCommand(name, entry, dir), timeout: HOOK_TIMEOUT };
   const owned = hook => ownsHook(hook, name, entry, target);
   for (const event of new Set([...Object.keys(hooks), ...Object.keys(entry.events)])) {
+    if (event === 'enabled') continue; // Native definition setting, not an event or a managed value.
     const current = Object.hasOwn(hooks, event) ? hooks[event] : [];
     const want = Object.hasOwn(entry.events, event);
     if (!Array.isArray(current) || current.some(value => !value || typeof value !== 'object' || Array.isArray(value))) {
@@ -377,6 +387,16 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
   target = resolveTargetDirectory(target);
   const { registry } = readRegistry(target, dir);
   const entry = registry.harnesses[name];
+  const agy = entry.format === 'antigravity-hooks';
+  const configFile = path.join(target, entry.config);
+  let hooks;
+  if (entry.format !== 'pi-extension') {
+    const settings = readSettings(configFile, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
+    hooks = agy ? antigravityDefinition(settings, entry) : settings.hooks;
+    if (agy && hooks.enabled === false) {
+      return { ok: false, disabled: true, reason: `${entry.config} sets ${ANTIGRAVITY_NAME}.enabled to false` };
+    }
+  }
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-brain-telemetry-probe-'));
   const env = { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', CLAUDE_PROJECT_DIR: target, HERDR_ENV: '0' };
   try {
@@ -398,10 +418,7 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
       }
     } else {
       const native = Object.keys(entry.events).find(event => entry.events[event] === 'tool');
-      const configFile = path.join(target, entry.config);
-      const settings = readSettings(configFile, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
-      const agy = entry.format === 'antigravity-hooks';
-      const groups = (agy ? settings[ANTIGRAVITY_NAME] : settings.hooks)?.[native] || [];
+      const groups = hooks?.[native] || [];
       const expectedCommand = hookCommand(name, entry, dir, target);
       const launcher = groups.flatMap(group => group.hooks || [group]).find(hook => hook?.command === expectedCommand);
       if (!launcher) return { ok: false, reason: `no registered tool hook in ${entry.config}` };

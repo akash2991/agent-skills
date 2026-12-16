@@ -1287,7 +1287,7 @@
       "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
       "steps": [
         [
-          "Preserve project hooks while migrating Claude telemetry from PreCompact to PostCompact; reserve shared settings and keep Codex approval indices stable",
+          "Preserve project hooks and Antigravity's enabled flag, migrate Claude telemetry from PreCompact to PostCompact, reserve shared settings, and keep Codex approval indices stable",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
@@ -1317,7 +1317,7 @@
           ""
         ],
         [
-          "Preflight native settings (including Codex handler shapes) before writing; use the same physical directory for registration, sh-only command probes and rolling seven-day delivery checks; author definitions only in the brain source",
+          "Preflight settings before writing; skip disabled Antigravity probes, run enabled command probes under sh, and check real-session history separately; author definitions only in the brain source",
           "det",
           "scripts/agent-brain.js",
           ""

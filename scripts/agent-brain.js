@@ -13,7 +13,7 @@ const SOURCE_ROOT = path.resolve(__dirname, '..');
 
 function help() {
   console.log(`Usage: agent-brain pull [--target <existing-dir>] [--dry-run] [--langfuse [--capture-mode metadata-only|full-content]] [--worktree-bootstrap]\n       agent-brain status [--target <existing-dir>] [--check]\n       agent-brain onboard [<harness>] [--target <existing-dir>] [--check] [--like <harness> --config <path> [--label <text>]]\n\npull: pull the complete agent brain into a repository.\nReplaces brain-owned files; preserves only AGENTS.md's "## This project" section.\nAlways registers the branch guard in .claude/settings.json, .pi/settings.json, and .agents/hooks.json (FAC-47),
-and installs harness-agnostic git/gh PATH shims under .agent-brain/guard/bin/ (FAC-49).\nBy default, installs and registers local factory telemetry for Claude Code, Codex, Antigravity, and Pi.\nSet AGENT_BRAIN_TELEMETRY=off to disable recording.\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite. With onboard:\n                           check for real-session events without changing files.\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), prove that an event arrives\nand that nothing reaches the agent, and list what that harness can and cannot report. --like is for the brain source\ncheckout only: it adds a harness to runtime/telemetry/harnesses.json for distribution by pull.`);
+and installs harness-agnostic git/gh PATH shims under .agent-brain/guard/bin/ (FAC-49).\nBy default, installs and registers local factory telemetry for Claude Code, Codex, Antigravity, and Pi.\nSet AGENT_BRAIN_TELEMETRY=off to disable recording.\nNo backups are created. Use Git to review or revert changes.\n\nstatus: show the installed brain version, the version this command would install,\nthe changelog between them, and brain files changed since the install. Changes nothing.\n\nOptions:\n  --target <existing-dir>  Install into this existing directory (default: current directory)\n  --dry-run                Show the planned changes without writing files\n  --langfuse               Register first-party Pi + Claude tracing (new opt-ins: metadata-only)\n  --capture-mode <mode>    With --langfuse: metadata-only or explicit full-content consent\n                           Full-content retains PII with best-effort credential redaction,\n                           private durable retries and bounded available native content.\n                           Omission preserves the existing policy, including disabled.\n  --worktree-bootstrap     With --langfuse, explicitly register the project-gated Pi user\n                           bootstrap for old worktree bases; remove known legacy user exporter\n  --check                  With status: exit 1 when the brain is not installed, is behind,\n                           or has files missing or edits a pull would overwrite. With onboard:\n                           check for real-session events without changing files.\n  --help, -h               Show help\n\n\nonboard: register factory telemetry hooks for one agent harness (all known ones when none is named), probe enabled hooks\nwith sample input, and list what each harness can and cannot report. --like is for the brain source checkout only:\nit adds a harness to runtime/telemetry/harnesses.json for distribution by pull.`);
 }
 
 function parse(argv) {
@@ -126,22 +126,28 @@ function onboard(opts) {
   }
   telemetry.applyTelemetry(plan);
   let failed = 0;
+  let probed = false;
   for (const item of plan) {
     const name = item.harness;
     const entry = registry.harnesses[name];
     const result = telemetry.probe(target, name, { dir });
     const { reports, missing } = telemetry.coverage(entry);
-    if (!result.ok) failed += 1;
+    if (!result.disabled) {
+      probed = true;
+      if (!result.ok) failed += 1;
+    }
     console.log(`${name} (${entry.label})`);
     console.log(`  hooks: ${entry.config} ${item.changed ? 'updated' : 'already registered'}`);
     const probeLabel = entry.format === 'pi-extension' ? 'probe' : 'probe (sh-only)';
-    console.log(`  ${probeLabel}: ${result.ok ? 'one normalized event recorded, no command text kept, nothing sent to the agent' : `FAILED: ${result.reason}`}`);
-    console.log(`  reports: ${reports.join('; ')}`);
+    const outcome = result.disabled ? `skipped (disabled: ${result.reason}); no delivery verified`
+      : result.ok ? 'one normalized event recorded, no command text kept, nothing sent to the agent' : `FAILED: ${result.reason}`;
+    console.log(`  ${probeLabel}: ${outcome}`);
+    console.log(`  ${result.disabled ? 'when enabled, reports' : 'reports'}: ${reports.join('; ')}`);
     if (missing.length) console.log(`  not recorded by this adapter: ${missing.join('; ')}`);
     for (const note of entry.notes || []) console.log(`  note: ${note}`);
   }
   console.log(`target: ${target}`);
-  console.log(`Command hook probes use sh, not the harness's native session shell. To confirm real delivery, start one in the target and run: agent-brain onboard${opts.harness ? ` ${opts.harness}` : ''} --check --target ${target}`);
+  if (probed) console.log(`Command hook probes use sh, not the harness's native session shell. For enabled hooks, start a session in the target and check real delivery: agent-brain onboard${opts.harness ? ` ${opts.harness}` : ''} --check --target ${target}`);
   return failed ? 1 : 0;
 }
 
