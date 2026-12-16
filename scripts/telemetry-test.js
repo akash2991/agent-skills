@@ -575,7 +575,8 @@ test('an observed ticketless rename clears a tab ticket but skipped and failed l
   const tabLabel = label => () => JSON.stringify({ result: { tab: { label } } });
   let now = Date.parse('2026-12-16T10:00:00Z');
   const emit = (event, run) => {
-    const recorded = core.record('pi', { sessionId: 'renamed', event, cwd: root }, { env, now: now++, run });
+    const hook_event_name = { session_start: 'SessionStart', agent_end: 'Stop', input: 'UserPromptSubmit' }[event];
+    const recorded = core.record('claude', { session_id: 'renamed', hook_event_name, cwd: root }, { env, now: now++, run });
     assert.ok(recorded);
     return recorded;
   };
@@ -612,9 +613,12 @@ test('tab personas and their provenance follow observed tab changes and successf
   const store = tmpDir('tab-persona');
   const label = value => () => JSON.stringify({ result: { tab: { label: value } } });
   let now = Date.parse('2026-12-16T10:00:00Z');
-  const record = (event, tab, run) => core.record('pi', { sessionId: 'persona-session', event, cwd }, {
-    env: { AGENT_BRAIN_TELEMETRY_DIR: store, HERDR_ENV: '1', HERDR_TAB_ID: tab }, now: now++, run,
-  });
+  const record = (event, tab, run) => {
+    const hook_event_name = { session_start: 'SessionStart', agent_end: 'Stop', input: 'UserPromptSubmit' }[event];
+    return core.record('claude', { session_id: 'persona-session', hook_event_name, cwd }, {
+      env: { AGENT_BRAIN_TELEMETRY_DIR: store, HERDR_ENV: '1', HERDR_TAB_ID: tab }, now: now++, run,
+    });
+  };
   let skippedLookups = 0;
   const noLookup = () => { skippedLookups += 1; return label('PRIVATE_UNEXPECTED_LOOKUP')(); };
   const initial = record('session_start', 'w1:t1', label('FAC-57 PRIVATE_INITIAL (tester)'));
@@ -802,7 +806,7 @@ test('tab ticket evidence survives a Git winner and updates only on observed tab
   fs.writeFileSync(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n');
   let now = Date.parse('2026-12-06T10:00:00Z');
   const emit = (event, tab, title) => {
-    const metadata = { event, session: 'cached-tab', harness: 'pi', cwd: root, physicalCwd: root };
+    const metadata = { event, session: 'cached-tab', harness: 'claude', cwd: root, physicalCwd: root };
     const derived = core.derive(metadata, { env: { HERDR_ENV: '1', HERDR_TAB_ID: tab }, run: () => {
       if (title === undefined) throw new Error('lookup unavailable');
       return JSON.stringify({ result: { tab: { label: title } } });
@@ -838,8 +842,7 @@ test('tab ticket evidence survives a Git winner and updates only on observed tab
   assert.deepEqual(summary(masked, replacement, fallbackOnOtherTab), ['FAC-40', 'tab']);
   const worktreeFallback = { ...fallback, ticket: 'FAC-50', ticketFrom: 'worktree' };
   assert.deepEqual(summary(masked, worktreeFallback), ['FAC-50', 'worktree']);
-  const claude = event => ({ ...event, harness: 'claude' });
-  assert.deepEqual(summary(claude(masked), claude({ ...otherTab, agentId: 'child' }), claude(fallback)), ['FAC-30', 'tab']);
+  assert.deepEqual(summary(masked, { ...otherTab, agentId: 'child' }, fallback), ['FAC-30', 'tab']);
   const { tabTicket: _hidden, ...historical } = masked;
   assert.deepEqual(summary(historical, fallback), [undefined, undefined], 'an older Git-winning event cannot supply missing tab evidence');
 });
@@ -1145,6 +1148,38 @@ test('the Pi extension records through the same shape and returns nothing to Pi'
   assert.doesNotMatch(JSON.stringify(written), /hunter2|secret output|private prompt/);
 });
 
+test('Pi input and session start never wait for an optional tab helper or invent new label evidence', t => {
+  const cwd = path.join(tmpDir('pi-without-tab-helper'), 'repo');
+  fs.mkdirSync(path.join(cwd, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  const store = tmpDir('pi-without-tab-helper-store');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '1', HERDR_TAB_ID: 'w1:t1' };
+  let attempts = 0;
+  let now = Date.parse('2026-12-16T10:00:00Z');
+  const record = core.record;
+  t.mock.method(core, 'record', (name, payload) => record(name, payload, { env, now: now++, run: () => { attempts += 1; } }));
+  const handlers = {};
+  piExtension({ on: (native, handler) => { handlers[native] = handler; } });
+  const ctx = { cwd, sessionManager: { getSessionId: () => 'pi-without-tab-helper' } };
+  assert.equal(handlers.session_start({ reason: 'new' }, ctx), undefined);
+  assert.equal(handlers.input({ text: 'PRIVATE_PROMPT', source: 'interactive' }, ctx), undefined);
+  env.HERDR_TAB_ID = 'w1:t2';
+  assert.equal(handlers.input({ text: 'after move', source: 'interactive' }, ctx), undefined);
+  assert.equal(attempts, 0);
+  const [start, prompt, moved] = lines(store);
+  assert.deepEqual([start.event, prompt.event, moved.event, start.root, prompt.promptChars], ['session.start', 'prompt', 'prompt', cwd, 14]);
+  assert.equal(start.tab, 'w1:t1');
+  for (const event of [start, prompt, moved]) {
+    for (const field of ['ticket', 'persona', 'tabTicket', 'tabTicketless', 'tabPersonaMissing']) assert.equal(Object.hasOwn(event, field), false, field);
+  }
+  assert.doesNotMatch(JSON.stringify([start, prompt, moved]), /PRIVATE_PROMPT/);
+  const earlier = { ...start, ticket: 'FAC-57', ticketFrom: 'tab', persona: 'tester', personaFrom: 'tab' };
+  const [sameTab] = summarize([earlier, prompt]);
+  assert.deepEqual([sameTab.ticket, sameTab.persona], ['FAC-57', 'tester']);
+  const [newTab] = summarize([earlier, prompt, moved]);
+  assert.deepEqual([newTab.ticket, newTab.persona, newTab.prompts], [undefined, undefined, 2]);
+});
+
 test('Pi prompt callback returns normally and records sparse attribution when Git metadata is unavailable', t => {
   const { tree, gitDir } = linkedWorktreeFixture();
   const head = path.join(gitDir, 'HEAD');
@@ -1327,9 +1362,10 @@ test('Pi summaries invalidate checkout-derived tickets without dropping independ
   const nonGit = record('worktree-change', 'agent_end', parent);
   assert.deepEqual(attribution(summarize([worktreeStart, nonGit])[0]), attribution(nonGit));
 
-  const tabStart = record('tab-evidence', 'session_start', branchRoot, 'w1:t3');
+  const tabStart = { ...record('tab-evidence', 'session_start', branchRoot, 'w1:t3'),
+    ticket: 'FAC-99', ticketFrom: 'tab', persona: 'tester', personaFrom: 'tab' }; // Historical Pi label observation.
   const tabEnd = record('tab-evidence', 'agent_end', sibling, 'w1:t3');
-  assert.equal(tabLookups, 1, 'the second event did not query the tab');
+  assert.equal(tabLookups, 0, 'Pi did not query the tab');
   assert.equal(tabEnd.ticket, undefined);
   const [tabSummary] = summarize([tabStart, tabEnd]);
   assert.deepEqual(attribution(tabSummary), [sibling, original, 'handoff', 'FAC-99', 'tab']);
@@ -1975,6 +2011,85 @@ const treeSnapshot = target => fs.readdirSync(target, { recursive: true }).sort(
   return [rel, stat.mtimeMs, stat.isFile() ? fs.readFileSync(entry) : null];
 });
 
+test('registry reads verify nonblocking regular descriptors and bound actual byte reads', async t => {
+  const root = projectFixture();
+  const file = path.join(root, install.TELEMETRY_PATH, 'harnesses.json');
+  const data = fs.readFileSync(file);
+  const original = fs.lstatSync(file);
+  const max = 128 * 1024;
+  const fd = 123456;
+  for (const scenario of ['normal', 'nonregular', 'oversized', 'growth', 'replaced', 'invalid UTF-8']) await t.test(scenario, st => {
+    const calls = [];
+    const api = { ...fs };
+    st.mock.method(fs, 'openSync', (candidate, flags, ...args) => {
+      if (candidate !== file) return api.openSync(candidate, flags, ...args);
+      calls.push(['open', flags]);
+      return fd;
+    });
+    st.mock.method(fs, 'fstatSync', (candidate, ...args) => {
+      if (candidate !== fd) return api.fstatSync(candidate, ...args);
+      calls.push(['fstat']);
+      return { ...original, isFile: () => scenario !== 'nonregular', ino: original.ino + (scenario === 'replaced' ? 1 : 0),
+        size: scenario === 'oversized' ? max + 1 : scenario === 'growth' ? max : original.size };
+    });
+    st.mock.method(fs, 'readSync', (candidate, buffer, offset, length, position) => {
+      if (candidate !== fd) return api.readSync(candidate, buffer, offset, length, position);
+      calls.push(['read', buffer.length, offset, length, position]);
+      if (scenario === 'growth') return length;
+      const size = data.copy(buffer);
+      if (scenario === 'invalid UTF-8') buffer[0] = 0xff;
+      return size;
+    });
+    st.mock.method(fs, 'closeSync', candidate => {
+      if (candidate !== fd) return api.closeSync(candidate);
+      calls.push(['close']);
+    });
+    if (scenario === 'normal') assert.deepEqual(install.readRegistry(root, install.TELEMETRY_PATH).registry, core.REGISTRY);
+    else assert.throws(() => install.readRegistry(root, install.TELEMETRY_PATH), /registry must be a regular file|changed telemetry registry|Invalid telemetry registry JSON/);
+    const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+    const expected = [['open', O_RDONLY | O_NONBLOCK | O_NOFOLLOW], ['fstat']];
+    if (['normal', 'growth', 'invalid UTF-8'].includes(scenario)) {
+      const bound = (scenario === 'growth' ? max : original.size) + 1;
+      expected.push(['read', bound, 0, bound, 0]);
+    }
+    assert.deepEqual(calls, [...expected, ['close']]);
+  });
+});
+
+test('onboard and its read-only check reject an unsupported installed registry before writes or target execution', () => {
+  const target = projectFixture();
+  const registry = path.join(target, install.TELEMETRY_PATH, 'harnesses.json');
+  const preload = path.join(tmpDir('registry-preflight-spy'), 'registry.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+const { openSync, fstatSync, readSync, closeSync } = fs;
+let registryFd;
+fs.openSync = (file, ...args) => {
+  const fd = openSync(file, ...args);
+  if (file === ${JSON.stringify(registry)}) registryFd = fd;
+  return fd;
+};
+fs.fstatSync = (fd, ...args) => fd === registryFd ? { isFile: () => false } : fstatSync(fd, ...args);
+fs.readSync = (fd, ...args) => {
+  if (fd === registryFd) throw new Error('unexpected registry read');
+  return readSync(fd, ...args);
+};
+fs.closeSync = fd => {
+  if (fd === registryFd) registryFd = undefined;
+  return closeSync(fd);
+};\n`);
+  const before = treeSnapshot(target);
+  const env = { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: tmpDir('registry-refusal-store') };
+  for (const opts of [[], ['--check']]) {
+    const result = spawnSync(process.execPath, ['--require', preload, path.join(ROOT, 'scripts/agent-brain.js'),
+      'onboard', '--target', target, ...opts], { encoding: 'utf8', env });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /Telemetry registry must be a regular file/);
+    assert.doesNotMatch(result.stderr, /unexpected registry read/);
+    assert.equal(result.stdout, '');
+    assert.deepEqual(treeSnapshot(target), before);
+  }
+});
+
 test('target aliases share physical registration, source detection and delivery without rewriting hooks', t => {
   const parent = tmpDir('directory-identity');
   const target = path.join(parent, 'CaseFixture');
@@ -2201,6 +2316,25 @@ test('Codex refuses to remove an owned handler if it would shift a foreign appro
   }
 });
 
+test('Codex refuses ambiguous telemetry ownership without changing either Windows command spelling or approval slots', () => {
+  const target = projectFixture(), entry = harnesses.codex;
+  const file = path.join(target, entry.config);
+  const beforeHook = { type: 'command', command: 'inert project handler before' };
+  const afterHook = { type: 'command', command: 'inert project handler after' };
+  for (const [field, dir] of [['commandWindows', install.SOURCE_PATH], ['command_windows', install.TELEMETRY_PATH]]) {
+    const ambiguous = { type: 'command', command: install.hookCommand('codex', entry, dir, target), [field]: 'inert project Windows command' };
+    writeJson(file, { hooks: { PostToolUse: [{ matcher: '*', hooks: [beforeHook, ambiguous, afterHook] }] } });
+    const before = treeSnapshot(target);
+    for (const args of [['pull', '--dry-run'], ['pull'], ['onboard'], ['onboard', 'codex']]) {
+      const result = cli(ROOT, [...args, '--target', target]);
+      assert.equal(result.status, 2, `${field} ${args}: ${result.stderr}`);
+      assert.match(result.stderr, /PostToolUse\[0\]\.hooks\[1\]: ambiguous Codex telemetry ownership/);
+      assert.equal(result.stdout, '');
+      assert.deepEqual(treeSnapshot(target), before);
+    }
+  }
+});
+
 test('duplicate Codex JSON fields fail pull and onboard before rewriting settings or install state', () => {
   const originalHandlers = '[{"hooks":[{"type":"command","command":"echo first project hook"}]}]';
   const otherHandlers = '[{"hooks":[{"type":"command","command":"echo second project hook"}]}]';
@@ -2240,6 +2374,7 @@ test('Codex preflight preserves native foreign variants, matcher groups, and exa
   const foreign = String.raw`{"description":"project hooks, not JSON: {\"hooks\":1, \"hooks\":2}","hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[
     {"type":"mcp_tool","server":"audit","tool":"scan","input":{"checks":[true,{"large":9007199254740993}],"weight":1.0}},
     {"type":"command","command":"echo audit","command_windows":"echo windows","timeout":18446744073709551615,"async":false,"statusMessage":null,"additionalContextLimit":0},
+    {"type":"command","command":"echo another project hook","commandWindows":"echo another Windows hook"},
     {"type":"prompt","prompt":"project-owned"},{"type":"agent"}]},{"matcher":null}],"PreToolUse":[]}}`;
   fs.mkdirSync(path.dirname(file));
   fs.writeFileSync(file, foreign); // JSON.parse alone would round the native 64-bit integers.

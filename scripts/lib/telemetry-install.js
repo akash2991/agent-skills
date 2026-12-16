@@ -22,6 +22,7 @@ const SOURCE_PATH = 'runtime/telemetry';
 const ANTIGRAVITY_NAME = 'agent-brain-telemetry';
 const HARNESS_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const HOOK_TIMEOUT = 5;
+const MAX_REGISTRY_BYTES = 128 * 1024;
 // Antigravity runs tool events under a matcher and the rest as a flat list.
 const ANTIGRAVITY_TOOL_EVENTS = ['PreToolUse', 'PostToolUse'];
 const OWNED_EXTENSIONS = new Set([`../${SOURCE_PATH}/pi.cjs`, `../${TELEMETRY_PATH}/pi.cjs`]);
@@ -78,9 +79,30 @@ function assertDistinctConfig(config, others) {
   }
 }
 
+function readRegistryBytes(file) {
+  const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+  if (!O_NONBLOCK || !O_NOFOLLOW) throw new Error(`Cannot safely open telemetry registry: ${file}`);
+  const unsupported = () => new Error(`Telemetry registry must be a regular file of at most ${MAX_REGISTRY_BYTES} bytes: ${file}`);
+  const observed = fs.lstatSync(file);
+  const supported = stat => stat.isFile() && stat.size > 0 && stat.size <= MAX_REGISTRY_BYTES;
+  if (!supported(observed)) throw unsupported();
+  const fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!supported(stat) || stat.dev !== observed.dev || stat.ino !== observed.ino) throw unsupported();
+    // Read one sentinel byte beyond the verified size, never beyond the registry cap plus one.
+    const bytes = Buffer.alloc(stat.size + 1);
+    if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== stat.size) throw new Error(`Incomplete or changed telemetry registry: ${file}`);
+    return bytes.subarray(0, stat.size);
+  } finally { fs.closeSync(fd); }
+}
+
 function readRegistry(root, dir = SOURCE_PATH) {
   const file = path.join(root, dir, 'harnesses.json');
-  const registry = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const bytes = readRegistryBytes(file);
+  let registry;
+  try { registry = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); }
+  catch { throw new Error(`Invalid telemetry registry JSON: ${file}`); }
   const configs = new Set();
   for (const [name, entry] of Object.entries(registry.harnesses)) {
     if (!HARNESS_NAME.test(name)) throw new Error(`Invalid harness name in the registry: ${name}`);
@@ -381,6 +403,7 @@ function mergeClaudeHooks(settings, name, entry, dir, target) {
   assertObject(settings.hooks, `${entry.config} hooks`);
   const hooks = { ...settings.hooks };
   const command = hookCommand(name, entry, dir, target);
+  const owned = hook => ownsHook(hook, name, entry, target);
   for (const event of new Set([...Object.keys(hooks), ...Object.keys(entry.events)])) {
     if (codex && !CODEX_HOOK_EVENTS.has(event) && !Object.hasOwn(entry.events, event)) continue;
     const groups = Object.hasOwn(hooks, event) ? hooks[event] : [];
@@ -394,13 +417,15 @@ function mergeClaudeHooks(settings, name, entry, dir, target) {
         if (!optionalString(group.matcher)) throw new Error(`${label}.matcher must be a string or null`);
         for (const [i, hook] of (group.hooks || []).entries()) {
           if (!validCodexHandler(hook)) throw new Error(`${label}.hooks[${i}] is not a valid Codex handler`);
+          if ((Object.hasOwn(hook, 'commandWindows') || Object.hasOwn(hook, 'command_windows')) && owned(hook)) {
+            throw new Error(`${label}.hooks[${i}]: ambiguous Codex telemetry ownership; the matching POSIX command has a project Windows command field`);
+          }
         }
       }
     }
     const wanted = Object.hasOwn(entry.events, event) ? { hooks: [{ type: 'command', command,
       timeout: event === 'SessionEnd' ? entry.sessionEndTimeout || HOOK_TIMEOUT : HOOK_TIMEOUT,
       ...(name === 'claude' && !codex && event === 'PermissionRequest' ? { onFailure: 'continue' } : {}) }] } : undefined;
-    const owned = hook => ownsHook(hook, name, entry, target);
     const merged = codex ? mergeCodexHookGroups(groups, owned, wanted, `${entry.config} hooks.${event}`) : mergeOwnedHookGroups(groups, owned, wanted);
     if (!merged.length && groups.length) delete hooks[event]; else hooks[event] = merged;
   }
@@ -652,6 +677,9 @@ function planHarnessDefinition(sourceRoot, name, { like, config, label }) {
   validateConfigPath(config, '--config', name, entry);
   assertDistinctConfig(config, Object.values(registry.harnesses).map(other => other.config));
   registry.harnesses[name] = entry;
+  if (Buffer.byteLength(`${JSON.stringify(registry, null, 2)}\n`) > MAX_REGISTRY_BYTES) {
+    throw new Error(`Telemetry registry would exceed ${MAX_REGISTRY_BYTES} bytes: ${file}`);
+  }
   return { file, registry };
 }
 

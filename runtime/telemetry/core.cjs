@@ -294,7 +294,8 @@ function personaFile(root, name) {
 }
 
 // The Herdr tab label of the pane this process runs in: the one human-visible name an agent has (`<ticket> <work>
-// (<persona>)`). Asked only at a session start or a prompt, and never waited on for long.
+// (<persona>)`). Only eligible command-hook adapters use it on starts or prompts. A timeout requests
+// termination but does not bound when the synchronous call returns.
 function tabLabel(env, run = execFileSync) {
   if (env.HERDR_ENV !== '1' || !PANE.test(env.HERDR_TAB_ID || '')) return undefined;
   try {
@@ -334,9 +335,10 @@ function derive(event, { env = process.env, run, entry = REGISTRY.harnesses[even
   for (const [key, variable] of [['pane', 'HERDR_PANE_ID'], ['tab', 'HERDR_TAB_ID'], ['workspace', 'HERDR_WORKSPACE_ID']]) {
     if (PANE.test(env[variable] || '')) out[key] = env[variable];
   }
-  // Runtime pins do not authorize an optional executable. Pinned adapters have no independently
-  // established Herdr helper, so do not look one up through cwd, PATH, or a path override.
-  const label = !usesPinnedLauncher(event.harness, entry) && ['session.start', 'prompt'].includes(event.event) ? tabLabel(env, run) : undefined;
+  // Pi runs inline and must not wait for a helper's exit. Pinned adapters likewise cannot
+  // authorize an optional executable through cwd, PATH, or a path override.
+  const lookupTab = event.harness !== 'pi' && entry?.format !== 'pi-extension' && !usesPinnedLauncher(event.harness, entry);
+  const label = lookupTab && ['session.start', 'prompt'].includes(event.event) ? tabLabel(env, run) : undefined;
   const tabTicket = ticketIn(label);
   if (label !== undefined && !tabTicket) out.tabTicketless = true;
   const sources = [['branch', ticketIn(place.branch)], ['worktree', ticketIn(place.root && path.basename(place.root))], ['tab', tabTicket]];

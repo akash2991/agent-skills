@@ -1287,7 +1287,7 @@
       "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
       "steps": [
         [
-          "Preserve project hooks and Antigravity's enabled flag, migrate Claude telemetry from PreCompact to PostCompact, reserve shared settings, and keep Codex approval indices stable",
+          "Preserve project hooks and Antigravity's enabled flag, migrate Claude telemetry to PostCompact, keep Codex approval indices stable, and refuse ambiguous Windows command ownership",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Derive checkout only from supported session-location evidence, distinguish detach from an unreadable HEAD, and omit unverified Herdr helper lookup on pinned adapters",
+          "Derive checkout only from supported session location, distinguish detach from an unreadable HEAD, and omit Herdr lookup for pinned adapters and inline Pi callbacks",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1326,6 +1326,12 @@
           "Keep owner persona independent of tab fallback and tab tickets independent of Git; preserve attribution across child or sparse events, count continuations and compactions from native evidence, and report only unconfirmed launch matches",
           "det",
           "runtime/telemetry/read.cjs",
+          ""
+        ],
+        [
+          "Read the harness registry nonblocking through a verified regular descriptor and reject oversized or unsupported data",
+          "det",
+          "scripts/lib/telemetry-install.js",
           ""
         ],
         [
