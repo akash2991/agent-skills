@@ -577,7 +577,7 @@
           "W12"
         ],
         [
-          "For each due artifact, use its last compatible landed inspection to scope the update, or inspect all mapped sources if evidence is missing. Start the model in a fresh worktree at the pushed tip",
+          "For each due artifact, list changes since its last compatible landed inspection, or all mapped sources when evidence is missing. Refuse unsupported source symlinks. Pass the scope in a temporary manifest in the model's private worktree at the pinned tip",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           "W12"
