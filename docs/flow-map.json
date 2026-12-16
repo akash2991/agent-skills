@@ -217,7 +217,7 @@
         [
           "Open the PR ready, never as a draft",
           "det",
-          "skills/git-workflow-and-versioning/scripts/merge-pr.js",
+          null,
           "P11"
         ],
         [
@@ -306,7 +306,7 @@
           "Ready (not a draft), one graded blast radius, CI green, no outstanding change request, and approved when high or the ticket asks",
           "det",
           "skills/git-workflow-and-versioning/scripts/merge-pr.js",
-          "P8 P10 P12 P17"
+          "P8 P10 P12 P17 L2"
         ],
         [
           "Merge commit, never squash, ticket id in the message",
@@ -332,7 +332,7 @@
           "Decide that the release should go out",
           "human",
           null,
-          "L2"
+          ""
         ],
         [
           "Pick the surface's semver bump from its Unreleased lines' impact",
@@ -443,10 +443,10 @@
           "M3"
         ],
         [
-          "Create the labels and templates",
+          "Create the labels once",
           "det",
           null,
-          "M6"
+          ""
         ]
       ]
     },
@@ -473,6 +473,12 @@
           "det",
           null,
           "M7"
+        ],
+        [
+          "Write the plan to tasks/plan.md as an index of the Linear ids",
+          "judgment",
+          null,
+          ""
         ],
         [
           "Settle the plan and the PRD; the user reviews only when asked",
@@ -536,7 +542,7 @@
           "Documents sit where W9–W11 say and are in the index",
           "det",
           null,
-          "W8 W9 W10"
+          "W8 W9 W10 W11"
         ],
         [
           "Rendered HTML sits beside its Markdown",
@@ -653,8 +659,8 @@
         [
           "Start the service in its own Docker project and seed data",
           "det",
-          null,
-          "DS3 DS5"
+          "skills/development-setup/scripts/agent-env.js",
+          "DS3 DS5 DS10"
         ]
       ]
     },
@@ -807,7 +813,7 @@
       "summary": "AGENTS.md gate: two independent reviewers, then a synthesis, on the models in models.json.",
       "steps": [
         [
-          "Flow-map artifact PR: merge --pr checks the published head, runs build-flow-map --check at it, confirms base and head again, then merges exactly that head without the double pass",
+          "Flow-map artifact PR: merge --pr checks the published head, runs build-flow-map --check at it, refuses a GitHub check that is not green, confirms base and head again, then merges exactly that head without the double pass",
           "det",
           "skills/documentation/scripts/artifact-sync.js",
           ""
@@ -1005,7 +1011,7 @@
           ""
         ],
         [
-          "Review models are config; no AGENTS.md names a model",
+          "Models and the artifact map are valid config; no AGENTS.md names a model",
           "det",
           "scripts/validate-models.js",
           ""
@@ -1023,7 +1029,31 @@
           ""
         ],
         [
-          "Every convention rule ID is cited by a flow step",
+          "The committed flow-map page matches its data",
+          "det",
+          "scripts/build-flow-map.js",
+          ""
+        ],
+        [
+          "Script and tracing regression tests",
+          "det",
+          ".github/workflows/checks.yml",
+          ""
+        ],
+        [
+          "Plugin manifests share one version",
+          "det",
+          "scripts/validate-versions.js",
+          ""
+        ],
+        [
+          "The plugin validates and installs, and its hook tests pass",
+          "det",
+          ".github/workflows/test-plugin-install.yml",
+          ""
+        ],
+        [
+          "Every P, M, DS, and L rule ID is cited by a flow step (run by hand, not in CI)",
           "det",
           "scripts/check-rule-coverage.js",
           ""
@@ -1077,6 +1107,12 @@
           "det",
           "scripts/agent-brain.js",
           ""
+        ],
+        [
+          "Refuse a pull before any write when a managed file needs reconciliation; keep the project's AGENTS.md section and models.json artifacts, and prune retired managed files",
+          "det",
+          "scripts/lib/pull-install.js",
+          ""
         ]
       ]
     },
@@ -1115,19 +1151,19 @@
         [
           "Inject the meta-skill at session start (the hook script exists but no host registers it)",
           "det",
-          null,
+          "hooks/session-start.sh",
           ""
         ],
         [
-          "Cache source reads before and after",
+          "Cache WebFetch reads, revalidating with the origin (opt-in; no host registers it)",
           "det",
-          null,
+          "hooks/sdd-cache-pre.sh",
           ""
         ],
         [
-          "Hide ignored code from simplification",
+          "Hide ignored code from simplification (opt-in; no host registers it)",
           "det",
-          null,
+          "hooks/simplify-ignore.sh",
           ""
         ],
         [
@@ -1142,7 +1178,7 @@
       "id": "dev-tracing",
       "name": "Development-session tracing",
       "area": "Brain upkeep",
-      "summary": "Pi and Claude sessions in an opted-in project become Langfuse observations: bounded local state, then a flushed outbox.",
+      "summary": "Pi and Claude sessions in an opted-in project, or a run given explicit consent, become Langfuse observations: bounded local state, then a flushed outbox.",
       "steps": [
         [
           "Resolve the Pi profile once (relative to the target, or expand tilde against the home directory); validate that profile and pass the same absolute path to all Pi subprocesses",
@@ -1151,9 +1187,27 @@
           ""
         ],
         [
+          "Opt a project in with pull --langfuse (metadata only unless full content is asked for): write the marker, register the Pi extension and Claude hooks, disable legacy exporters and install the pinned SDKs",
+          "det",
+          "scripts/lib/langfuse.js",
+          ""
+        ],
+        [
           "Recheck the tracing marker and project, local, and user settings (including absent files and inputs with no planned write) after version checks and cache preparation; account for preceding installer stages and stop on drift",
           "det",
           "scripts/lib/langfuse.js",
+          ""
+        ],
+        [
+          "Pi extension records turns, generations and tools from native events and delivers at settle and shutdown",
+          "det",
+          "runtime/langfuse/pi.js",
+          ""
+        ],
+        [
+          "Project each observation to the granted capture policy (metadata only, or bounded content with credentials redacted) before it is persisted and again before export",
+          "det",
+          "runtime/langfuse/privacy.cjs",
           ""
         ],
         [
@@ -1270,7 +1324,7 @@
       "id": "claude-tracing",
       "name": "Trace a Claude Code session",
       "area": "Infrastructure",
-      "summary": "Each hook event is processed in native order by a capped work process; tracing may drop data but never slows or blocks the session.",
+      "summary": "Each hook event is processed in native order by a capped work process; tracing may drop data, and a hook waits no longer than its cap.",
       "steps": [
         [
           "Hook entrypoint runs discovery in a child process group, kills it past the cap, and passes its deadline down",
@@ -1343,7 +1397,7 @@
         [
           "Verify ownership, modes and current Darwin ACLs on the directory chain and opened shard; allow verified deny-only ACLs and refuse grants or inconclusive checks",
           "det",
-          "runtime/telemetry/collect.cjs",
+          "runtime/telemetry/core.cjs",
           ""
         ],
         [
@@ -1408,6 +1462,12 @@
         ],
         [
           "Check history without target execution; require attributable in-scope session cwd even at the Git root, and positive non-Git evidence on both sides",
+          "det",
+          "scripts/agent-brain.js",
+          ""
+        ],
+        [
+          "Register a harness's hooks with onboard, probe them with a synthetic event unless disabled or unconsented, and report what the adapter does and does not record",
           "det",
           "scripts/agent-brain.js",
           ""
