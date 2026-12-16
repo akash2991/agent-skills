@@ -3,6 +3,8 @@ description: Adopt one persona for this session, optionally named in the argumen
 argument-hint: [persona] [request]
 ---
 
+If the request explicitly asks for a report-only codebase health check, direct the user to the isolated runner in `brownfield-adoption` and stop here, before persona bookkeeping, scope inspection or Linear intake.
+
 Read `AGENTS.md`. If `$ARGUMENTS` starts with a persona name from `agents/`, adopt that persona; the rest is the request. Otherwise classify the request in `$ARGUMENTS` (or ask for it) and adopt exactly one persona from `agents/`.
 
 Read the persona file. Load its skills (the `skills:` line, or the `Skills` line under its heading) from `skills/<name>/SKILL.md` as their triggers match, and its tools (the labels in the `Tools` line under its heading, or its `tools:`). Declare before any work:

@@ -2,6 +2,8 @@
 description: Adopt one persona for this session, optionally named in the arguments, and declare persona, skills, tools, model, harness, and effort before working
 ---
 
+If the request explicitly asks for a report-only codebase health check, direct the user to the isolated runner in `brownfield-adoption` and stop here, before persona bookkeeping, scope inspection or Linear intake.
+
 Read `AGENTS.md`. If the arguments start with a persona name from `agents/`, adopt that persona; the rest is the request. Otherwise classify the request (or ask for it) and adopt exactly one persona from `agents/`.
 
 Arguments: $@
