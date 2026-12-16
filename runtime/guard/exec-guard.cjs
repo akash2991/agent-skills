@@ -191,7 +191,7 @@ if (require.main === module) {
       const [repo, head, expectedHead] = args;
       const target = createdPRHook(repo, head, expectedHead);
       // W12 owns planning, published-tip checks, the lock, and once-per-head state (including Stop hooks).
-      if (target) detach([target.hook, 'hook', '--cwd', target.root, '--expect-branch', head, '--expect-head', expectedHead], { cwd: target.root });
+      if (target) detach([target.hook, 'hook', '--cwd', target.root, '--expect-repo', repo, '--expect-branch', head, '--expect-head', expectedHead], { cwd: target.root });
     } catch { /* Best effort, like W12's native hooks. */ }
   } else {
     process.exitCode = main([program, ...args]);

@@ -190,7 +190,7 @@ const SYNC_CLI = require.resolve('../skills/documentation/scripts/artifact-sync'
 
 // The real guard must see a GitHub origin, while every upload/receive uses the fixture's bare repository.
 const MANUAL_CLI = '.agents/skills/documentation/scripts/artifact-sync.js';
-function guardedHandoff(r, manual = false) {
+function guardedHandoff(r, manual = false, duringRead = '') {
   const bin = path.join(r.top, 'bin');
   fs.mkdirSync(bin);
   const put = (name, script) => {
@@ -198,9 +198,17 @@ function guardedHandoff(r, manual = false) {
     fs.writeFileSync(file, `#!/usr/bin/env node\n${script}`, { mode: 0o755 });
     return file;
   };
+  const transports = path.join(r.top, 'transports');
+  const prs = path.join(r.top, 'pr-requests');
   const ssh = put('fixture-ssh', `
-const args = /^(git-upload-pack|git-receive-pack) 'Owner\\/Repo\\.git'$/.exec(process.argv.at(-1));
-process.exitCode = args ? require('node:child_process').spawnSync(args[1], [${JSON.stringify(r.origin)}], { stdio: 'inherit' }).status : 1;
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const args = /^(git-upload-pack|git-receive-pack) '(Owner|Other)\\/Repo\\.git'$/.exec(process.argv.at(-1));
+if (!args) process.exit(1);
+fs.appendFileSync(${JSON.stringify(transports)}, args[1] + ' ' + args[2] + '\\n');
+if (args[1] === 'git-upload-pack') { ${duringRead} }
+const repo = args[2] === 'Owner' ? ${JSON.stringify(r.origin)} : ${JSON.stringify(path.join(r.top, 'other.git'))};
+process.exitCode = cp.spawnSync(args[1], [repo], { stdio: 'inherit' }).status;
 `);
   git(['remote', 'set-url', 'origin', 'git@github.com:Owner/Repo.git'], r.root);
   const calls = path.join(r.top, 'agent-calls');
@@ -212,7 +220,11 @@ const head = require('node:child_process').execFileSync('git', ['rev-parse', 'HE
 fs.appendFileSync(${JSON.stringify(calls)}, head);
 fs.writeFileSync('docs/map.md', 'updated by fake agent\\n');
 `);
-  put('gh', `console.log(process.argv[3] === 'list' ? '[]' : 'https://github.com/Owner/Repo/pull/1');\n`);
+  put('gh', `
+const args = process.argv.slice(2);
+if (process.env.BRAIN_ARTIFACT_SYNC) require('node:fs').appendFileSync(${JSON.stringify(prs)}, args[1] + ' ' + args[args.indexOf('--repo') + 1] + '\\n');
+console.log(args[1] === 'list' ? '[]' : 'https://github.com/Owner/Repo/pull/1');
+`);
   const guard = path.join(r.root, '.agent-brain/guard');
   fs.cpSync(path.resolve(__dirname, '../runtime/guard'), guard, { recursive: true });
   const installed = path.join(r.root, MANUAL_CLI);
@@ -239,7 +251,7 @@ process.exitCode = result.status ?? 1;
     assert.equal(result.stderr, '');
   };
   const handoff = (...identity) => exec('node', [MANUAL_CLI, 'handoff', ...identity]);
-  return { exec, create, handoff, trace, calls };
+  return { exec, create, handoff, trace, calls, prs, transports };
 }
 
 function readIfExists(file) {
@@ -263,7 +275,7 @@ for (const method of ['scoped gh', 'manual']) test(`duplicate ${method} handoffs
   const aReservation = fs.readFileSync(lock, 'utf8');
   const b = pushChange(r.root);
   const manual = method === 'manual';
-  const { exec, create, handoff, trace, calls } = guardedHandoff(r, manual);
+  const { exec, create, handoff, trace, calls, prs, transports } = guardedHandoff(r, manual);
   for (let i = 0; i < 2; i++) {
     if (!manual) create();
     else {
@@ -286,6 +298,8 @@ for (const method of ['scoped gh', 'manual']) test(`duplicate ${method} handoffs
     (readIfExists(trace).match(manual ? /artifact-sync: (?:started the artifact sync|\w+ already synced or attempted)/g : /handoff exited: 0/g) || []).length === 2 &&
     readState(r.root).synced === b && !fs.existsSync(lock));
   assert.deepEqual(readIfExists(calls).trim().split('\n'), [b]);
+  assert.deepEqual(readIfExists(transports).match(/git-receive-pack [^\n]+/g), ['git-receive-pack Owner']);
+  assert.equal(readIfExists(prs), 'list github.com/Owner/Repo\ncreate github.com/Owner/Repo\n');
   assert.equal(readState(r.root).attempted, b);
   const published = readState(r.root).published;
   assert.equal(git(['rev-parse', `${published}^`], r.root), b);
@@ -341,6 +355,64 @@ test('only scoped helpers wait, and they exit on a newer head, a different check
     assert.equal(fs.readFileSync(lock, 'utf8'), reservation, 'the waiter never takes over the old reservation');
     assert.equal(readIfExists(calls), '');
   }
+});
+
+test('real create shim abandons the waiting head if only the push destination changes before release', async () => {
+  const r = repo();
+  sync.hook(r.root, {}, fakeLaunch([])); // A is reserved and marked attempted.
+  const b = pushChange(r.root);
+  const { create, trace, calls, prs, transports } = guardedHandoff(r);
+  create();
+  await waitFor('detached B helper to wait', () => readIfExists(trace).includes('waiting for the active sync'));
+  git(['remote', 'set-url', '--push', 'origin', 'git@github.com:Other/Repo.git'], r.root);
+  fs.unlinkSync(stateFile(r.root, 'lock'));
+  await waitFor('detached B helper to finish', () => readIfExists(trace).includes('handoff exited: 0'));
+  assert.match(readIfExists(trace), /origin does not match/);
+  assert.doesNotMatch(readIfExists(trace), /started the artifact sync/);
+  assert.equal(readState(r.root).attempted, r.head, `the waiting ${b} must not be marked attempted`);
+  for (const file of [calls, prs, transports]) assert.equal(readIfExists(file), '');
+});
+
+test('a detached worker does not adopt the repository it finds when it starts', () => {
+  const r = repo();
+  const { exec, calls, transports, prs } = guardedHandoff(r);
+  const incomplete = exec(process.execPath, [SYNC_CLI, 'hook', '--cwd', r.root, '--expect-branch', BRANCH, '--expect-head', r.head]);
+  assert.match(incomplete.stderr, /needs its repository, branch and head/);
+  assert.ok(!fs.existsSync(stateFile(r.root, 'json')));
+  const launches = [];
+  assert.match(sync.hook(r.root, {}, fakeLaunch(launches), { repo: 'Owner/Repo', branch: BRANCH, head: r.head }), /started/);
+  git(['remote', 'set-url', 'origin', 'git@github.com:Other/Repo.git'], r.root);
+  const worker = exec(process.execPath, launches[0].args);
+  assert.equal(worker.status, 1);
+  assert.match(worker.stderr, /origin does not match/);
+  assert.ok(!fs.existsSync(stateFile(r.root, 'lock')));
+  for (const file of [calls, prs, transports]) assert.equal(readIfExists(file), '');
+});
+
+for (const manual of [false, true]) test(`${manual ? 'manual' : 'automatic'} worker keeps all publication I/O pinned across a late remote change`, async () => {
+  const r = repo();
+  const replacement = path.join(r.top, 'other.git');
+  git(['clone', '--bare', '-q', r.origin, replacement], r.top); // Same branch and SHA, writable.
+  const moved = path.join(r.top, 'moved');
+  const { create, handoff, prs, transports } = guardedHandoff(r, manual, `
+// While serving the worker's live-tip read after editing, replace origin and redirect bare URLs.
+// Rechecking origin before push alone, or passing a URL through Git's rewriting twice, is unsafe.
+if (fs.existsSync(${JSON.stringify(path.join(r.top, 'agent-calls'))}) && !fs.existsSync(${JSON.stringify(moved)})) {
+  const set = (key, value) => cp.execFileSync('git', ['config', '--file', ${JSON.stringify(path.join(r.root, '.git/config'))}, key, value]);
+  const other = 'git@github.com:Other/Repo.git';
+  set('remote.origin.url', other);
+  set('url.' + other + '.insteadOf', 'git@github.com:Owner/Repo.git');
+  fs.writeFileSync(${JSON.stringify(moved)}, 'moved');
+}`);
+  if (manual) assert.equal(handoff('Owner/Repo', 'Owner/Repo', BRANCH, r.head).status, 0);
+  else create();
+  await waitFor('the worker to finish after the destination changed', () => fs.existsSync(moved) && !fs.existsSync(stateFile(r.root, 'lock')));
+  assert.doesNotMatch(readIfExists(transports), /Other/);
+  assert.equal(git(['for-each-ref', '--format=%(objectname)', `refs/heads/${BRANCH}-artifacts`], replacement), '');
+  assert.equal(readIfExists(prs), 'list github.com/Owner/Repo\ncreate github.com/Owner/Repo\n');
+  const commit = git(['rev-parse', `refs/heads/${BRANCH}-artifacts`], r.origin);
+  assert.equal(git(['rev-parse', `${commit}^`], r.origin), r.head);
+  assert.equal(readState(r.root).published, commit);
 });
 
 test('a failed worker launch records the error and releases only its reservation', () => {

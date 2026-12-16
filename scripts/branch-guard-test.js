@@ -548,7 +548,7 @@ test('W12 fires after successful gh create without waiting, preserves gh status/
   fs.writeFileSync(hook, `
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
-assert.deepEqual(process.argv.slice(2), ['hook', '--cwd', ${JSON.stringify(root)}, '--expect-branch', 'topic', '--expect-head', ${JSON.stringify(git('rev-parse', 'HEAD'))}]);
+assert.deepEqual(process.argv.slice(2), ['hook', '--cwd', ${JSON.stringify(root)}, '--expect-repo', 'Owner/Repo', '--expect-branch', 'topic', '--expect-head', ${JSON.stringify(git('rev-parse', 'HEAD'))}]);
 fs.appendFileSync(${JSON.stringify(started)}, 'started\\n');
 const fallback = setTimeout(() => process.exit(99), 10000);
 const timer = setInterval(() => {

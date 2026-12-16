@@ -245,8 +245,22 @@ function originRepo(root) {
   return m[1];
 }
 
-function remoteTip(root, branch) {
-  const out = tryGit(['ls-remote', 'origin', `refs/heads/${branch}`], root);
+// For a PR handoff, address the captured transports, not the mutable named origin. get-url has
+// already applied Git's URL rewrites. Use one-use aliases so Git expands to those exact URLs once,
+// rather than rewriting them a second time. An explicit pushurl also disables pushInsteadOf.
+function publicationRemote(destination) {
+  if (!destination) return { name: 'origin', config: [] }; // Native finish / unscoped run.
+  const name = `w12-${crypto.randomUUID()}`;
+  const config = [];
+  for (const [key, url] of Object.entries(destination)) {
+    const alias = `${name}:${key}`;
+    config.push('-c', `remote.${name}.${key}=${alias}`, '-c', `url.${url}.insteadOf=${alias}`);
+  }
+  return { name, config };
+}
+
+function remoteTip(root, branch, remote) {
+  const out = tryGit([...remote.config, 'ls-remote', remote.name, `refs/heads/${branch}`], root);
   return out ? out.split(/\s/)[0] : '';
 }
 
@@ -283,18 +297,25 @@ function attemptedTip(state, head) {
   }
 }
 
-// For a manual PR handoff both fetch and *all* push destinations must identify one GitHub repo.
-// Anchor the whole URL: local paths, lookalike hosts and multiple remote URLs are ambiguous here.
-function scopeMismatch(root, branch, head, expected) {
+// Both fetch and push must name the created PR's GitHub repo. Local paths, lookalike hosts
+// and multiple remote URLs are ambiguous. Keep the exact verified transports for the worker.
+function checkoutScope(root, branch, head, expected) {
+  const destination = {};
   if (expected.repo) {
     const url = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9-]+\/[a-z0-9_.-]+?)(?:\.git)?\/?$/i;
-    for (const flags of [[], ['--push']]) {
+    for (const [key, flags] of [['url', []], ['pushurl', ['--push']]]) {
       const dest = tryGit(['remote', 'get-url', ...flags, '--all', 'origin'], root);
-      if (url.exec(dest || '')?.[1].toLowerCase() !== expected.repo.toLowerCase()) return 'origin does not match the PR repository';
+      if (url.exec(dest || '')?.[1].toLowerCase() !== expected.repo.toLowerCase()) return { skip: 'origin does not match the PR repository' };
+      destination[key] = dest;
     }
-    if (tryGit(['rev-parse', '--verify', 'HEAD^{commit}'], root) !== expected.head) return 'the checkout moved since PR creation';
+    if (tryGit(['rev-parse', '--verify', 'HEAD^{commit}'], root) !== expected.head) return { skip: 'the checkout moved since PR creation' };
   }
-  if ((expected.branch && expected.branch !== branch) || (expected.head && expected.head !== head)) return 'the checkout moved since PR creation';
+  if ((expected.branch && expected.branch !== branch) || (expected.head && expected.head !== head)) return { skip: 'the checkout moved since PR creation' };
+  return { destination: expected.repo ? destination : null };
+}
+
+function currentScope(root, expected) {
+  return checkoutScope(root, tryGit(['branch', '--show-current'], root), pushedHead(root, expected.branch), expected);
 }
 
 function checkoutTarget(cwd, env, expected) {
@@ -307,8 +328,8 @@ function checkoutTarget(cwd, env, expected) {
   if (branch === main || branch === 'main' || branch.endsWith(SUFFIX)) return { skip: `branch ${branch} is not a code branch` };
   // Only published code is synced: the remote-tracking tip, never local commits that are not pushed yet.
   const head = pushedHead(root, branch);
-  const mismatch = scopeMismatch(root, branch, head, expected);
-  if (mismatch) return { skip: mismatch };
+  const scope = checkoutScope(root, branch, head, expected);
+  if (scope.skip) return scope;
   if (!head) return { skip: `${branch} is not on origin yet` };
   return { root, branch, head };
 }
@@ -359,7 +380,8 @@ function tryHook(cwd, env, launch, expected) {
     try {
       const log = fs.openSync(path.join(p.dir, `${safeName(p.branch)}.log`), 'a');
       try {
-        const child = launch(process.execPath, [__filename, 'run', '--root', p.root, '--branch', p.branch, '--base', p.base, '--head', p.head, '--token', token],
+        const child = launch(process.execPath, [__filename, 'run', '--root', p.root, '--branch', p.branch, '--base', p.base, '--head', p.head, '--token', token,
+          ...(expected.repo ? ['--expect-repo', expected.repo] : [])],
           { cwd: p.root, detached: true, stdio: ['ignore', log, log], env: { ...env, [ENV_FLAG]: '1' } });
         child.once('error', () => {}); // Spawn failures emit asynchronously even when there is no child pid.
         if (!child.pid) throw new Error('could not start the artifact sync process');
@@ -390,8 +412,8 @@ async function scopedHook(cwd, env, expected) {
     console.error(`artifact-sync: waiting for the active sync before trying ${head.slice(0, 7)}`);
     for (;;) {
       await new Promise(resolve => setTimeout(resolve, HANDOFF_POLL_MS));
-      const mismatch = scopeMismatch(root, tryGit(['branch', '--show-current'], root), pushedHead(root, branch), expected);
-      if (mismatch) return mismatch;
+      const scope = currentScope(root, expected);
+      if (scope.skip) return scope.skip;
       const attempted = attemptedTip(readState(dir, branch), head);
       if (attempted) return attempted;
       const held = lockStatus(lock);
@@ -776,20 +798,27 @@ function artifactContext(cwd, file) {
 // The run owns the lock from its first check to its last state write, and works only from <head>, the code branch's
 // tip on origin: it re-checks that tip, builds one commit on it in a fresh worktree, validates that exact commit, and
 // pushes it to <branch>-artifacts without overwriting anything it did not publish itself.
-function run({ root, branch, head, token }, deps = {}) {
+function run({ root, branch, head, token, expectRepo }, deps = {}) {
   const exec = deps.spawnSync || spawnSync;
   const dir = stateDir(root);
   const lock = path.join(dir, `${safeName(branch)}.lock`);
   claimLock(lock, token);
   let wt = null;
   try {
+    const verifyScope = () => {
+      if (!expectRepo) return null;
+      const scope = currentScope(root, { repo: expectRepo, branch, head });
+      if (scope.skip) throw new Error(scope.skip);
+      return scope.destination;
+    };
+    const remote = publicationRemote(verifyScope());
     const state = readState(dir, branch);
     if (state.synced === head) return `${head.slice(0, 7)} is already synced`;
     const base = baselineFor(root, state, head);
     if (!base) throw new Error(`cannot establish where ${branch}'s outstanding artifact work starts (no recorded baseline and no default branch ref); fetch the default branch and retry`);
     const keep = settled(root, state, head) ? { baseline: head } : {};
     if (state.published && state.publishedFor && settled(root, state, head) && base !== state.baseline) writeState(dir, branch, { baseline: base });
-    const tipOf = deps.remoteTip || (b => remoteTip(root, b));
+    const tipOf = deps.remoteTip || (b => remoteTip(root, b, remote));
     const checkTip = () => {
       const live = tipOf(branch);
       if (live !== head) throw new Error(`${branch} is at ${live ? live.slice(0, 7) : 'nothing'} on origin, not ${head.slice(0, 7)}; the next agent finish syncs it`);
@@ -816,7 +845,7 @@ function run({ root, branch, head, token }, deps = {}) {
       writeState(dir, branch, { synced: head, ...keep, pending: [], error: null });
       return 'artifacts already current';
     }
-    const repo = deps.repo || originRepo(root);
+    const repo = expectRepo ? `github.com/${expectRepo}` : deps.repo || originRepo(root);
     // One path per line for paged readers, no path list in argv. Exclusive creation never clobbers a checkout
     // file. Receipts come from the caller's own data, not a manifest returned or modified by the updater.
     const manifest = `w12-inspection-${crypto.randomUUID()}.json`;
@@ -874,10 +903,11 @@ function run({ root, branch, head, token }, deps = {}) {
     if (committedInspection(wt.dir, commit) !== inspectionValue(receipt)) throw new Error('the committed inspection receipt is missing, ambiguous, or changed; not pushed');
     if (git(['rev-parse', `${commit}^{tree}`], wt.dir) !== tree) throw new Error('the artifact tree changed during commit; not pushed');
     // <branch>-artifacts is replaced only when it is absent or still holds what this clone last published.
-    checkTip(); // the code branch may have moved while the agent worked
+    verifyScope(); // If the checkout moved while the agent worked, abandon the scoped publication.
+    checkTip(); // A later origin edit cannot redirect these requests or the push.
     const current = tipOf(name);
     if (current && current !== state.published) throw new Error(`${name} on origin is at ${current.slice(0, 7)}, which this sync did not publish; not overwritten`);
-    (deps.push || (() => git(['push', '--quiet', `--force-with-lease=refs/heads/${name}:${current}`, 'origin', `${commit}:refs/heads/${name}`], wt.dir)))(commit, current);
+    (deps.push || (() => git([...remote.config, 'push', '--quiet', `--force-with-lease=refs/heads/${name}:${current}`, remote.name, `${commit}:refs/heads/${name}`], wt.dir)))(commit, current);
     // A landed mixed publication is not a branch-wide baseline. A future run may recheck healthy
     // artifacts, but must retry omitted ones even if their original triggering change has disappeared.
     writeState(dir, branch, { published: commit, publishedFor: skipped.length ? null : head,
@@ -1042,7 +1072,9 @@ async function main(argv) {
       if (!cwd) { try { cwd = JSON.parse(await readStdin() || '{}').cwd; } catch { /* no payload */ } }
       cwd ||= process.cwd();
       const expected = { repo: option(args, '--expect-repo'), branch: option(args, '--expect-branch'), head: option(args, '--expect-head') };
-      const message = expected.branch && expected.head ? await scopedHook(cwd, process.env, expected) : hook(cwd, process.env, spawn, expected);
+      const scoped = Object.keys(expected).some(k => args.includes(`--expect-${k}`));
+      if (scoped && Object.values(expected).some(v => !v)) throw new Error('a PR handoff needs its repository, branch and head');
+      const message = scoped ? await scopedHook(cwd, process.env, expected) : hook(cwd);
       console.error(`artifact-sync: ${message}`);
     } catch (err) { console.error(`artifact-sync: ${err.message}`); }
     if (jsonOut) process.stdout.write('{}\n');
@@ -1068,7 +1100,7 @@ async function main(argv) {
     const opts = { root: option(args, '--root'), branch: option(args, '--branch'), base: option(args, '--base'), head: option(args, '--head') };
     const token = option(args, '--token');
     if (Object.values(opts).some(v => !v)) { console.error('run needs --root, --branch, --base and --head'); return 2; }
-    try { console.log(`${new Date().toISOString()} ${run({ ...opts, token })}`); return 0; }
+    try { console.log(`${new Date().toISOString()} ${run({ ...opts, token, expectRepo: option(args, '--expect-repo') })}`); return 0; }
     catch (err) { console.error(`${new Date().toISOString()} artifact sync failed: ${err.message}`); return 1; }
   }
   if (cmd === 'scope') {
