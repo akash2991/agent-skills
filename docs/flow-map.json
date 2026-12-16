@@ -1293,6 +1293,12 @@
           ""
         ],
         [
+          "Verify candidate Codex collector bytes against pins in the approved command before reading native input; decline if verification fails",
+          "det",
+          "scripts/lib/telemetry-install.js",
+          ""
+        ],
+        [
           "Normalize native events to metadata; classify Git from a verified subcommand slot, count dispatch attempts only, and keep Pi's final reported tool status",
           "det",
           "runtime/telemetry/core.cjs",
@@ -1311,7 +1317,7 @@
           ""
         ],
         [
-          "Preserve owner and same-checkout branch attribution across child or sparse events; count continuations and compactions only from native evidence, and report only unconfirmed launch matches",
+          "Preserve owner and branch attribution across child or sparse events, keep same-tab ticket evidence while Git wins, count continuations and compactions from native evidence, and report only unconfirmed launch matches",
           "det",
           "runtime/telemetry/read.cjs",
           ""

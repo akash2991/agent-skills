@@ -3,7 +3,7 @@
 // Reading factory telemetry: the events of the last days, and one summary per agent session. Plain arithmetic over
 // the lines core.cjs wrote; anything a harness cannot report stays absent instead of becoming a zero.
 
-const { REGISTRY, readDay, sessionLocation, hasToolOutcomeSignal, allowedToolMetadata } = require('./core.cjs');
+const { REGISTRY, readDay, sessionLocation, hasToolOutcomeSignal, allowedToolMetadata, ticketIn } = require('./core.cjs');
 
 const DAY = 24 * 3600 * 1000;
 const SPAWN_LEAD_MS = 10 * 60 * 1000;
@@ -115,9 +115,9 @@ function updateAttribution(session, event) {
   const branchChanged = location && event.branch && session.branch !== event.branch;
   const tabChanged = event.tab && session.tab && event.tab !== session.tab;
   const sameTab = event.tab && event.tab === session.tab;
-  const tabTicketless = sameTab && event.tabTicketless === true;
+  if (tabChanged || (sameTab && event.tabTicketless === true)) delete session.tabTicket;
   if ((session.ticketFrom === 'branch' && (checkoutChanged || branchAbsent || branchChanged)) ||
-    (session.ticketFrom === 'worktree' && checkoutChanged) || (session.ticketFrom === 'tab' && (tabChanged || tabTicketless))) {
+    (session.ticketFrom === 'worktree' && checkoutChanged)) {
     delete session.ticket;
     delete session.ticketFrom;
   }
@@ -126,12 +126,16 @@ function updateAttribution(session, event) {
     delete session.personaFrom;
   }
   if (!location) return;
+  // A Git winner must not consume the last observation from this tab. Older events supply tab
+  // evidence only if they explicitly named it as the winning source and identified the tab.
+  const tabTicket = event.tabTicket ?? (event.ticketFrom === 'tab' ? event.ticket : undefined);
+  if (event.tab && !event.tabTicketless && tabTicket && ticketIn(tabTicket) === tabTicket) session.tabTicket = tabTicket;
   for (const key of ['project', 'root', 'branch', 'sessionCwd']) {
     if (event[key]) session[key] = event[key];
     else if (checkoutChanged || (key === 'branch' && branchAbsent)) delete session[key];
   }
-  // A worktree or tab fallback is useful on its own, but cannot replace a still-valid branch ticket.
-  if (event.ticket && (session.ticketFrom !== 'branch' || event.ticketFrom === 'branch')) {
+  // A worktree fallback cannot replace a still-valid branch ticket. The tab cache is lower priority than both.
+  if (event.ticket && event.ticketFrom !== 'tab' && (session.ticketFrom !== 'branch' || event.ticketFrom === 'branch')) {
     session.ticket = event.ticket;
     if (event.ticketFrom) session.ticketFrom = event.ticketFrom;
     else delete session.ticketFrom;
@@ -301,7 +305,8 @@ function summarize(events) {
       if (unknown || firstInvocation !== null) { delete s.prompts; delete s.promptGapMs; }
     }
     if (s.unprovenTurns) delete s.turns;
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations', 'firstStopSeen', 'unprovenTurns']) delete s[key];
+    if (!s.ticket && s.tabTicket) { s.ticket = s.tabTicket; s.ticketFrom = 'tab'; }
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations', 'firstStopSeen', 'unprovenTurns', 'tabTicket']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }

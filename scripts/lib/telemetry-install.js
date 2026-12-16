@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
 const { checkout, hasToolOutcomeSignal, physicalDirectory } = require('../../runtime/telemetry/core.cjs');
@@ -132,7 +133,101 @@ function nonGitCommand(name, entry) {
     `if [ -n "$a" ]; then f="$a"/${TELEMETRY_PATH}/collect.cjs; ${runCollector(name)}; fi; ${noOp(entry)}`;
 }
 
-function hookCommand(name, entry, dir, target) {
+// Included literally in the approved command. Location scanners nominate a candidate, but only
+// the release digests in the command authorize its bytes. No candidate module resolves dependencies.
+function verifiedCodexSources(file, collectHash, coreHash, fs = require('node:fs')) {
+  const { dirname, join } = require('node:path');
+  const { createHash } = require('node:crypto');
+  const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+  if (!O_NONBLOCK || !O_NOFOLLOW) return null;
+  const limit = 512 * 1024;
+  const read = (path, hash) => {
+    const before = fs.lstatSync(path);
+    if (!before.isFile() || before.size < 1 || before.size > limit) return null;
+    const fd = fs.openSync(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino || stat.size < 1 || stat.size > limit) return null;
+      const buffer = Buffer.alloc(stat.size + 1);
+      if (fs.readSync(fd, buffer, 0, buffer.length, 0) !== stat.size) return null;
+      const bytes = buffer.subarray(0, stat.size);
+      return createHash('sha256').update(bytes).digest('hex') === hash ? bytes : null;
+    } finally { fs.closeSync(fd); }
+  };
+  try {
+    const collect = read(file, collectHash);
+    const core = collect && read(join(dirname(file), 'core.cjs'), coreHash);
+    return core ? { collect, core } : null;
+  } catch { return null; }
+}
+
+function startVerifiedCodex(verify) {
+  const [file, name, collectHash, coreHash, adapter] = process.argv.slice(1);
+  const sources = verify(file, collectHash, coreHash);
+  if (!sources) return; // No candidate code or stdin reader has run.
+  const { compileFunction } = require('node:vm');
+  const registry = { harnesses: { [name]: JSON.parse(Buffer.from(adapter, 'base64url').toString('utf8')) } };
+  const load = (bytes, imports) => {
+    const module = { exports: {} };
+    compileFunction(bytes.toString('utf8').replace(/^#![^\n]*/, ''), ['require', 'module'])(imports, module);
+    return module.exports;
+  };
+  const core = load(sources.core, id => {
+    if (id === './harnesses.json') return registry;
+    if (['node:fs', 'node:os', 'node:path', 'node:child_process'].includes(id)) return require(id);
+    throw new Error('Unexpected Codex runtime import');
+  });
+  load(sources.collect, id => {
+    if (id === './core.cjs') return core;
+    throw new Error('Unexpected Codex collector import');
+  });
+}
+
+const codexVerifier = `(${startVerifiedCodex})(${verifiedCodexSources});`;
+const verifiedPrefix = name => `NODE_OPTIONS= NODE_PATH= command node -e ${shellQuote(codexVerifier)} -- "$f" ${shellQuote(name)} `;
+// Empty and relative PATH entries make the turn directory an executable lookup location.
+const codexPathGuard = entry => 'q=${PATH-}; while :; do case "${q%%:*}" in /*) ;; *) ' + noOp(entry) +
+  '; exit 0;; esac; case "$q" in *:*) q=${q#*:};; *) break;; esac; done; ';
+const isolatedLocators = [
+  [SOURCE_GIT_ROOT, '"$(command git rev-parse --show-toplevel </dev/null 2>/dev/null)"'],
+  ['then grep -Fq ', 'then command grep -Fq '],
+  [' "$c" 2>/dev/null; case $? in ', ' "$c" </dev/null 2>/dev/null; case $? in '],
+];
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const builtInPins = ['collect.cjs', 'core.cjs'].map(file => digest(fs.readFileSync(path.join(__dirname, '../../runtime/telemetry', file))));
+
+// The locator itself follows the quoted placement. Never rewrite a look-alike inside a path.
+function rewriteCodexLocators(location, name, reverse = false) {
+  const pairs = location.startsWith(`: agent-brain-telemetry:${name}:non-git;`) ? isolatedLocators.slice(1) : isolatedLocators.slice(0, 1);
+  for (const pair of pairs) {
+    const [from, to] = reverse ? [...pair].reverse() : pair;
+    const i = location.lastIndexOf(from);
+    if (i >= 0) location = location.slice(0, i) + to + location.slice(i + from.length);
+  }
+  return location;
+}
+
+function pinCodexCommand(command, name, entry) {
+  const args = [...builtInPins, Buffer.from(JSON.stringify(entry)).toString('base64url')].map(shellQuote).join(' ');
+  const unpinned = `node "$f" ${name} >/dev/null`;
+  const i = command.lastIndexOf(unpinned);
+  if (i < 0) throw new Error('Cannot pin the Codex telemetry launcher');
+  const location = rewriteCodexLocators(command.slice(0, i), name);
+  return `${codexPathGuard(entry)}${location}${verifiedPrefix(name)}${args} >/dev/null${command.slice(i + unpinned.length)}`;
+}
+
+function stripCodexPin(command, name, entry) {
+  const prefix = verifiedPrefix(name), guard = codexPathGuard(entry);
+  const i = command.lastIndexOf(prefix);
+  if (i < 0 || !command.startsWith(guard)) return command;
+  const rest = command.slice(i + prefix.length);
+  const args = /^'[a-f0-9]{64}' '[a-f0-9]{64}' '[A-Za-z0-9_-]+'(?= >\/dev\/null)/.exec(rest);
+  if (!args) return command;
+  const location = rewriteCodexLocators(command.slice(guard.length, i), name, true);
+  return `${location}node "$f" ${name}${rest.slice(args[0].length)}`;
+}
+
+function unpinnedHookCommand(name, entry, dir, target) {
   if (entry.layout === 'installation' && dir === TELEMETRY_PATH) {
     // Codex launches from the session cwd, not the hook file. Bind to a checkout-relative placement so
     // root and nested installs use different commands but a clone or linked worktree uses identical settings.
@@ -147,24 +242,30 @@ function hookCommand(name, entry, dir, target) {
   return `r=${root}; f="$r"/${dir}/collect.cjs; if [ -n "$r" ]; then ${runCollector(name)}; fi; ${noOp(entry)}`;
 }
 
+function hookCommand(name, entry, dir, target) {
+  const command = unpinnedHookCommand(name, entry, dir, target);
+  return usesCodexSchema(name, entry) ? pinCodexCommand(command, name, entry) : command;
+}
+
 function ownsHook(hook, name, entry, target) {
   if (hook?.type !== 'command' || typeof hook.command !== 'string') return false;
+  const command = usesCodexSchema(name, entry) ? stripCodexPin(hook.command, name, entry) : hook.command;
   for (const dir of [SOURCE_PATH, TELEMETRY_PATH]) {
-    if (hook.command === hookCommand(name, entry, dir, target)) return true;
+    if (command === unpinnedHookCommand(name, entry, dir, target)) return true;
     // Recognize only the exact old launchers for this harness, not other commands of a similar shape.
     const root = entry.layout === 'config-dir' ? configRoot(entry) : name === 'claude' ? '"$CLAUDE_PROJECT_DIR"' : SOURCE_GIT_ROOT;
-    if (hook.command === `f=${root}/${dir}/collect.cjs; if [ -f "$f" ]; then node "$f" ${name}; else ${noOp(entry)}; fi`) return true;
+    if (command === `f=${root}/${dir}/collect.cjs; if [ -f "$f" ]; then node "$f" ${name}; else ${noOp(entry)}; fi`) return true;
   }
   if (entry.layout !== 'installation') return false;
-  if (hook.command === nonGitCommand(name, entry)) return true;
+  if (command === nonGitCommand(name, entry)) return true;
   // Accept only a complete generated launcher around one canonical quoted path. This also allows an
   // older host-bound launcher or an install moved within a checkout to be replaced in place.
   for (const [prefix, suffix, validPath] of [
     [anchoredPrefix(name), anchoredSuffix(name, entry), path.isAbsolute],
     [gitPrefix(name), gitSuffix(name, entry), value => value === '.' || (!path.posix.isAbsolute(value) && value.split('/').every(part => part && part !== '.' && part !== '..'))],
   ]) {
-    if (!hook.command.startsWith(prefix) || !hook.command.endsWith(suffix)) continue;
-    const quoted = hook.command.slice(prefix.length, -suffix.length);
+    if (!command.startsWith(prefix) || !command.endsWith(suffix)) continue;
+    const quoted = command.slice(prefix.length, -suffix.length);
     const placement = quoted.slice(1, -1).replaceAll("'\\''", "'");
     if (validPath(placement) && shellQuote(placement) === quoted) return true;
   }
@@ -486,4 +587,4 @@ function coverage(entry) {
   return { reports, missing };
 }
 
-module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, planHarnessDefinition, coverage };
+module.exports = { TELEMETRY_PATH, SOURCE_PATH, ANTIGRAVITY_NAME, readRegistry, resolveTargetDirectory, telemetryDir, hookCommand, planTelemetry, applyTelemetry, probe, planHarnessDefinition, coverage, verifiedCodexSources };

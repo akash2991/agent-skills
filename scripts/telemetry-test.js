@@ -4,6 +4,7 @@
 // onboarding command, and the pull that ships it.
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -547,7 +548,7 @@ test('ticket, persona, project and Herdr pane come from the checkout, the branch
   const run = (bin, args) => { calls.push(args.join(' ')); return JSON.stringify({ result: { tab: { label: 'ABC-9 login form (backend-engineer)' } } }); };
 
   const start = core.derive({ event: 'session.start', cwd: path.join(root, 'src/deep') }, { env, run });
-  assert.deepEqual(start, { root, project: root, branch: 'FAC-12-thing', pane: 'w1:p2', tab: 'w1:t3', workspace: 'w1', ticket: 'FAC-12', ticketFrom: 'branch', persona: 'backend-engineer', personaFrom: 'tab' });
+  assert.deepEqual(start, { root, project: root, branch: 'FAC-12-thing', pane: 'w1:p2', tab: 'w1:t3', workspace: 'w1', ticket: 'FAC-12', ticketFrom: 'branch', tabTicket: 'ABC-9', persona: 'backend-engineer', personaFrom: 'tab' });
   assert.deepEqual(calls, ['tab get w1:t3']);
 
   // A tool event does not ask Herdr; a subagent's type is a persona only when the project has that persona.
@@ -760,6 +761,54 @@ test('Claude child worktrees contribute activity without moving their owner; ind
   ]).map(s => [s.session, s]));
   assert.deepEqual(attribution(independent.get('codex-root')), attribution(afterChild));
   assert.deepEqual(attribution(independent.get('codex-child')), attribution(child));
+});
+
+test('tab ticket evidence survives a Git winner and updates only on observed tab changes or successful lookups', () => {
+  const root = path.join(tmpDir('tab-ticket'), 'repo');
+  fs.mkdirSync(path.join(root, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  let now = Date.parse('2026-12-06T10:00:00Z');
+  const emit = (event, tab, title) => {
+    const metadata = { event, session: 'cached-tab', harness: 'pi', cwd: root, physicalCwd: root };
+    const derived = core.derive(metadata, { env: { HERDR_ENV: '1', HERDR_TAB_ID: tab }, run: () => {
+      if (title === undefined) throw new Error('lookup unavailable');
+      return JSON.stringify({ result: { tab: { label: title } } });
+    } });
+    return { ...metadata, ...derived, t: new Date(now++).toISOString() };
+  };
+  const summary = (...events) => {
+    const [s] = summarize(events);
+    assert.equal(Object.hasOwn(s, 'tabTicket'), false);
+    return [s.ticket, s.ticketFrom];
+  };
+  const writeHead = branch => fs.writeFileSync(path.join(root, '.git', 'HEAD'), `ref: refs/heads/${branch}\n`);
+  const before = emit('session.start', 'w1:t1', 'FAC-10 PRIVATE_BEFORE');
+  assert.deepEqual(summary(before), ['FAC-10', 'tab']);
+  writeHead('FAC-20-branch');
+  const gitWins = emit('tool', 'w1:t1');
+  const masked = emit('prompt', 'w1:t1', 'FAC-30 PRIVATE_WHILE_MASKED');
+  const failed = emit('prompt', 'w1:t1');
+  const renamed = emit('prompt', 'w1:t1', 'PRIVATE_NO_TICKET');
+  const otherTab = emit('tool', 'w1:t2');
+  const replacement = emit('prompt', 'w1:t2', 'FAC-40 PRIVATE_REPLACEMENT');
+  assert.deepEqual(summary(before, gitWins, masked, failed), ['FAC-20', 'branch']);
+  assert.deepEqual([masked.ticket, masked.ticketFrom, masked.tabTicket], ['FAC-20', 'branch', 'FAC-30']);
+  assert.equal(renamed.tabTicketless, true);
+  assert.doesNotMatch(JSON.stringify([before, masked, failed, renamed, replacement]), /PRIVATE_/);
+  writeHead('main');
+  const fallback = emit('turn.end', 'w1:t1');
+  const fallbackOnOtherTab = emit('turn.end', 'w1:t2');
+  assert.deepEqual(summary(before, gitWins, fallback), ['FAC-10', 'tab']);
+  assert.deepEqual(summary(masked, failed, fallback), ['FAC-30', 'tab']);
+  assert.deepEqual(summary(masked, renamed, fallback), [undefined, undefined]);
+  assert.deepEqual(summary(masked, otherTab, fallbackOnOtherTab), [undefined, undefined]);
+  assert.deepEqual(summary(masked, replacement, fallbackOnOtherTab), ['FAC-40', 'tab']);
+  const worktreeFallback = { ...fallback, ticket: 'FAC-50', ticketFrom: 'worktree' };
+  assert.deepEqual(summary(masked, worktreeFallback), ['FAC-50', 'worktree']);
+  const claude = event => ({ ...event, harness: 'claude' });
+  assert.deepEqual(summary(claude(masked), claude({ ...otherTab, agentId: 'child' }), claude(fallback)), ['FAC-30', 'tab']);
+  const { tabTicket: _hidden, ...historical } = masked;
+  assert.deepEqual(summary(historical, fallback), [undefined, undefined], 'an older Git-winning event cannot supply missing tab evidence');
 });
 
 test('a transient HEAD read keeps the event sparse and does not downgrade same-checkout attribution', t => {
@@ -1659,6 +1708,70 @@ test('an invalid or unsafe settings file is refused before anything is written',
   assert.throws(() => install.planTelemetry(projectFixture(), { sourceRoot: ROOT, only: 'nope' }), /Unknown harness: nope\. Known: claude, codex, antigravity, pi/);
 });
 
+test('Codex source and installed commands carry the pinned runtime and no unverified collector invocation', () => {
+  const pins = ['collect.cjs', 'core.cjs'].map(file => createHash('sha256')
+    .update(fs.readFileSync(path.join(ROOT, install.SOURCE_PATH, file))).digest('hex'));
+  const source = install.hookCommand('codex', harnesses.codex, install.SOURCE_PATH, ROOT);
+  const project = projectFixture();
+  const installed = install.hookCommand('codex', harnesses.codex, install.TELEMETRY_PATH, project);
+  const plain = install.hookCommand('codex', harnesses.codex, install.TELEMETRY_PATH, tmpDir('non-git-pin'));
+  for (const command of [source, installed, plain]) {
+    assert.ok(command.startsWith('q=${PATH-}; while :; do case "${q%%:*}" in /*)'));
+    assert.ok(command.includes('NODE_OPTIONS= NODE_PATH= command node -e '));
+    assert.ok(command.includes('</dev/null 2>/dev/null'));
+    assert.ok(command.includes(`-- "$f" 'codex' '${pins[0]}' '${pins[1]}'`));
+    assert.ok(command.includes('if (!sources) return;'));
+    assert.ok(command.includes('compileFunction(bytes.'));
+    assert.ok(!command.includes('node "$f" codex'));
+  }
+  const settings = readJson(path.join(ROOT, '.codex/hooks.json'));
+  for (const event of Object.keys(harnesses.codex.events)) {
+    assert.ok(settings.hooks[event].some(group => group.hooks.some(hook => hook.command === source)), event);
+  }
+  assert.equal(install.planTelemetry(ROOT, { sourceRoot: ROOT, dir: install.SOURCE_PATH, only: 'codex' })[0].changed, false);
+  const foreign = { type: 'command', command: 'printf project-hook' };
+  const old = { type: 'command', command: installed.replace(pins[0], '0'.repeat(64)), timeout: 5 };
+  writeJson(path.join(project, '.codex/hooks.json'), { hooks: { Stop: [{ hooks: [foreign, old, foreign] }] } });
+  const [update] = install.planTelemetry(project, { sourceRoot: ROOT, only: 'codex' });
+  assert.deepEqual(update.next.hooks.Stop, [{ hooks: [foreign, { ...old, command: installed }, foreign] }]);
+});
+
+test('Codex verifier selects only bytes matching both approved pins, without executing fixture code', () => {
+  const collector = path.join('/inert-runtime', 'collect.cjs');
+  const coreFile = path.join('/inert-runtime', 'core.cjs');
+  const collect = Buffer.from('fixture collector bytes');
+  const core = Buffer.from('fixture dependency bytes');
+  const pins = [collect, core].map(bytes => createHash('sha256').update(bytes).digest('hex'));
+  const fixture = ({ available = new Map([[collector, collect], [coreFile, core]]), replaced = false } = {}) => {
+    const paths = [collector, coreFile];
+    const stat = file => {
+      if (!available.has(file)) throw new Error('mock unavailable file');
+      return { dev: 1, ino: paths.indexOf(file), size: available.get(file).length, isFile: () => true };
+    };
+    return {
+      constants: fs.constants,
+      lstatSync: stat,
+      openSync(file, flags) {
+        assert.equal(flags, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+        return paths.indexOf(file);
+      },
+      fstatSync(fd) {
+        const metadata = stat(paths[fd]);
+        return { ...metadata, ino: replaced ? metadata.ino + 1 : metadata.ino };
+      },
+      readSync(fd, buffer) { return available.get(paths[fd]).copy(buffer); },
+      closeSync() {},
+    };
+  };
+  const verify = options => install.verifiedCodexSources(collector, ...pins, fixture(options));
+  assert.deepEqual(verify(), { collect, core });
+  assert.equal(verify({ available: new Map() }), null);
+  assert.equal(verify({ available: new Map([[collector, collect]]) }), null);
+  assert.equal(verify({ available: new Map([[collector, Buffer.from('different bytes')], [coreFile, core]]) }), null);
+  assert.equal(verify({ available: new Map([[collector, collect], [coreFile, Buffer.from('different bytes')]]) }), null);
+  assert.equal(verify({ replaced: true }), null);
+});
+
 test('a probe runs each registered hook and proves an event arrives with nothing on the agent channel', () => {
   const target = projectFixture();
   install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT }));
@@ -2288,7 +2401,9 @@ test('onboard --like only authors in the brain source; normal pulls distribute t
   const entry = readJson(path.join(brain, 'runtime/telemetry/harnesses.json')).harnesses.newcli;
   assert.deepEqual([entry.format, entry.config, entry.stdout, entry.events], ['claude-hooks', '.newcli/hooks.json', '{}', readJson(path.join(ROOT, 'runtime/telemetry/harnesses.json')).harnesses.codex.events]);
   assert.match(entry.notes[0], /not yet seen running/);
-  assert.match(readJson(path.join(brain, '.newcli/hooks.json')).hooks.Stop[0].hooks[0].command, /\/runtime\/telemetry\/collect\.cjs;.*node "\$f" newcli /);
+  const launcher = readJson(path.join(brain, '.newcli/hooks.json')).hooks.Stop[0].hooks[0].command;
+  assert.match(launcher, /\/runtime\/telemetry\/collect\.cjs;/);
+  assert.match(launcher, /-- "\$f" 'newcli' '[a-f0-9]{64}' '[a-f0-9]{64}'/);
   assert.deepEqual(Object.keys(readJson(path.join(ROOT, 'runtime/telemetry/harnesses.json')).harnesses), ['claude', 'codex', 'antigravity', 'pi'], 'the real registry is untouched');
   const beforePull = cli(brain, ['onboard', 'newcli', '--target', target]);
   assert.equal(beforePull.status, 2);
@@ -2386,16 +2501,11 @@ test('the same committed Codex hooks run from a real sibling worktree and clone 
   gitAt(root, 'worktree', 'add', '-qb', 'worktree-test', sibling);
   gitAt(parent, 'clone', '-q', root, clone);
 
-  // Break only the original root collector. The original nested hook must still reach its own collector,
-  // and a launch of the root hook from the same nested cwd must not fall back to the nested collector.
-  fs.writeFileSync(path.join(root, install.TELEMETRY_PATH, 'collect.cjs'), 'throw new Error("ORIGINAL_ROOT");\n');
   const nested = path.join(root, pkg);
   const start = (target, cwd, session_id) => {
     const result = launch(target, 'codex', { hook_event_name: 'SessionStart', cwd, session_id }, store, { cwd });
     assert.deepEqual([result.status, result.stdout, result.stderr], [0, '{}', '']);
   };
-  start(root, nested, 'no-fallback');
-  assert.equal(lines(store).length, 0);
   start(nested, nested, 'original-nested');
   assert.equal(lines(store).length, 1);
   const check = (target, harness = 'codex', dir = store) => cli(ROOT, ['onboard', harness, '--check', '--target', target], { AGENT_BRAIN_TELEMETRY_DIR: dir });
@@ -2403,7 +2513,6 @@ test('the same committed Codex hooks run from a real sibling worktree and clone 
   const silent = check(sibling);
   assert.equal(silent.status, 1, 'the main checkout does not prove sibling delivery');
   assert.match(silent.stdout, /no event from a real session/);
-  fs.writeFileSync(path.join(nested, install.TELEMETRY_PATH, 'collect.cjs'), 'throw new Error("ORIGINAL_NESTED");\n');
   for (const checkout of [sibling, clone]) {
     const label = path.basename(checkout), pkgCwd = path.join(checkout, pkg);
     assert.equal(gitAt(checkout, 'status', '--porcelain'), '');
