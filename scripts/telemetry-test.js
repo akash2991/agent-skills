@@ -666,6 +666,33 @@ test('tab personas and their provenance follow observed tab changes and successf
   }
 });
 
+test('pinned adapters omit the optional Herdr lookup without discarding session activity', () => {
+  const cwd = checkoutFixture('FAC-57-pinned');
+  const store = tmpDir('pinned-herdr');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '1', HERDR_TAB_ID: 'w1:t1', PATH: '.:/inert-path' };
+  const calls = [];
+  const run = (...args) => { calls.push(args); return JSON.stringify({ result: { tab: { label: 'FAC-99 PRIVATE_LABEL (tester)' } } }); };
+  const adapters = [
+    ['codex', harnesses.codex],
+    ['codex-like', { ...harnesses.codex }],
+    ['claude-like', { ...harnesses.claude, layout: 'installation' }],
+  ];
+  for (const [name, entry] of adapters) for (const override of [{}, { HERDR_BIN_PATH: './inert-helper' }, { HERDR_BIN_PATH: '/inert/helper' }]) {
+    for (const hook_event_name of ['SessionStart', 'UserPromptSubmit']) {
+      const event = core.record(name, { hook_event_name, session_id: name, cwd }, { entry, env: { ...env, ...override }, run });
+      assert.ok(event, `${name} still records ${hook_event_name}`);
+      assert.equal(event.tab, 'w1:t1');
+      for (const key of ['tabTicket', 'tabTicketless', 'tabPersonaMissing', 'persona']) assert.equal(Object.hasOwn(event, key), false, key);
+      assert.notEqual(event.ticketFrom, 'tab');
+    }
+  }
+  assert.deepEqual(calls, [], 'pinned command adapters have no independently established Herdr executable');
+  assert.equal(lines(store).length, 18);
+  const comparison = core.record('claude', { hook_event_name: 'UserPromptSubmit', session_id: 'unpinned' }, { env, run });
+  assert.deepEqual([comparison.ticket, comparison.ticketFrom, comparison.persona], ['FAC-99', 'tab', 'tester']);
+  assert.equal(calls.length, 1, 'the comparison uses only the inert runner');
+});
+
 test('a linked worktree reports its own root and the main checkout as its project', () => {
   const { main, tree } = linkedWorktreeFixture();
   assert.deepEqual(core.checkout(main), { root: main, project: main, branch: 'FAC-12-owner' });
@@ -2234,6 +2261,52 @@ test('Pi delivery resolves an aliased native session cwd, not the launch checkou
   fs.symlinkSync(sibling, alias);
   assert.equal(check(sessionCwd).status, 0, 'uses the physical cwd captured at collection');
   assert.equal(check(nativeCwd).status, 1, 'retargeting the alias cannot move earlier delivery');
+});
+
+test('Git-root delivery requires attributable session location, not the process checkout fallback', () => {
+  const target = checkoutFixture('FAC-57-session'), other = checkoutFixture('FAC-58-other');
+  const descendant = path.join(target, 'src'), alias = path.join(other, 'workspace-alias');
+  fs.mkdirSync(descendant);
+  fs.symlinkSync(descendant, alias);
+  const store = tmpDir('missing-workspace-store');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0' };
+  const agy = (id, fields = {}) => core.record('antigravity', { hookEventName: 'SessionStart', conversationId: id, ...fields }, { env });
+  const before = process.cwd();
+  try {
+    process.chdir(target);
+    const missing = agy('missing');
+    const multiple = agy('multiple', { workspacePaths: [descendant, other] });
+    const claude = core.record('claude', { hook_event_name: 'SessionStart', session_id: 'no-native-cwd', workspacePaths: [descendant] }, { env });
+    for (const event of [missing, multiple, claude]) {
+      assert.ok(event, 'unattributable activity is still recorded');
+      for (const field of ['cwd', 'sessionCwd', 'physicalCwd', 'root', 'project', 'branch', 'gitState', 'ticket']) {
+        assert.equal(Object.hasOwn(event, field), false, field);
+      }
+    }
+    const codex = core.record('codex', { hook_event_name: 'SessionStart', session_id: 'native-codex', cwd: other }, { env });
+    assert.deepEqual([codex.cwd, codex.sessionCwd, codex.physicalCwd, codex.root], [other, target, target, target]);
+  } finally { process.chdir(before); }
+
+  const append = (session, fields = {}) => assert.ok(core.append({ event: 'session.start', harness: 'antigravity', session, root: target, ...fields }, { env }));
+  append('root-only');
+  append('out-of-scope', { cwd: other, physicalCwd: other });
+  append('legacy-alias', { cwd: alias });
+  const check = (name, dir = target) => cli(ROOT, ['onboard', name, '--check', '--target', dir], env);
+  const silent = check('antigravity');
+  assert.equal(silent.status, 1);
+  assert.match(silent.stdout, /no event from a real session/);
+  assert.equal(check('claude').status, 1);
+  assert.equal(check('codex', other).status, 1, 'tool cwd is not session location');
+  assert.match(check('codex').stdout, /^codex: 1 events from 1 sessions/);
+
+  const workspace = agy('native-workspace', { workspacePaths: [descendant] });
+  assert.deepEqual([workspace.cwd, workspace.physicalCwd, workspace.root], [descendant, descendant, target]);
+  append('legacy-native-cwd', { cwd: descendant });
+  for (const dir of [target, descendant]) {
+    const result = check('antigravity', dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^antigravity: 2 events from 2 sessions/);
+  }
 });
 
 test('non-Git delivery requires recorded checkout absence and a captured physical directory', () => {

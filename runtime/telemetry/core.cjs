@@ -304,17 +304,29 @@ function tabLabel(env, run = execFileSync) {
   } catch { return undefined; }
 }
 
+// Keep the helper-execution policy aligned with the installer, including generated adapters.
+function usesPinnedLauncher(harness, entry) {
+  return entry?.format === 'claude-hooks' &&
+    (entry.layout === 'installation' || harness === 'codex' || entry.hookSchema === 'codex-0.172.0');
+}
+
+function usesProcessSessionCwd(harness, entry) {
+  return harness === 'codex' || (entry?.format === 'claude-hooks' && entry.hookSchema === 'codex-0.172.0' && entry.sessionCwd === 'process');
+}
+
 // Older Codex records conflated tool cwd and session cwd. They still count as activity but cannot prove location.
-function sessionLocation(event, entry) {
-  const fromProcess = entry?.sessionCwd === 'process' || REGISTRY.harnesses[event.harness]?.sessionCwd === 'process';
+function sessionLocation(event, entry = REGISTRY.harnesses[event.harness]) {
+  const fromProcess = usesProcessSessionCwd(event.harness, entry);
   const cwd = fromProcess ? event.sessionCwd : event.cwd;
   if (fromProcess && (typeof cwd !== 'string' || !path.isAbsolute(cwd))) return null;
   return { cwd, root: event.root, physicalCwd: event.physicalCwd };
 }
 
-function derive(event, { env = process.env, run } = {}) {
+function derive(event, { env = process.env, run, entry = REGISTRY.harnesses[event.harness] } = {}) {
   const out = {};
-  const place = event.physicalCwd ? checkoutAt(event.physicalCwd) : checkout(event.sessionCwd || event.cwd || process.cwd());
+  const location = sessionLocation(event, entry);
+  const physical = location?.physicalCwd;
+  const place = checkoutAt(typeof physical === 'string' && path.isAbsolute(physical) ? physical : physicalDirectory(location?.cwd));
   if (place.root) out.root = place.root;
   if (place.project) out.project = place.project;
   if (place.branch) out.branch = place.branch;
@@ -322,7 +334,9 @@ function derive(event, { env = process.env, run } = {}) {
   for (const [key, variable] of [['pane', 'HERDR_PANE_ID'], ['tab', 'HERDR_TAB_ID'], ['workspace', 'HERDR_WORKSPACE_ID']]) {
     if (PANE.test(env[variable] || '')) out[key] = env[variable];
   }
-  const label = ['session.start', 'prompt'].includes(event.event) ? tabLabel(env, run) : undefined;
+  // Runtime pins do not authorize an optional executable. Pinned adapters have no independently
+  // established Herdr helper, so do not look one up through cwd, PATH, or a path override.
+  const label = !usesPinnedLauncher(event.harness, entry) && ['session.start', 'prompt'].includes(event.event) ? tabLabel(env, run) : undefined;
   const tabTicket = ticketIn(label);
   if (label !== undefined && !tabTicket) out.tabTicketless = true;
   const sources = [['branch', ticketIn(place.branch)], ['worktree', ticketIn(place.root && path.basename(place.root))], ['tab', tabTicket]];
@@ -361,7 +375,15 @@ function allowedToolMetadata(entry, tool) {
   return tools && typeof tool === 'string' && Object.hasOwn(tools, tool) ? tools[tool] : undefined;
 }
 
-const nativeCwd = payload => pick(payload, ['cwd', 'workspacePaths.0']);
+function nativeCwd(payload, entry) {
+  const cwd = nativeField(payload, 'cwd');
+  if (typeof cwd === 'string' && path.isAbsolute(cwd)) return cwd;
+  if (entry?.format !== 'antigravity-hooks') return undefined;
+  const workspaces = nativeField(payload, 'workspacePaths');
+  if (Array.isArray(workspaces) && workspaces.length === 1 && Object.hasOwn(workspaces, 0) &&
+      typeof workspaces[0] === 'string' && path.isAbsolute(workspaces[0])) return workspaces[0];
+  return undefined;
+}
 
 function hasToolOutcomeSignal(entry) {
   return ['event', 'isError', 'error-string'].includes(entry?.toolOutcome);
@@ -392,8 +414,8 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
     else if (reopen.includes(signal)) event.sessionOrigin = 'reopen';
   }
   set('notice', pick(payload, ['notification_type', 'notificationType']), NAME);
-  const cwd = nativeCwd(payload);
-  if (typeof cwd === 'string' && path.isAbsolute(cwd)) event.cwd = cwd.slice(0, 1024);
+  const cwd = nativeCwd(payload, entry);
+  if (cwd && cwd.length <= 1024) event.cwd = cwd;
   const prompt = pick(payload, ['prompt', 'text', 'lastUserInput']);
   if (kind === 'prompt' && typeof prompt === 'string') event.promptChars = prompt.length;
   if (kind === 'invoke' && Number.isInteger(payload.invocationNum)) event.invocation = payload.invocationNum;
@@ -590,12 +612,12 @@ function record(harness, payload, options = {}) {
     const event = normalize(harness, payload, entry);
     if (!event) return null;
     // In Codex the hook process runs in the session cwd; stdin cwd may be the tool's execution directory.
-    if (entry.sessionCwd === 'process') event.sessionCwd = process.cwd();
-    const physicalCwd = physicalDirectory(event.sessionCwd || nativeCwd(payload));
+    if (usesProcessSessionCwd(harness, entry)) event.sessionCwd = process.cwd();
+    const physicalCwd = physicalDirectory(event.sessionCwd || nativeCwd(payload, entry));
     if (physicalCwd) event.physicalCwd = physicalCwd;
-    Object.assign(event, derive(event, options));
+    Object.assign(event, derive(event, { ...options, entry }));
     return append(event, options) ? event : null;
   } catch { return null; }
 }
 
-module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal, allowedToolMetadata };
+module.exports = { SCHEMA, REGISTRY, classify, checkout, ticketIn, derive, normalize, storeDir, storeFile, append, readDay, record, sessionLocation, physicalDirectory, hasToolOutcomeSignal, allowedToolMetadata, usesPinnedLauncher };

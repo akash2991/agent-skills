@@ -1305,7 +1305,7 @@
           ""
         ],
         [
-          "Capture the physical session directory and derive checkout, ticket, persona and pane; bounded Git metadata reads distinguish verified detachment from missing HEAD evidence",
+          "Derive checkout only from supported session-location evidence, distinguish detach from an unreadable HEAD, and omit unverified Herdr helper lookup on pinned adapters",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1335,7 +1335,7 @@
           ""
         ],
         [
-          "Check session history without target execution; require positive non-Git evidence on both sides",
+          "Check history without target execution; require attributable in-scope session cwd even at the Git root, and positive non-Git evidence on both sides",
           "det",
           "scripts/agent-brain.js",
           ""

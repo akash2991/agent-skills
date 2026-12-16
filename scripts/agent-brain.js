@@ -108,11 +108,13 @@ function onboard(opts) {
           path.isAbsolute(location.physicalCwd) && isWithin(target, location.physicalCwd);
       }
       if (location.root !== root) return false;
-      if (target === root) return true;
-      // Within a proven Git checkout, older records may use an already-physical cwd. Do not resolve
-      // an old alias to a new target, or try to reconstruct whether a rootless record was outside Git.
-      const cwd = location.physicalCwd ?? (physicalDirectory(location.cwd) === location.cwd ? location.cwd : undefined);
-      return typeof cwd === 'string' && path.isAbsolute(cwd) && isWithin(target, cwd);
+      const inScope = cwd => typeof cwd === 'string' && path.isAbsolute(cwd) && isWithin(target, cwd);
+      if (location.physicalCwd !== undefined) return inScope(location.physicalCwd);
+      // Matching roots alone were possible through an old hook-process fallback. Legacy cwd is
+      // admissible only if it is the adapter's session cwd, already physical, and in the same checkout.
+      // Old normalized paths at the 1024-character limit may be truncated, not exact identities.
+      const { cwd } = location;
+      return inScope(cwd) && cwd.length < 1024 && physicalDirectory(cwd) === cwd && checkout(cwd).root === root;
     });
     let silent = 0;
     for (const name of names) {

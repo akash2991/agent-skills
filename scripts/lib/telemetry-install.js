@@ -15,7 +15,7 @@ const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 const { validateManagedRelPath } = require('./install-paths');
-const { checkout, hasToolOutcomeSignal, physicalDirectory } = require('../../runtime/telemetry/core.cjs');
+const { checkout, hasToolOutcomeSignal, physicalDirectory, usesPinnedLauncher } = require('../../runtime/telemetry/core.cjs');
 
 const TELEMETRY_PATH = '.agent-brain/telemetry';
 const SOURCE_PATH = 'runtime/telemetry';
@@ -38,7 +38,6 @@ const SHARED_SETTINGS_FILES = new Map([
 const RESERVED_DIR = /^(?:\.agent-brain|\.git|\.hg|\.svn|node_modules|\.claude-plugin)$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const usesCodexSchema = (name, entry) => name === 'codex' || entry.hookSchema === 'codex-0.172.0';
-const usesPinnedLauncher = (name, entry) => entry.format === 'claude-hooks' && (entry.layout === 'installation' || usesCodexSchema(name, entry));
 const CODEX_HOOK_EVENTS = new Set(['PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PermissionRequest', 'PostToolUse',
   'PreCompact', 'PostCompact', 'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'SubagentStart', 'SubagentStop', 'Stop', 'Interrupt']);
 const U64_MAX = (1n << 64n) - 1n;
