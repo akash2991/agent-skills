@@ -1,12 +1,13 @@
 'use strict';
 
 // Pi extension for factory telemetry. Pi has no command hooks, so its events are handed to the same recorder
-// (core.cjs) in process. It registers no tool, command or status line, returns nothing from any handler, and reads
-// only the event's name, tool name and shell command: the agent's context and behaviour are untouched.
-
-const { REGISTRY, record } = require('./core.cjs');
+// (core.cjs) in process. It registers no tool, command or status line, returns nothing from any handler,
+// and leaves the agent's context and behaviour untouched.
 
 module.exports = function factoryTelemetry(pi) {
+  let core;
+  try { core = require('./core.cjs'); } catch { return; }
+  const { REGISTRY, record } = core;
   // Pi reports a tool's input when the call starts and its outcome when it ends; the input is held until then.
   const inputs = new Map();
   pi.on('tool_call', event => {
@@ -28,6 +29,7 @@ module.exports = function factoryTelemetry(pi) {
           cwd: process.cwd(),
           model: ctx?.model?.id,
           text: typeof event?.text === 'string' ? event.text : undefined,
+          source: event?.source,
           toolName: event?.toolName,
           toolCallId: event?.toolCallId,
           input: native === 'tool_execution_end' ? inputs.get(event?.toolCallId) : undefined,

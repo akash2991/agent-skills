@@ -6,7 +6,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { METADATA_CAPTURE_POLICY, FULL_CAPTURE_POLICY } = require('../../runtime/langfuse/bootstrap.js');
-const { readSettings, atomicJSON } = require('./native-settings');
+const { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups } = require('./native-settings');
 
 const RUNTIME_PATH = '.agent-brain/observability';
 const LEGACY_PI_PACKAGE = 'npm:@langfuse/pi-observability-plugin@0.1.2';
@@ -154,8 +154,7 @@ function installLangfuse(target, run = spawnSync, options = {}) {
     packages.push({ source: LEGACY_PI_PACKAGE, autoload: false, extensions: [], skills: [], prompts: [], themes: [] });
   }
   const extension = '../.agent-brain/observability/pi.js';
-  const extensions = (settings.pi.extensions || []).filter(value => value !== extension && value !== './.agent-brain/observability/pi.js');
-  extensions.push(extension);
+  const extensions = mergeOwnedEntries(settings.pi.extensions || [], value => value === extension || value === './.agent-brain/observability/pi.js', extension);
   // Register a native extension file, not the SDK package directory: Pi's
   // local-package resolver otherwise installs SDK dependencies at startup.
   const pi = { ...settings.pi, packages, extensions };
@@ -163,15 +162,15 @@ function installLangfuse(target, run = spawnSync, options = {}) {
   for (const key of [...Object.keys(settings.globalClaude.enabledPlugins || {}), ...Object.keys(disabled)]) if (OLD_CLAUDE.test(key)) disabled[key] = false;
   const hooks = structuredClone(settings.claude.hooks || {});
   for (const event of HOOK_EVENTS) {
-    const other = (hooks[event] || []).map(entry => ({ ...entry, hooks: (entry.hooks || []).filter(hook => hook.command !== CLAUDE_HOOK_COMMAND) })).filter(entry => entry.hooks.length);
-    other.push({ ...(HOOK_MATCHERS[event] ? { matcher: HOOK_MATCHERS[event] } : {}),
-      hooks: [{ type: 'command', command: CLAUDE_HOOK_COMMAND, timeout: event === 'SessionEnd' ? 10 : 8 }] });
-    hooks[event] = other;
+    hooks[event] = mergeOwnedHookGroups(hooks[event] || [], hook => hook.command === CLAUDE_HOOK_COMMAND, {
+      ...(HOOK_MATCHERS[event] ? { matcher: HOOK_MATCHERS[event] } : {}),
+      hooks: [{ type: 'command', command: CLAUDE_HOOK_COMMAND, timeout: event === 'SessionEnd' ? 10 : 8 }],
+    });
   }
   const claude = { ...settings.claude, enabledPlugins: disabled, hooks };
   const marker = path.join(target, '.agent-brain/tracing.json');
-  atomicJSON(path.join(target, '.pi/settings.json'), pi);
-  atomicJSON(path.join(target, '.claude/settings.json'), claude);
+  if (JSON.stringify(pi) !== JSON.stringify(settings.pi)) atomicJSON(path.join(target, '.pi/settings.json'), pi);
+  if (JSON.stringify(claude) !== JSON.stringify(settings.claude)) atomicJSON(path.join(target, '.claude/settings.json'), claude);
   atomicJSON(marker, markerPolicy);
   if (options.worktreeBootstrap) {
     for (const entry of settings.globalPi.packages || []) {

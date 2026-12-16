@@ -43,10 +43,15 @@ function summarize(events) {
       if (known.has('session.end')) s.ended = false;
       if (known.has('prompt') || known.has('invoke')) s.prompts = 0;
       if (known.has('turn.end')) s.turns = 0;
-      if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.waitMs = 0;
+      const entry = REGISTRY.harnesses[event.harness];
+      if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.promptGapMs = 0;
+      if (known.has('prompt') && entry?.promptSource === 'pi-input') {
+        s.humanPrompts = 0;
+        if (known.has('turn.end')) s.waitMs = 0;
+      }
       if (known.has('tool') || known.has('tool.fail')) {
         Object.assign(s, { tools: 0, acts: {}, skills: [] });
-        const outcome = REGISTRY.harnesses[event.harness].toolOutcome;
+        const outcome = entry.toolOutcome;
         if (outcome === 'event' || outcome === 'isError') Object.assign(s, { toolFails: 0, testFails: 0 });
       }
       if (known.has('subagent.start')) s.subagents = 0;
@@ -63,7 +68,15 @@ function summarize(events) {
     const prompt = event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt);
     if (prompt && s.prompts !== undefined) {
       s.prompts += 1;
-      if (s.idleSince !== null && s.waitMs !== undefined) { s.waitMs += at - s.idleSince; s.idleSince = null; }
+      const human = event.event === 'prompt' && event.source === 'interactive' && s.humanPrompts !== undefined;
+      if (human) s.humanPrompts += 1;
+      if (s.idleSince !== null) {
+        const gap = at - s.idleSince;
+        if (s.promptGapMs !== undefined) s.promptGapMs += gap;
+        if (human && s.waitMs !== undefined) s.waitMs += gap;
+        // Automated or ambiguous prompts consume the open interval too; never carry it to a later human input.
+        s.idleSince = null;
+      }
       s.awaitingPrompt = false;
     }
     if (event.event === 'turn.end' && !event.agentId && s.turns !== undefined) { s.turns += 1; s.idleSince = at; s.awaitingPrompt = true; }

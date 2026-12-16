@@ -1,8 +1,8 @@
 'use strict';
 
 // Reading and writing a project's native harness settings (.claude/settings.json, .pi/settings.json), shared by the
-// Langfuse opt-in and the branch guard. A settings file must be a regular file holding a JSON object; it is replaced
-// atomically, keeping its mode.
+// Langfuse opt-in, branch guard, and factory telemetry. A settings file must be a regular file containing a JSON
+// object; it is replaced atomically, keeping its mode.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -38,4 +38,41 @@ function atomicJSON(file, value) {
   fs.renameSync(temp, file);
 }
 
-module.exports = { readSettings, atomicJSON };
+// Replace the first managed slot, remove only managed duplicates, and keep unrelated entries in order.
+function mergeOwnedEntries(entries, isOwned, replacement) {
+  const next = [];
+  let placed = false;
+  for (const entry of entries) {
+    if (!isOwned(entry)) next.push(entry);
+    else if (!placed) { next.push(replacement); placed = true; }
+  }
+  if (!placed) next.push(replacement);
+  return next;
+}
+
+// A command can share a group with project hooks. Keep those hooks and their group settings. Reuse the slot
+// inside the group when its matcher/settings are compatible; otherwise insert a separate canonical group there.
+function mergeOwnedHookGroups(groups, isOwned, replacement) {
+  const next = [];
+  let pending = replacement;
+  for (const group of groups) {
+    const kept = group.hooks.filter(hook => !isOwned(hook));
+    if (kept.length === group.hooks.length) { next.push(group); continue; }
+    if (pending) {
+      const { hooks: _, ...options } = group;
+      const { hooks: [handler], ...wanted } = pending;
+      if (Object.keys(options).length === Object.keys(wanted).length && Object.keys(options).every(key => options[key] === wanted[key] && Object.hasOwn(wanted, key))) {
+        next.push({ ...group, hooks: mergeOwnedEntries(group.hooks, isOwned, handler) });
+        pending = undefined;
+        continue;
+      }
+      next.push(pending);
+      pending = undefined;
+    }
+    if (kept.length) next.push({ ...group, hooks: kept });
+  }
+  if (pending) next.push(pending);
+  return next;
+}
+
+module.exports = { readSettings, atomicJSON, mergeOwnedEntries, mergeOwnedHookGroups };

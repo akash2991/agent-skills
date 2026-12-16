@@ -26,6 +26,18 @@ function tmpDir(name) {
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const writeJson = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`); };
 const lines = store => fs.readdirSync(store).sort().flatMap(file => fs.readFileSync(path.join(store, file), 'utf8').split('\n').filter(Boolean)).map(line => JSON.parse(line));
+const harnesses = core.REGISTRY.harnesses;
+function registered(target, name, native) {
+  const entry = harnesses[name];
+  const settings = readJson(path.join(target, entry.config));
+  const groups = (entry.format === 'antigravity-hooks' ? settings[install.ANTIGRAVITY_NAME] : settings.hooks)[native];
+  return groups.flatMap(group => group.hooks || [group])[0];
+}
+function launch(target, name, payload, store, { cwd = name === 'antigravity' ? path.join(target, '.agents') : target, env = {}, native = payload.hook_event_name || payload.hookEventName } = {}) {
+  const launcher = registered(target, name, native);
+  return spawnSync('/bin/sh', ['-c', launcher.command], { cwd, input: JSON.stringify(payload), encoding: 'utf8', timeout: launcher.timeout * 1000,
+    env: { ...process.env, AGENT_BRAIN_TELEMETRY_DIR: store, AGENT_BRAIN_TELEMETRY: 'on', HERDR_ENV: '0', CLAUDE_PROJECT_DIR: target, ...env } });
+}
 
 // A checkout with a branch, made from the files git keeps, so no test depends on a git binary or its config.
 function checkoutFixture(branch = 'FAC-12-thing') {
@@ -106,6 +118,41 @@ test('each harness spelling becomes the same event, and no content survives', ()
   assert.deepEqual(core.normalize('antigravity', { hookEventName: 'PreInvocation', conversationId: 's', invocationNum: 3 }), { v: 1, event: 'invoke', harness: 'antigravity', session: 's', invocation: 3 });
 });
 
+test('Codex 0.172 lifecycle payloads reach the store, with one event for a compaction and bounded shutdown', () => {
+  const cwd = projectFixture();
+  const store = tmpDir('codex-lifecycle');
+  install.applyTelemetry(install.planTelemetry(cwd, { sourceRoot: ROOT, only: 'codex' }));
+  const common = { cwd, session_id: 'codex-session', transcript_path: '/private/PARENT_CANARY' };
+  const turn = { ...common, turn_id: 'turn-1', model: 'codex-model' };
+  const subagent = { ...turn, agent_id: 'child-1', agent_type: 'worker', permission_mode: 'default' };
+  const native = [
+    { hook_event_name: 'SubagentStart', ...subagent },
+    { hook_event_name: 'SubagentStop', ...subagent, stop_hook_active: false, agent_transcript_path: '/private/AGENT_CANARY', last_assistant_message: 'PRIVATE_REPLY' },
+    { hook_event_name: 'PostCompact', ...turn, trigger: 'manual' },
+    { hook_event_name: 'SessionEnd', ...common, reason: 'other' },
+  ];
+  for (const payload of native) {
+    const result = launch(cwd, 'codex', payload, store);
+    assert.deepEqual([result.status, result.stdout, result.stderr], [0, '{}', '']);
+  }
+  assert.equal(registered(cwd, 'codex', 'SessionEnd').timeout, 3);
+  assert.equal(core.normalize('codex', { ...turn, hook_event_name: 'PreCompact', trigger: 'manual' }), null);
+  const events = lines(store);
+  assert.deepEqual(events.map(event => event.event), ['subagent.start', 'subagent.stop', 'compact', 'session.end']);
+  assert.deepEqual(events.slice(0, 2).map(event => [event.agentId, event.agentType]), [['child-1', 'worker'], ['child-1', 'worker']]);
+  assert.doesNotMatch(JSON.stringify(events), /CANARY|PRIVATE_REPLY/);
+  const [s] = summarize(events);
+  assert.deepEqual([s.subagents, s.compactions, s.ended], [1, 1, true]);
+  for (const key of ['toolFails', 'testFails', 'failedTurns', 'waitMs']) assert.equal(Object.hasOwn(s, key), false, key);
+});
+
+test('nested model ids are considered after invalid model strings or objects', () => {
+  const base = { hookEventName: 'SessionStart', conversationId: 's', model: { id: 'nested-model' } };
+  assert.equal(core.normalize('antigravity', base).model, 'nested-model');
+  assert.equal(core.normalize('antigravity', { ...base, modelName: 'invalid?name' }).model, 'nested-model');
+  assert.equal(core.normalize('antigravity', { ...base, modelName: 'reported-model' }).model, 'reported-model');
+});
+
 test('an unmapped event, an unknown harness and a malformed value are dropped, never guessed', () => {
   assert.equal(core.normalize('claude', { hook_event_name: 'PreToolUse', session_id: 's' }), null);
   assert.equal(core.normalize('nope', { hook_event_name: 'Stop', session_id: 's' }), null);
@@ -139,6 +186,9 @@ test('ticket, persona, project and Herdr pane come from the checkout, the branch
   const broken = core.derive({ event: 'prompt', cwd: plain }, { env, run: () => { throw new Error('no herdr'); } });
   assert.equal(broken.ticket, undefined);
   assert.equal(core.derive({ event: 'prompt', cwd: plain }, { env: {}, run }).pane, undefined);
+  const beforeInvoke = calls.length;
+  assert.equal(core.derive({ event: 'invoke', cwd: plain }, { env, run }).persona, undefined);
+  assert.equal(calls.length, beforeInvoke, 'Antigravity does not query Herdr on every model call');
   for (const [value, ticket] of [['FAC-57-factory-telemetry', 'FAC-57'], ['feat/abc-7-x', 'ABC-7'], ['main', undefined], ['utf8', undefined], ['release-2026', undefined], ['fix-12-then-FAC-3', 'FAC-3'], ['x-0', undefined]]) assert.equal(core.ticketIn(value), ticket, value);
 });
 
@@ -250,7 +300,7 @@ test('the Pi extension records through the same shape and returns nothing to Pi'
     assert.deepEqual(registered, []);
     const ctx = { sessionManager: { getSessionId: () => 'PI-SESSION-1' }, model: { id: 'gpt-6.2-sol' } };
     assert.equal(handlers.session_start({ reason: 'startup' }, ctx), undefined);
-    assert.equal(handlers.input({ text: 'a private prompt' }, ctx), undefined);
+    assert.equal(handlers.input({ text: 'a private prompt', source: 'interactive' }, ctx), undefined);
     assert.equal(handlers.tool_call({ toolCallId: 'c1', toolName: 'bash', input: { command: SECRET } }, ctx), undefined);
     assert.equal(handlers.tool_execution_end({ toolCallId: 'c1', toolName: 'bash', isError: true, result: 'secret output' }, ctx), undefined);
     assert.equal(handlers.agent_end({}, ctx), undefined);
@@ -261,8 +311,25 @@ test('the Pi extension records through the same shape and returns nothing to Pi'
   const written = lines(store);
   assert.deepEqual(written.map(event => event.event), ['session.start', 'prompt', 'tool', 'turn.end', 'session.end']);
   assert.deepEqual([written[2].session, written[2].tool, written[2].acts, written[2].ok, written[2].model], ['pi-session-1', 'bash', ['test'], false, 'gpt-6.2-sol']);
-  assert.equal(written[1].promptChars, 16);
+  assert.deepEqual([written[1].promptChars, written[1].source], [16, 'interactive']);
   assert.doesNotMatch(JSON.stringify(written), /hunter2|secret output|private prompt/);
+});
+
+test('Pi counts all prompts but automated and ambiguous inputs do not extend human wait', () => {
+  const base = { sessionId: 'pi-session', text: 'PRIVATE_PROMPT' };
+  const event = (at, native, source) => ({ t: new Date(at * 1000).toISOString(), ...core.normalize('pi', { ...base, event: native, source }) });
+  const start = event(0, 'agent_end');
+  const after = [event(10, 'input', 'extension'), event(25, 'input', 'interactive')];
+  const [automated] = summarize([start, ...after]);
+  assert.deepEqual([automated.prompts, automated.humanPrompts, automated.promptGapMs, automated.waitMs], [2, 1, 10000, 0]);
+  for (const source of ['extension', 'rpc', 'PRIVATE_SOURCE', undefined]) {
+    const ambiguous = event(35, 'input', source);
+    assert.equal(ambiguous.source, ['extension', 'rpc'].includes(source) ? source : undefined);
+    assert.doesNotMatch(JSON.stringify(ambiguous), /PRIVATE/);
+    const [timeline] = summarize([start, ...after, event(30, 'agent_end'), ambiguous, event(40, 'input', 'interactive'),
+      event(45, 'agent_end'), event(55, 'input', 'interactive')]);
+    assert.deepEqual([timeline.prompts, timeline.humanPrompts, timeline.promptGapMs, timeline.waitMs], [5, 3, 25000, 10000]);
+  }
 });
 
 test('a session summary counts what happened, times the waits, and leaves out what its harness cannot report', () => {
@@ -294,11 +361,11 @@ test('a session summary counts what happened, times the waits, and leaves out wh
   const [p, c] = ['parent', 'child'].map(id => summarize(events).find(s => s.session === id));
   assert.equal(summarize(events).length, 2);
   assert.deepEqual(
-    { prompts: p.prompts, turns: p.turns, tools: p.tools, toolFails: p.toolFails, acts: p.acts, testFails: p.testFails, skills: p.skills, subagents: p.subagents, permissions: p.permissions, compactions: p.compactions, failedTurns: p.failedTurns, waitMs: p.waitMs, blockedMs: p.blockedMs, persona: p.persona, ticket: p.ticket, ended: p.ended, parent: p.parent },
-    { prompts: 2, turns: 1, tools: 4, toolFails: 1, acts: { spawn: 1, test: 2, commit: 1 }, testFails: 1, skills: ['linear'], subagents: 1, permissions: 1, compactions: 1, failedTurns: 1, waitMs: 60_000, blockedMs: 30_000, persona: 'orchestrator', ticket: 'FAC-1', ended: false, parent: undefined });
+    { prompts: p.prompts, turns: p.turns, tools: p.tools, toolFails: p.toolFails, acts: p.acts, testFails: p.testFails, skills: p.skills, subagents: p.subagents, permissions: p.permissions, compactions: p.compactions, failedTurns: p.failedTurns, promptGapMs: p.promptGapMs, blockedMs: p.blockedMs, persona: p.persona, ticket: p.ticket, ended: p.ended, parent: p.parent },
+    { prompts: 2, turns: 1, tools: 4, toolFails: 1, acts: { spawn: 1, test: 2, commit: 1 }, testFails: 1, skills: ['linear'], subagents: 1, permissions: 1, compactions: 1, failedTurns: 1, promptGapMs: 60_000, blockedMs: 30_000, persona: 'orchestrator', ticket: 'FAC-1', ended: false, parent: undefined });
   // Antigravity has no prompt event: the first model call after a turn ends counts. It has no permission or
   // compaction event, so those are absent, not zero.
-  assert.deepEqual({ prompts: c.prompts, turns: c.turns, waitMs: c.waitMs, parent: c.parent, parentFrom: c.parentFrom }, { prompts: 2, turns: 1, waitMs: 10_000, parent: 'parent', parentFrom: 'spawn' });
+  assert.deepEqual({ prompts: c.prompts, turns: c.turns, promptGapMs: c.promptGapMs, parent: c.parent, parentFrom: c.parentFrom }, { prompts: 2, turns: 1, promptGapMs: 10_000, parent: 'parent', parentFrom: 'spawn' });
   for (const key of ['permissions', 'blockedMs', 'subagents', 'compactions', 'failedTurns', 'ended']) assert.equal(Object.hasOwn(c, key), false, key);
 });
 
@@ -307,13 +374,13 @@ test('summary distinguishes an observable zero from absent or incomplete coverag
   const byHarness = new Map(summarize(['claude', 'pi', 'codex', 'antigravity'].map(harness => ({ t, harness, session: harness, event: 'session.start' }))).map(s => [s.harness, s]));
   const coverage = {
     claude: ['subagents', 'permissions', 'blockedMs', 'toolFails', 'testFails', 'compactions', 'failedTurns', 'ended'],
-    pi: ['toolFails', 'testFails', 'compactions', 'ended'],
-    codex: ['permissions', 'blockedMs'],
+    pi: ['toolFails', 'testFails', 'compactions', 'ended', 'humanPrompts', 'waitMs'],
+    codex: ['subagents', 'permissions', 'blockedMs', 'compactions', 'ended'],
     antigravity: [],
   };
   for (const [harness, s] of byHarness) {
-    assert.deepEqual([s.prompts, s.waitMs, s.turns, s.tools], [0, 0, 0, 0], harness);
-    for (const key of coverage.claude) {
+    assert.deepEqual([s.prompts, s.promptGapMs, s.turns, s.tools], [0, 0, 0, 0], harness);
+    for (const key of new Set(Object.values(coverage).flat())) {
       if (coverage[harness].includes(key)) assert.equal(s[key], key === 'ended' ? false : 0, `${harness}.${key}`);
       else assert.equal(Object.hasOwn(s, key), false, `${harness}.${key}`);
     }
@@ -361,18 +428,18 @@ test('registration adds only its own entries, keeps everything else, and is stab
   assert.deepEqual(claude.hooks.Stop[0], { hooks: [theirs] });
   const registry = install.readRegistry(ROOT).registry.harnesses;
   for (const event of Object.keys(registry.claude.events)) {
-    const ours = claude.hooks[event].flatMap(group => group.hooks).filter(install.isOurs);
+    const expected = install.hookCommand('claude', registry.claude, install.TELEMETRY_PATH, target);
+    const ours = claude.hooks[event].flatMap(group => group.hooks).filter(hook => hook.command === expected);
     assert.equal(ours.length, 1, event);
-    assert.equal(ours[0].command, `f="$CLAUDE_PROJECT_DIR"/.agent-brain/telemetry/collect.cjs; if [ -f "$f" ]; then node "$f" claude; else printf '%s' ''; fi`);
   }
   const codex = readJson(path.join(target, '.codex/hooks.json'));
   assert.deepEqual(Object.keys(codex.hooks).sort(), Object.keys(registry.codex.events).sort());
   assert.equal(codex.hooks.Stop.length, 2);
   const agy = readJson(path.join(target, '.agents/hooks.json'));
   assert.deepEqual(agy.theirs, { Stop: [theirs] });
-  assert.equal(agy[install.ANTIGRAVITY_NAME].Stop[0].command, `f=../.agent-brain/telemetry/collect.cjs; if [ -f "$f" ]; then node "$f" antigravity; else printf '%s' '{}'; fi`);
+  assert.equal(agy[install.ANTIGRAVITY_NAME].Stop[0].command, install.hookCommand('antigravity', registry.antigravity, install.TELEMETRY_PATH, target));
   assert.equal(agy[install.ANTIGRAVITY_NAME].PostToolUse[0].matcher, '*');
-  const pi = { extensions: ['../.agent-brain/guard/pi.cjs', custom, '../.agent-brain/telemetry/pi.cjs'], theme: 'dark' };
+  const pi = { extensions: ['../.agent-brain/guard/pi.cjs', '../.agent-brain/telemetry/pi.cjs', custom], theme: 'dark' };
   assert.deepEqual(readJson(path.join(target, '.pi/settings.json')), pi);
 
   const again = install.planTelemetry(target, { sourceRoot: ROOT });
@@ -389,6 +456,29 @@ test('registration adds only its own entries, keeps everything else, and is stab
   const cleaned = readJson(path.join(target, '.claude/settings.json'));
   assert.deepEqual(cleaned.hooks.PreToolUse, [{ matcher: 'Bash', hooks: [theirs] }, { hooks: [lookalike] }]);
   assert.equal(cleaned.hooks.Stop.length, 2);
+});
+
+test('Claude and Codex preserve launcher look-alikes, empty lists/groups, and the managed slot', () => {
+  const target = projectFixture();
+  for (const name of ['claude', 'codex']) {
+    const entry = harnesses[name];
+    const file = path.join(target, entry.config);
+    const root = name === 'claude' ? '"$CLAUDE_PROJECT_DIR"' : '"$(git rev-parse --show-toplevel 2>/dev/null)"';
+    const similar = (location, cli) => ({ type: 'command', command: `f=${root}/${location}/collect.cjs; if [ -f "$f" ]; then node "$f" ${cli}; else printf '%s' '${entry.stdout}'; fi`, timeout: 5 });
+    const legacy = similar(install.SOURCE_PATH, name);
+    const theirs = similar('custom/telemetry', 'audit');
+    const anotherHarness = similar(install.TELEMETRY_PATH, name === 'claude' ? 'codex' : 'claude');
+    const trailing = { matcher: 'ProjectMatcher', hooks: [anotherHarness], custom: true };
+    writeJson(file, { tag: 'unrelated', hooks: { PreToolUse: [], Stop: [{ hooks: [] }, { hooks: [theirs, legacy, anotherHarness] }, trailing, { hooks: [legacy] }] } });
+    install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT, only: name }));
+    const settings = readJson(file);
+    assert.deepEqual(settings.hooks.PreToolUse, []);
+    assert.deepEqual(settings.hooks.Stop, [{ hooks: [] }, { hooks: [theirs, {
+      type: 'command', command: install.hookCommand(name, entry, install.TELEMETRY_PATH, target), timeout: 5,
+    }, anotherHarness] }, trailing]);
+    assert.equal(settings.tag, 'unrelated');
+    assert.equal(install.planTelemetry(target, { sourceRoot: ROOT, only: name })[0].changed, false);
+  }
 });
 
 test('an invalid or unsafe settings file is refused before anything is written', () => {
@@ -421,12 +511,26 @@ test('a probe runs each registered hook and proves an event arrives with nothing
     assert.equal(result.ok, true, `${name}: ${result.reason}`);
     assert.deepEqual([result.event.harness, result.event.acts], [name, ['test']]);
   }
-  // A missing collector leaves the hook a no-op that still answers the harness; the probe reports the missing event.
+});
+
+test('launchers return exactly one quiet no-op even when Node or the collector fails to start', () => {
+  const target = projectFixture();
+  const store = tmpDir('broken-launcher');
+  install.applyTelemetry(install.planTelemetry(target, { sourceRoot: ROOT }));
+  const payload = { hook_event_name: 'PostToolUse', hookEventName: 'PostToolUse', cwd: target };
+  function expectQuiet(env) {
+    for (const name of ['claude', 'codex', 'antigravity']) {
+      const quiet = launch(target, name, payload, store, { env });
+      assert.deepEqual([quiet.status, quiet.stdout, quiet.stderr], [0, harnesses[name].stdout, ''], name);
+    }
+  }
+  expectQuiet({ PATH: '' });
+  fs.rmSync(path.join(target, install.TELEMETRY_PATH, 'core.cjs')); // Collector exists, but loading fails.
+  expectQuiet();
+  for (const name of ['claude', 'codex', 'antigravity', 'pi']) assert.deepEqual(install.probe(target, name), { ok: false, reason: 'expected one event, found 0' });
   fs.rmSync(path.join(target, install.TELEMETRY_PATH, 'collect.cjs'));
-  const missing = install.probe(target, 'codex');
-  assert.deepEqual(missing, { ok: false, reason: 'expected one event, found 0' });
-  const quiet = spawnSync('sh', ['-c', install.hookCommand('codex', install.readRegistry(ROOT).registry.harnesses.codex, install.TELEMETRY_PATH)], { cwd: target, input: '{}', encoding: 'utf8' });
-  assert.deepEqual([quiet.status, quiet.stdout], [0, '{}']);
+  expectQuiet();
+  assert.deepEqual(lines(store), []);
 });
 
 // A copy of the brain small enough to run the CLI against, so a test never edits the real registry.
@@ -445,7 +549,7 @@ test('agent-brain onboard registers, probes and reports a harness, and checks fo
   const target = projectFixture();
   const one = cli(brain, ['onboard', 'codex', '--target', target]);
   assert.equal(one.status, 0, one.stderr);
-  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe: one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; each prompt; tool calls; permission prompts; turn end \(time waiting on a person\)\n {2}cannot report: tool outcomes \(including failed test runs\); subagents; failed turns; compactions; session end\n {2}note: Codex runs a project's hooks only after a person trusts them/);
+  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe: one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; prompts; tool calls; permission prompts; subagents; turn end; compactions; session end\n {2}not recorded by this adapter: known human prompts and wait time; tool outcomes \(including failed test runs\); failed turns\n {2}note: Codex runs a project's hooks only after a person trusts them/);
   assert.equal(fs.existsSync(path.join(target, '.claude/settings.json')), false, 'only the named harness is registered');
 
   const all = cli(brain, ['onboard', '--target', target]);
@@ -498,6 +602,30 @@ test('onboard preflights every selected file before writing settings or a staged
   assert.deepEqual(readJson(invalid), { hooks: [] });
 });
 
+test('reserved and managed paths are rejected in authored and hand-edited definitions before any writes', () => {
+  const brain = brainFixture();
+  const originalFile = path.join(brain, 'runtime/telemetry/harnesses.json');
+  const original = fs.readFileSync(originalFile, 'utf8');
+  const configs = ['.agent-brain/install-state.json', '.agent-brain/tracing.json', 'models.json', 'package.json', 'manifest.json', '.agents/skills/example/config.json'];
+  for (const config of configs) {
+    const authored = cli(brain, ['onboard', 'newcli', '--like', 'codex', '--config', config, '--target', brain]);
+    assert.equal(authored.status, 2, config);
+    assert.match(authored.stderr, /reserved or managed path/);
+    assert.equal(fs.readFileSync(originalFile, 'utf8'), original);
+    const registry = JSON.parse(original);
+    registry.harnesses.newcli = { ...registry.harnesses.codex, config };
+    writeJson(originalFile, registry);
+    const target = projectFixture();
+    const refused = cli(brain, ['pull', '--target', target]);
+    assert.equal(refused.status, 2, config);
+    assert.match(refused.stderr, /reserved or managed path/);
+    assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), false);
+    assert.equal(fs.existsSync(path.join(target, '.codex/hooks.json')), false);
+    assert.deepEqual(readJson(originalFile), registry);
+    fs.writeFileSync(originalFile, original);
+  }
+});
+
 test('onboard --like only authors in the brain source; normal pulls distribute the new definition and hook together', () => {
   const brain = brainFixture({ pull: true });
   const target = projectFixture();
@@ -521,7 +649,7 @@ test('onboard --like only authors in the brain source; normal pulls distribute t
   const entry = readJson(path.join(brain, 'runtime/telemetry/harnesses.json')).harnesses.newcli;
   assert.deepEqual([entry.format, entry.config, entry.stdout, entry.events], ['claude-hooks', '.newcli/hooks.json', '{}', readJson(path.join(ROOT, 'runtime/telemetry/harnesses.json')).harnesses.codex.events]);
   assert.match(entry.notes[0], /not yet seen running/);
-  assert.match(readJson(path.join(brain, '.newcli/hooks.json')).hooks.Stop[0].hooks[0].command, /^f=.*\/runtime\/telemetry\/collect\.cjs;.*node "\$f" newcli;/);
+  assert.match(readJson(path.join(brain, '.newcli/hooks.json')).hooks.Stop[0].hooks[0].command, /\/runtime\/telemetry\/collect\.cjs;.*node "\$f" newcli /);
   assert.deepEqual(Object.keys(readJson(path.join(ROOT, 'runtime/telemetry/harnesses.json')).harnesses), ['claude', 'codex', 'antigravity', 'pi'], 'the real registry is untouched');
   const beforePull = cli(brain, ['onboard', 'newcli', '--target', target]);
   assert.equal(beforePull.status, 2);
@@ -548,7 +676,7 @@ test('onboard --like only authors in the brain source; normal pulls distribute t
     [['other', '--like', 'codex', '--config', '../x/hooks.json'], /--config must be a JSON file path inside the project/],
     [['other', '--like', 'codex', '--config', '.codex/hooks.json'], /already belongs to another harness/],
     [['Bad_Name', '--like', 'codex', '--config', '.x/hooks.json'], /lowercase letters, digits and hyphens/],
-    [['other', '--like', 'codex', '--config', 'runtime/telemetry/harnesses.json'], /inside the telemetry runtime/],
+    [['other', '--like', 'codex', '--config', 'runtime/telemetry/harnesses.json'], /reserved or managed path/],
     [['other', '--like', 'codex', '--config', '.x/hooks.json', '--check'], /cannot be combined with --check/],
   ]) {
     const refused = cli(brain, ['onboard', ...args, '--target', brain]);
@@ -568,6 +696,74 @@ test('the brain registers its own harness settings from the registry, and ships 
     const walk = file => fs.statSync(file).isDirectory() ? fs.readdirSync(file).flatMap(name => walk(path.join(file, name))) : [file];
     for (const file of walk(path.join(ROOT, rel))) assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /runtime\/telemetry|agent-brain\/telemetry|factory telemetry/i, path.relative(ROOT, file));
   }
+});
+
+test('Codex uses the specific installed collector at the Git root, nested targets, and non-Git paths', () => {
+  const root = projectFixture();
+  const packageDir = path.join(root, "pkg with a 'quote' and $literal");
+  const plain = tmpDir('non-git');
+  const store = tmpDir('installed-codex');
+  for (const target of [root, packageDir, plain]) {
+    fs.mkdirSync(target, { recursive: true });
+    const pull = cli(ROOT, ['pull', '--target', target]);
+    assert.equal(pull.status, 0, pull.stderr);
+    const cwd = path.join(target, 'inside');
+    fs.mkdirSync(cwd);
+    if (target !== root) fs.writeFileSync(path.join(root, install.TELEMETRY_PATH, 'collect.cjs'), 'throw new Error("WRONG_ROOT_COLLECTOR");\n');
+    const result = install.probe(target, 'codex');
+    assert.equal(result.ok, true, result.reason);
+    const session_id = path.basename(target) === path.basename(packageDir) ? 'nested-session' : 'root-or-plain';
+    const hook = launch(target, 'codex', { hook_event_name: 'SessionStart', cwd, session_id }, store, { cwd });
+    assert.deepEqual([hook.status, hook.stdout, hook.stderr], [0, '{}', '']);
+    assert.equal(lines(store).at(-1).cwd, cwd);
+  }
+  assert.equal(lines(store).length, 3);
+  for (const target of [packageDir, plain]) {
+    const check = cli(ROOT, ['onboard', 'codex', '--check', '--target', target], { AGENT_BRAIN_TELEMETRY_DIR: store });
+    assert.equal(check.status, 0, check.stderr);
+    assert.match(check.stdout, /1 events from 1 sessions/);
+  }
+  const moved = `${plain}-moved`;
+  fs.cpSync(plain, moved, { recursive: true });
+  dirs.push(moved);
+  const stale = launch(moved, 'codex', { hook_event_name: 'SessionStart', cwd: moved, session_id: 'moved' }, store);
+  assert.deepEqual([stale.status, stale.stdout, stale.stderr], [0, '{}', '']);
+  assert.equal(lines(store).length, 3, 'a copied launcher cannot use the old checkout');
+  const rebound = cli(ROOT, ['pull', '--target', moved]);
+  assert.equal(rebound.status, 0, rebound.stderr);
+  assert.equal(readJson(path.join(moved, '.codex/hooks.json')).hooks.SessionStart.length, 1);
+  assert.equal(install.probe(moved, 'codex').ok, true);
+});
+
+test('repeat pull with tracing preserves the native hook/extension order without rewriting settings', () => {
+  const target = projectFixture();
+  const home = tmpDir('tracing-home');
+  const bin = tmpDir('tracing-bin');
+  for (const [name, command] of [
+    ['pi', "printf '1.3.0\\n'"], ['claude', "printf '2.1.348\\n'"],
+    ['npm', 'test "$1" = ci || exit 1\nmkdir -p node_modules/@langfuse/otel\nprintf \'{}\' > node_modules/@langfuse/otel/package.json'],
+  ]) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${command}\n`, { mode: 0o700 });
+  const env = { HOME: home, PI_CODING_AGENT_DIR: path.join(home, '.pi/agent'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'), PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  const pull = () => cli(ROOT, ['pull', '--langfuse', '--target', target], env);
+  const first = pull();
+  assert.equal(first.status, 0, first.stderr);
+  const claudeFile = path.join(target, '.claude/settings.json'), piFile = path.join(target, '.pi/settings.json');
+  const claude = readJson(claudeFile), pi = readJson(piFile);
+  const tracing = `node "$HOME/.cache/agent-brain/bootstrap/bootstrap-claude.cjs"`;
+  const piTracing = '../.agent-brain/observability/pi.js';
+  const tracingGroup = claude.hooks.Stop.find(group => group.hooks.some(hook => hook.command === tracing));
+  claude.hooks.Stop = [tracingGroup, { hooks: [] }, ...claude.hooks.Stop.filter(group => group !== tracingGroup)];
+  pi.extensions = [piTracing, ...pi.extensions.filter(value => value !== piTracing)];
+  writeJson(claudeFile, claude);
+  writeJson(piFile, pi);
+  const freeze = new Date('2001-01-01T00:00:00Z');
+  for (const file of [claudeFile, piFile]) fs.utimesSync(file, freeze, freeze);
+  const repeated = pull();
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.match(repeated.stdout, /Factory telemetry:.*already registered/);
+  assert.deepEqual(readJson(claudeFile), claude);
+  assert.deepEqual(readJson(piFile), pi);
+  for (const file of [claudeFile, piFile]) assert.equal(fs.statSync(file).mtimeMs, freeze.getTime(), `${file} was not rewritten`);
 });
 
 test('a pull installs the runtime, registers every harness, and a second pull changes nothing', () => {

@@ -9,7 +9,7 @@
       "label": "Claude Code",
       "format": "claude-hooks",
       "config": ".claude/settings.json",
-      "root": "\"$CLAUDE_PROJECT_DIR\"",
+      "layout": "claude-project",
       "stdout": "",
       "toolOutcome": "event",
       "events": {
@@ -32,26 +32,31 @@
       "label": "Codex CLI",
       "format": "claude-hooks",
       "config": ".codex/hooks.json",
-      "root": "\"$(git rev-parse --show-toplevel 2>/dev/null)\"",
+      "layout": "installation",
       "stdout": "{}",
+      "sessionEndTimeout": 3,
       "toolOutcome": "unknown",
       "events": {
         "SessionStart": "session.start",
         "UserPromptSubmit": "prompt",
         "PostToolUse": "tool",
         "PermissionRequest": "permission",
-        "Stop": "turn.end"
+        "SubagentStart": "subagent.start",
+        "SubagentStop": "subagent.stop",
+        "PostCompact": "compact",
+        "Stop": "turn.end",
+        "SessionEnd": "session.end"
       },
       "notes": [
         "Codex runs a project's hooks only after a person trusts them in Codex; until then no event arrives.",
-        "No session-end, subagent, compaction or failed-turn event."
+        "Lifecycle mappings follow the Codex 0.172.0 hook schemas. The probe does not exercise live Codex hook discovery or trust."
       ]
     },
     "antigravity": {
       "label": "Antigravity CLI (agy)",
       "format": "antigravity-hooks",
       "config": ".agents/hooks.json",
-      "root": "..",
+      "layout": "config-dir",
       "stdout": "{}",
       "toolOutcome": "unknown",
       "events": {
@@ -70,6 +75,7 @@
       "format": "pi-extension",
       "config": ".pi/settings.json",
       "toolOutcome": "isError",
+      "promptSource": "pi-input",
       "events": {
         "session_start": "session.start",
         "input": "prompt",

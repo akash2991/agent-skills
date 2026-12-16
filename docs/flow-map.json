@@ -1257,7 +1257,7 @@
       "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
       "steps": [
         [
-          "Preflight native settings and install the registry with its hooks on pull, keeping project-owned settings",
+          "Preflight registry paths and native settings, then merge hooks in place on pull; bind installed Codex hooks to their pull target",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
@@ -1275,13 +1275,13 @@
           ""
         ],
         [
-          "Verify store ownership, type and permissions; append one private line or skip, printing only what the harness requires",
+          "Verify store ownership, type and permissions before appending; command launchers emit only a no-op response even on collector startup failure",
           "det",
           "runtime/telemetry/collect.cjs",
           ""
         ],
         [
-          "Summarize observed session activity and omit metrics the harness cannot report",
+          "Summarize observed activity, distinguish known human wait from source-agnostic gaps, and omit metrics the harness cannot report",
           "det",
           "runtime/telemetry/read.cjs",
           ""

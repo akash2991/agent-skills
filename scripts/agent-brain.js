@@ -6,6 +6,7 @@ const { pullInstall, installStatus } = require('./lib/pull-install');
 const { RUNTIME_PATH, planLangfuseMarker, preflightLangfuse, installLangfuse } = require('./lib/langfuse');
 const { GUARD_PATH, checkGuardSettings, installGuard } = require('./lib/guard-install');
 const { atomicJSON } = require('./lib/native-settings');
+const { isWithin } = require('./lib/install-paths');
 const telemetry = require('./lib/telemetry-install');
 
 const SOURCE_ROOT = path.resolve(__dirname, '..');
@@ -93,8 +94,12 @@ function onboard(opts) {
   if (opts.check) {
     const { load } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'read.cjs'));
     const { checkout } = require(path.join(SOURCE_ROOT, telemetry.SOURCE_PATH, 'core.cjs'));
-    const project = checkout(target).project || target;
-    const events = load({ days: 7 }).filter(event => event.project === project);
+    const { root, project } = checkout(target);
+    const events = load({ days: 7 }).filter(event => {
+      if (project && target === root) return event.project === project;
+      // A nested installation and a non-Git target are scoped by their working directory.
+      return typeof event.cwd === 'string' && path.isAbsolute(event.cwd) && isWithin(target, event.cwd);
+    });
     let silent = 0;
     for (const name of names) {
       if (!Object.hasOwn(registry.harnesses, name)) throw new Error(`Unknown harness: ${name}. Known: ${Object.keys(registry.harnesses).join(', ')}`);
@@ -126,7 +131,7 @@ function onboard(opts) {
     console.log(`  hooks: ${entry.config} ${item.changed ? 'updated' : 'already registered'}`);
     console.log(`  probe: ${result.ok ? 'one normalized event recorded, no command text kept, nothing sent to the agent' : `FAILED: ${result.reason}`}`);
     console.log(`  reports: ${reports.join('; ')}`);
-    if (missing.length) console.log(`  cannot report: ${missing.join('; ')}`);
+    if (missing.length) console.log(`  not recorded by this adapter: ${missing.join('; ')}`);
     for (const note of entry.notes || []) console.log(`  note: ${note}`);
   }
   console.log(`target: ${target}`);

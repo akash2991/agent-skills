@@ -20,6 +20,8 @@ const PERSONA = /^[a-z][a-z0-9-]{0,79}$/;
 const TICKET = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,9}-[1-9]\d{0,5})(?![A-Za-z0-9])/;
 const PANE = /^[A-Za-z0-9_.:-]{1,120}$/;
 const MAX_LINE = 3500;
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9 ._:/()[\]-]{0,127}$/;
+const PI_INPUT_SOURCES = new Set(['interactive', 'extension', 'rpc']);
 
 // A conservative lexer for simple shell commands. Never execute or expand anything. Unsupported shell structure
 // (including substitutions and redirections/heredocs) discards classification rather than searching its contents.
@@ -129,11 +131,11 @@ function promptTarget(args) {
   return positional.length === 2 ? destination(positional[0]) : undefined;
 }
 
-function pick(object, keys) {
+function pick(object, keys, accept = value => value !== undefined && value !== null && value !== '') {
   for (const key of keys) {
     let value = object;
     for (const part of key.split('.')) value = value && typeof value === 'object' ? value[part] : undefined;
-    if (value !== undefined && value !== null && value !== '') return value;
+    if (accept(value)) return value;
   }
   return undefined;
 }
@@ -244,7 +246,7 @@ function derive(event, { env = process.env, run } = {}) {
   for (const [key, variable] of [['pane', 'HERDR_PANE_ID'], ['tab', 'HERDR_TAB_ID'], ['workspace', 'HERDR_WORKSPACE_ID']]) {
     if (PANE.test(env[variable] || '')) out[key] = env[variable];
   }
-  const label = ['session.start', 'prompt', 'invoke'].includes(event.event) ? tabLabel(env, run) : undefined;
+  const label = ['session.start', 'prompt'].includes(event.event) ? tabLabel(env, run) : undefined;
   const sources = [['branch', place.branch], ['worktree', place.root && path.basename(place.root)], ['tab', label]];
   for (const [source, value] of sources) {
     const ticket = ticketIn(value);
@@ -271,8 +273,10 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
   set('turn', pick(payload, ['turn_id', 'turnId']), ID);
   set('agentId', pick(payload, ['agent_id', 'agentId']), ID);
   set('agentType', pick(payload, ['agent_type', 'agentType']), NAME);
-  set('model', pick(payload, ['model', 'modelName', 'model.id']), /^[A-Za-z0-9][A-Za-z0-9 ._:/()[\]-]{0,127}$/);
-  set('source', pick(payload, ['source']), NAME);
+  set('model', pick(payload, ['model', 'modelName', 'model.id'], value => text(value, MODEL)), MODEL);
+  if (kind === 'prompt' && entry.promptSource === 'pi-input') {
+    if (PI_INPUT_SOURCES.has(payload.source)) event.source = payload.source;
+  } else set('source', payload.source, NAME);
   set('reason', pick(payload, ['reason']), NAME);
   set('notice', pick(payload, ['notification_type', 'notificationType']), NAME);
   const cwd = pick(payload, ['cwd', 'workspacePaths.0']);
