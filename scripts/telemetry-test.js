@@ -283,6 +283,50 @@ test('each harness spelling becomes the same event, and no content survives', ()
   assert.deepEqual(core.normalize('antigravity', { hookEventName: 'PreInvocation', conversationId: 's', invocationNum: 3 }), { v: 1, event: 'invoke', harness: 'antigravity', session: 's', invocation: 3 });
 });
 
+test('Antigravity reconciles continuation stops rather than inventing prompts, turns or idle gaps', () => {
+  const native = (seconds, hookEventName, fields) => ({ t: new Date(seconds * 1000).toISOString(), ...core.normalize('antigravity', {
+    hookEventName, conversationId: 'execution-loop', lastUserInput: 'PRIVATE_USER_TEXT', ...fields,
+  }) });
+  const invoke = seconds => native(seconds, 'PreInvocation', { invocationNum: 0 });
+  const stop = (seconds, executionNum) => native(seconds, 'Stop', {
+    executionNum, continuationActive: executionNum > 0, fullyIdle: true, terminationReason: 'NO_TOOL_CALL', error: 'PRIVATE_STOP_TEXT',
+  });
+  const metrics = events => {
+    const [s] = summarize(events);
+    return [s.prompts, s.turns, s.promptGapMs];
+  };
+  const first = [invoke(1), stop(2, 0)];
+  const continued = [...first, invoke(3), stop(4, 1)];
+  assert.deepEqual(metrics(continued), [1, 1, 0]);
+  assert.deepEqual(metrics([...first, invoke(3), stop(4, 0)]), [2, 2, 1000]);
+  assert.deepEqual(metrics([...continued, invoke(5), stop(6, 2), invoke(10), stop(11, 0)]), [2, 2, 4000],
+    'next-prompt timing uses the last continuation stop');
+  assert.deepEqual([continued[3].executionNum, continued[3].continuationActive], [1, true]);
+  assert.deepEqual([continued[1].executionNum, continued[1].continuationActive], [0, false]);
+  assert.doesNotMatch(JSON.stringify(continued), /PRIVATE_|NO_TOOL_CALL|fullyIdle/);
+  const unexpected = native(3, 'PreInvocation', { executionNum: 1, continuationActive: true });
+  assert.equal(Object.hasOwn(unexpected, 'executionNum'), false);
+  assert.equal(Object.hasOwn(unexpected, 'continuationActive'), false);
+  assert.equal(Object.hasOwn(core.normalize('claude', { hook_event_name: 'Stop', executionNum: 0 }), 'executionNum'), false);
+
+  // Without a later Stop, the pending invocation could belong to either the same or a new turn.
+  assert.deepEqual(metrics([...first, invoke(3)]), [undefined, 1, undefined]);
+  for (const ambiguous of [
+    [invoke(3), stop(4, 1)], // continuation without the preceding Stop in the lookback
+    [...first, invoke(3), stop(4, 2)], // skipped execution attempt
+    [...first, invoke(3), native(4, 'Stop', { executionNum: 0, continuationActive: true })], // conflicting metadata
+    [...first, invoke(3), native(4, 'Stop', { executionNum: '0', continuationActive: false })], // mistyped metadata
+  ]) assert.deepEqual(metrics(ambiguous), [undefined, undefined, undefined]);
+
+  // Legacy normalized Stop events had no continuation metadata. They can't support these metrics.
+  const legacy = continued.map(({ executionNum, continuationActive, ...event }) => event);
+  const tool = native(5, 'PostToolUse', { error: '', toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } });
+  const [old] = summarize([...legacy, tool]);
+  for (const key of ['prompts', 'turns', 'promptGapMs']) assert.equal(Object.hasOwn(old, key), false, key);
+  assert.deepEqual([old.tools, old.acts.test], [1, 1]);
+  assert.ok(install.coverage(harnesses.antigravity).reports.includes('prompt proxy (when turn boundaries are known)'));
+});
+
 test('Antigravity uses only its explicit native error string for tool outcomes', () => {
   const at = seconds => new Date(seconds * 1000).toISOString();
   const agy = (seconds, command, fields) => ({ t: at(seconds), ...core.normalize('antigravity', {
@@ -886,9 +930,9 @@ test('a session summary counts what happened, times the waits, and leaves out wh
     { t: at(50), event: 'session.start', ...child },
     { t: at(51), event: 'invoke', ...child },
     { t: at(52), event: 'invoke', ...child },
-    { t: at(53), event: 'turn.end', ...child },
+    { t: at(53), event: 'turn.end', executionNum: 0, continuationActive: false, ...child },
     { t: at(63), event: 'invoke', ...child },
-    { t: at(64), event: 'session.end', ...child },
+    { t: at(64), event: 'turn.end', executionNum: 0, continuationActive: false, ...child },
     { t: at(70), event: 'turn.end', harness: 'claude' },
   ].sort((a, b) => Date.parse(a.t) - Date.parse(b.t));
   const [p, c] = ['parent', 'child'].map(id => summarize(events).find(s => s.session === id));
@@ -896,10 +940,10 @@ test('a session summary counts what happened, times the waits, and leaves out wh
   assert.deepEqual(
     { prompts: p.prompts, turns: p.turns, tools: p.tools, toolFails: p.toolFails, acts: p.acts, testFails: p.testFails, skills: p.skills, subagents: p.subagents, permissions: p.permissions, compactions: p.compactions, failedTurns: p.failedTurns, promptGapMs: p.promptGapMs, blockedMs: p.blockedMs, persona: p.persona, ticket: p.ticket, ended: p.ended, parent: p.parent },
     { prompts: 2, turns: 1, tools: 4, toolFails: 1, acts: { spawn: 1, test: 2, commit: 1 }, testFails: 1, skills: ['linear'], subagents: 1, permissions: 1, compactions: 1, failedTurns: 1, promptGapMs: 60_000, blockedMs: 30_000, persona: 'orchestrator', ticket: 'FAC-1', ended: false, parent: undefined });
-  // Antigravity has no prompt event: the first model call after a turn ends counts. It has no permission or
+  // Antigravity uses the first model call of each established turn as a proxy. It has no permission or
   // compaction event, so those are absent, not zero.
   // Old spawn records lacked a validated target harness, and this start is not known to be fresh.
-  assert.deepEqual([c.prompts, c.turns, c.promptGapMs, c.parent, c.unconfirmedSpawnFrom], [2, 1, 10_000, undefined, undefined]);
+  assert.deepEqual([c.prompts, c.turns, c.promptGapMs, c.parent, c.unconfirmedSpawnFrom], [2, 2, 10_000, undefined, undefined]);
   for (const key of ['permissions', 'blockedMs', 'subagents', 'compactions', 'failedTurns', 'ended']) assert.equal(Object.hasOwn(c, key), false, key);
 });
 
@@ -1823,7 +1867,9 @@ test('agent-brain onboard registers, probes and reports a harness, and checks fo
   const target = projectFixture();
   const one = cli(brain, ['onboard', 'codex', '--target', target]);
   assert.equal(one.status, 0, one.stderr);
-  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe: one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; prompts; tool calls; permission prompts; child session starts; root and child turn ends; compactions; root session shutdown\n {2}not recorded by this adapter: native tool outcomes; failed turns; child session shutdown; per-parent subagent totals\n {2}note: Codex runs a project's hooks only after a person trusts them/);
+  assert.match(one.stdout, /^codex \(Codex CLI\)\n {2}hooks: \.codex\/hooks\.json updated\n {2}probe \(sh-only\): one normalized event recorded, no command text kept, nothing sent to the agent\n {2}reports: session start; prompts; tool calls; permission prompts; child session starts; root and child turn ends; compactions; root session shutdown\n {2}not recorded by this adapter: native tool outcomes; failed turns; child session shutdown; per-parent subagent totals\n {2}note: Codex runs a project's hooks only after a person trusts them/);
+  assert.match(one.stdout, /POSIX-compatible session shell; PowerShell session shells are unsupported/);
+  assert.match(one.stdout, /Command hook probes use sh, not the harness's native session shell/);
   assert.equal(fs.existsSync(path.join(target, '.claude/settings.json')), false, 'only the named harness is registered');
 
   const all = cli(brain, ['onboard', '--target', target]);
@@ -1982,7 +2028,7 @@ test('onboard --like only authors in the brain source; normal pulls distribute t
 
   const result = cli(brain, [...args, '--target', brain]);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^defined newcli from codex's hook format in runtime\/telemetry\/harnesses\.json; commit that file in the brain\nnewcli \(New CLI\)\n {2}hooks: \.newcli\/hooks\.json updated\n {2}probe: one normalized event recorded/);
+  assert.match(result.stdout, /^defined newcli from codex's hook format in runtime\/telemetry\/harnesses\.json; commit that file in the brain\nnewcli \(New CLI\)\n {2}hooks: \.newcli\/hooks\.json updated\n {2}probe \(sh-only\): one normalized event recorded/);
   const entry = readJson(path.join(brain, 'runtime/telemetry/harnesses.json')).harnesses.newcli;
   assert.deepEqual([entry.format, entry.config, entry.stdout, entry.events], ['claude-hooks', '.newcli/hooks.json', '{}', readJson(path.join(ROOT, 'runtime/telemetry/harnesses.json')).harnesses.codex.events]);
   assert.match(entry.notes[0], /not yet seen running/);
@@ -2004,7 +2050,7 @@ test('onboard --like only authors in the brain source; normal pulls distribute t
   assert.match(second.stdout, /Factory telemetry: registered for .*newcli, deepcli; already registered/);
   const olderCli = cli(ROOT, ['onboard', 'newcli', '--target', target]);
   assert.equal(olderCli.status, 0, olderCli.stderr);
-  assert.match(olderCli.stdout, /already registered\n  probe: one normalized event recorded/);
+  assert.match(olderCli.stdout, /already registered\n  probe \(sh-only\): one normalized event recorded/);
 
   for (const [args, message] of [
     [['newcli', '--like', 'codex', '--config', '.x/hooks.json'], /already in the registry/],

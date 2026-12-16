@@ -142,6 +142,41 @@ function updateAttribution(session, event, separateSubagentSessions) {
   }
 }
 
+function countPrompt(session, at) {
+  if (session.prompts === undefined) return;
+  session.prompts += 1;
+  if (session.idleSince !== null) {
+    if (session.promptGapMs !== undefined) session.promptGapMs += at - session.idleSince;
+    session.idleSince = null;
+  }
+  session.awaitingPrompt = false;
+}
+
+// An Antigravity Stop is an execution attempt boundary, not proof that a project hook let the
+// turn end. Only the next Stop tells us whether intervening model calls belong to a continuation.
+function observeExecution(session, event, at) {
+  const state = session.continuations;
+  if (state.unknown) return;
+  if (event.event === 'invoke') {
+    state.firstInvocation ??= at;
+    return;
+  }
+  if (event.event !== 'turn.end') return;
+  const attempt = event.executionNum;
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || event.continuationActive !== (attempt > 0) ||
+    (attempt > 0 && (state.attempt === null || attempt !== state.attempt + 1))) {
+    state.unknown = true;
+    return;
+  }
+  if (attempt === 0) {
+    session.turns += 1;
+    if (state.firstInvocation !== null) countPrompt(session, state.firstInvocation);
+  }
+  state.attempt = attempt;
+  state.firstInvocation = null;
+  session.idleSince = at;
+}
+
 function summarize(events) {
   const sessions = new Map();
   const occupancyByPane = new Map();
@@ -162,6 +197,7 @@ function summarize(events) {
       if (known.has('prompt') || known.has('invoke')) s.prompts = 0;
       if (known.has('turn.end') || (separateSubagentSessions && known.has('subagent.stop'))) s.turns = 0;
       if (Object.hasOwn(s, 'prompts') && Object.hasOwn(s, 'turns')) s.promptGapMs = 0;
+      if (entry?.stopContinuations === true && known.has('turn.end')) s.continuations = { attempt: null, firstInvocation: null };
       if (known.has('tool') || known.has('tool.fail')) {
         Object.assign(s, { tools: 0, acts: {}, skills: [] });
         if (hasToolOutcomeSignal(entry)) Object.assign(s, { toolFails: 0, testFails: 0 });
@@ -195,16 +231,9 @@ function summarize(events) {
     updateAttribution(s, event, separateSubagentSessions);
     for (const key of ['pane', 'tab', 'workspace', 'model']) if (event[key]) s[key] = event[key];
     if (s.blockedSince !== null && event.event !== 'permission' && event.event !== 'notify') { s.blockedMs += at - s.blockedSince; s.blockedSince = null; }
-    const prompt = event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt);
-    if (prompt && s.prompts !== undefined) {
-      s.prompts += 1;
-      if (s.idleSince !== null) {
-        if (s.promptGapMs !== undefined) s.promptGapMs += at - s.idleSince;
-        s.idleSince = null;
-      }
-      s.awaitingPrompt = false;
-    }
-    if (ownTurnEnd) {
+    if (s.continuations) observeExecution(s, event, at);
+    else if (event.event === 'prompt' || (event.event === 'invoke' && s.awaitingPrompt)) countPrompt(s, at);
+    if (ownTurnEnd && !s.continuations) {
       // Codex may redeliver Stop/SubagentStop within one native turn. Count the ID once per
       // session, but time the next prompt from the last stop. ID-less records retain their count.
       if (separateSubagentSessions && typeof event.turn === 'string' && event.turn) {
@@ -250,7 +279,13 @@ function summarize(events) {
   for (const s of list) {
     const candidate = candidates.get(s.session);
     if (candidate) s.unconfirmedSpawnFrom = candidate;
-    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns']) delete s[key];
+    if (s.continuations) {
+      const { unknown, firstInvocation } = s.continuations;
+      if (unknown) delete s.turns;
+      // Do not guess that an invocation still awaiting its Stop is a new prompt.
+      if (unknown || firstInvocation !== null) { delete s.prompts; delete s.promptGapMs; }
+    }
+    for (const key of ['idleSince', 'blockedSince', 'awaitingPrompt', 'occupancy', 'changedPane', 'childLifecycle', 'seenTurns', 'continuations']) delete s[key];
   }
   return list.sort((a, b) => b.end - a.end);
 }

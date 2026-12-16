@@ -134,13 +134,14 @@ function onboard(opts) {
     if (!result.ok) failed += 1;
     console.log(`${name} (${entry.label})`);
     console.log(`  hooks: ${entry.config} ${item.changed ? 'updated' : 'already registered'}`);
-    console.log(`  probe: ${result.ok ? 'one normalized event recorded, no command text kept, nothing sent to the agent' : `FAILED: ${result.reason}`}`);
+    const probeLabel = entry.format === 'pi-extension' ? 'probe' : 'probe (sh-only)';
+    console.log(`  ${probeLabel}: ${result.ok ? 'one normalized event recorded, no command text kept, nothing sent to the agent' : `FAILED: ${result.reason}`}`);
     console.log(`  reports: ${reports.join('; ')}`);
     if (missing.length) console.log(`  not recorded by this adapter: ${missing.join('; ')}`);
     for (const note of entry.notes || []) console.log(`  note: ${note}`);
   }
   console.log(`target: ${target}`);
-  console.log(`A probe runs the hook by hand. To confirm a real session, start one in the target and run: agent-brain onboard${opts.harness ? ` ${opts.harness}` : ''} --check --target ${target}`);
+  console.log(`Command hook probes use sh, not the harness's native session shell. To confirm real delivery, start one in the target and run: agent-brain onboard${opts.harness ? ` ${opts.harness}` : ''} --check --target ${target}`);
   return failed ? 1 : 0;
 }
 

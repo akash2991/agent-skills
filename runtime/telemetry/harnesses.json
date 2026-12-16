@@ -62,7 +62,8 @@
       "notes": [
         "Codex runs a project's hooks only after a person trusts them in Codex; until then no event arrives.",
         "Codex 0.172.0 child turns use their own session ID. The hooks do not identify a parent for child totals or report child shutdown.",
-        "The probe does not exercise live Codex hook discovery or trust."
+        "Codex must run hooks in a POSIX-compatible session shell; PowerShell session shells are unsupported by this launcher.",
+        "The sh-only probe does not exercise the session shell, native hook discovery, or trust."
       ]
     },
     "antigravity": {
@@ -73,6 +74,7 @@
       "stdout": "{}",
       "shell": { "tools": ["run_command"], "name": "toolCall.name", "input": "toolCall.args", "argument": "CommandLine" },
       "toolOutcome": "error-string",
+      "stopContinuations": true,
       "events": {
         "SessionStart": "session.start",
         "PreInvocation": "invoke",
@@ -80,7 +82,7 @@
         "Stop": "turn.end"
       },
       "notes": [
-        "No prompt event: the first model call after a turn ends is counted as the prompt.",
+        "No prompt event: the first observed model invocation of a distinguishable turn is a prompt proxy. Stops from the same continuation are reconciled.",
         "No permission, session-end, subagent or compaction event."
       ]
     },

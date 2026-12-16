@@ -360,6 +360,12 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
   const prompt = pick(payload, ['prompt', 'text', 'lastUserInput']);
   if (kind === 'prompt' && typeof prompt === 'string') event.promptChars = prompt.length;
   if (kind === 'invoke' && Number.isInteger(payload.invocationNum)) event.invocation = payload.invocationNum;
+  if (entry.stopContinuations === true && native === 'Stop' && kind === 'turn.end') {
+    const executionNum = nativeField(payload, 'executionNum');
+    const continuationActive = nativeField(payload, 'continuationActive');
+    if (Number.isSafeInteger(executionNum) && executionNum >= 0) event.executionNum = executionNum;
+    if (typeof continuationActive === 'boolean') event.continuationActive = continuationActive;
+  }
   if (kind === 'tool' || kind === 'tool.fail' || kind === 'permission') {
     set('tool', pick(payload, ['tool_name', 'toolName', 'toolCall.name']), NAME);
     set('toolId', pick(payload, ['tool_use_id', 'toolCallId', 'toolCall.id']), ID);

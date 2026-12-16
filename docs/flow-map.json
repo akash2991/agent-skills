@@ -1311,13 +1311,13 @@
           ""
         ],
         [
-          "Count Codex root and child turns by native ID within each session, clear stale attribution, and report only unconfirmed launch matches; dispatch never implies ancestry",
+          "Deduplicate Codex turns by native ID per session, reconcile Antigravity continuation stops or omit ambiguous totals, clear stale attribution, and report only unconfirmed launch matches",
           "det",
           "runtime/telemetry/read.cjs",
           ""
         ],
         [
-          "Preflight native settings (including Codex handler shapes) before writing; use the same physical directory for registration, probes and rolling seven-day delivery checks; author definitions only in the brain source",
+          "Preflight native settings (including Codex handler shapes) before writing; use the same physical directory for registration, sh-only command probes and rolling seven-day delivery checks; author definitions only in the brain source",
           "det",
           "scripts/agent-brain.js",
           ""

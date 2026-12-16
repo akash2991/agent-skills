@@ -371,8 +371,8 @@ function samplePayload(entry, native, cwd) {
   return { hook_event_name: native, session_id: 'onboard-probe-0001', cwd, tool_name: 'Bash', tool_use_id: 'probe-1', tool_input: { command: 'npm test' } };
 }
 
-// Runs the registered command (or loads the registered extension) once with a sample payload and a private store,
-// and reports what reached the store and what reached the agent-visible channel.
+// Runs the registered command under sh (or loads the extension) with sample input and a private store.
+// This does not exercise the harness's native session shell, discovery, or trust.
 function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
   target = resolveTargetDirectory(target);
   const { registry } = readRegistry(target, dir);
@@ -453,6 +453,7 @@ function coverage(entry) {
   if (kinds.has('tool') && hasToolOutcomeSignal(entry)) kinds.add('toolOutcome');
   const labels = { ...CANONICAL };
   if (entry.toolOutcome === 'isError') labels.toolOutcome = 'final reported tool status';
+  if (entry.stopContinuations === true) labels.prompt = 'prompt proxy (when turn boundaries are known)';
   if (entry.separateSubagentSessions === true) {
     labels['subagent.start'] = 'child session starts';
     labels['session.end'] = 'root session shutdown';
