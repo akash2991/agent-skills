@@ -62,6 +62,8 @@ Default pull also installs [factory telemetry](../runtime/telemetry/README.md) a
 
 The explicit `--langfuse` option merges native project tracing declarations; `--worktree-bootstrap` additionally opts into native Pi user package registration. Settings and the tracing opt-in marker stay outside the brain's replace/prune manifest; runtime files under `.agent-brain/observability/` are managed. Authentication remains a separate step described in `references/tool-auth.md`.
 
+Installing hooks does not put any application documents under sync. Add entries to the project's root `models.json` → `artifacts`; a new install starts with `[]`, and later pulls preserve that list. Verify the installed reader with `node .agents/skills/documentation/scripts/artifact-sync.js context --path <repo-relative-doc>`. An unknown source revision is a reason to check the code, not to wait for a model. The check runs locally; PRs created in the web UI do not remotely start an installed hook.
+
 Commit or stash your work before pulling. Do not edit installed files or run another pull concurrently. The installer preflights paths and uses per-file atomic writes, but an interrupted update is not a repository-wide transaction.
 
 ## Installed layout

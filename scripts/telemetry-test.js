@@ -1502,10 +1502,15 @@ test('a pull installs the runtime, registers every harness, and a second pull ch
   assert.match(first.stdout, /Factory telemetry: registered for claude, codex, antigravity, pi; updated \.claude\/settings\.json, \.codex\/hooks\.json, \.agents\/hooks\.json, \.pi\/settings\.json\.\n$/);
   assert.deepEqual(fs.readdirSync(path.join(target, install.TELEMETRY_PATH)).sort(), ['README.md', 'collect.cjs', 'core.cjs', 'harnesses.json', 'pi.cjs', 'read.cjs']);
   for (const name of ['claude', 'codex', 'antigravity', 'pi']) assert.equal(install.probe(target, name).ok, true, name);
-  // The guard and the artifact sync registered by the same pull are still there.
+  // Telemetry shares PostToolUse with W12's Read hook, and the other registrations still coexist.
   const claude = readJson(path.join(target, '.claude/settings.json'));
   assert.ok(claude.hooks.PreToolUse.some(group => group.hooks.some(hook => /guard\/claude-hook\.cjs/.test(hook.command))));
   assert.ok(claude.hooks.Stop.some(group => group.hooks.some(hook => /artifact-sync\.js/.test(hook.command))));
+  const { CLAUDE_READ_COMMAND, PI_EXTENSION } = require('./lib/artifact-sync-settings');
+  const read = { matcher: 'Read', hooks: [{ type: 'command', command: CLAUDE_READ_COMMAND, timeout: 5 }] };
+  assert.equal(claude.hooks.PostToolUse.filter(group => group.matcher === 'Read').length, 1);
+  assert.deepEqual(claude.hooks.PostToolUse.find(group => group.matcher === 'Read'), read);
+  assert.ok(fs.existsSync(path.join(target, '.claude/skills/documentation/scripts/artifact-context.cjs')));
   const agy = readJson(path.join(target, '.agents/hooks.json'));
   assert.ok(agy['agent-brain-branch-guard']);
   assert.ok(agy['agent-brain-artifact-sync']);
@@ -1514,6 +1519,7 @@ test('a pull installs the runtime, registers every harness, and a second pull ch
   const extensions = readJson(path.join(target, '.pi/settings.json')).extensions;
   assert.equal(extensions.length, 4);
   assert.equal(extensions.filter(value => value === custom).length, 1);
+  assert.equal(extensions.filter(value => value === PI_EXTENSION).length, 1);
 
   const before = ['.claude/settings.json', '.codex/hooks.json', '.agents/hooks.json', '.pi/settings.json'].map(rel => fs.readFileSync(path.join(target, rel), 'utf8'));
   const second = pull();
