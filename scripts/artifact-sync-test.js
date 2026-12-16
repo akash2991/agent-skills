@@ -763,13 +763,103 @@ test('sparse caller stays sparse while the updater can read the excluded source 
   assert.equal(report.inspectedSourceCommit, r.head);
 });
 
+test('clean pointer and hydrated checkouts cannot share coverage or silently renew an unchanged source', () => {
+  const r = repo();
+  const file = 'src/b.js', healthy = 'docs/page.html';
+  fs.writeFileSync(path.join(r.root, '.gitattributes'), `${file} filter=api\n`);
+  git(['add', '.gitattributes'], r.root);
+  const head = pushChange(r.root, 'web/app.js');
+  runIt(r, { head, edit(cwd) {
+    assert.equal(fs.readFileSync(path.join(cwd, file), 'utf8'), 'unchanged\n');
+    edit(cwd);
+    fs.writeFileSync(path.join(cwd, healthy), 'ordinary page\n');
+  } });
+  land(r);
+  git(['push', '-q', 'origin', BRANCH], r.root);
+  const hydrate = cwd => {
+    git(['config', 'filter.api.smudge', "sed 's/^unchanged$/implementation/'"], cwd);
+    git(['config', 'filter.api.clean', "sed 's/^implementation$/unchanged/'"], cwd);
+  };
+  const reader = path.join(r.top, 'reader');
+  git(['clone', '-q', '--no-checkout', r.origin, reader], r.top);
+  hydrate(reader);
+  git(['checkout', '-q', BRANCH], reader);
+  for (const cwd of [r.root, reader]) {
+    assert.equal(git(['status', '--porcelain'], cwd), '');
+    assert.equal(git(['show', `HEAD:${file}`], cwd), 'unchanged');
+    assert.equal(context(cwd, healthy).status, 'current');
+  }
+  assert.equal(context(r.root).status, 'current');
+  assert.equal(fs.readFileSync(path.join(reader, file), 'utf8'), 'implementation\n');
+  assert.equal(context(reader).status, 'unknown');
+  assert.match(context(reader).reason, /materialized bytes.*src\/b.js/);
+  fs.writeFileSync(path.join(reader, 'src/a.js'), 'local change\n');
+  assert.equal(context(reader).status, 'unknown', 'a diff for a.js alone is not sufficient guidance either');
+
+  // The new private worktree will also be hydrated. Only a.js, not b.js, changed in this mapping.
+  hydrate(r.root);
+  pushChange(r.root, 'src/a.js');
+  const next = pushChange(r.root, 'web/app.js'), calls = [];
+  assert.deepEqual(sync.plan(r.root).due.find(d => d.path === 'docs/map.md').changed, ['src/a.js']);
+  assert.match(runIt(r, { head: next, calls, edit(cwd) {
+    assert.equal(fs.readFileSync(path.join(cwd, file), 'utf8'), 'implementation\n');
+    fs.writeFileSync(path.join(cwd, healthy), 'ordinary page updated\n');
+  } }), /skipped docs\/map.md: .*src\/b.js/);
+  assert.deepEqual(calls[0].scopes.map(s => s.path), [healthy]);
+  land(r);
+  assert.equal(context(r.root).inspectedSourceCommit, head, 'no renewed receipt');
+  assert.equal(context(r.root, healthy).inspectedSourceCommit, next);
+});
+
+test('artifact and rendered bytes must match at inspection, staging and read time', () => {
+  const r = repo(), doc = 'docs/map.md', output = 'docs/map.html', healthy = 'docs/page.html';
+  fs.writeFileSync(path.join(r.root, '.gitattributes'), `${doc} filter=doc\n${output} filter=page\n`);
+  git(['add', '.gitattributes'], r.root);
+  const head = pushChange(r.root);
+  runIt(r, { head });
+  land(r);
+  let inspected = head;
+  for (const [file, driver] of [[doc, 'doc'], [output, 'page']]) {
+    git(['config', `filter.${driver}.smudge`, "sed 's/^/hydrated:/'"], r.root);
+    git(['config', `filter.${driver}.clean`, "sed 's/^hydrated://'"], r.root);
+    fs.unlinkSync(path.join(r.root, file));
+    git(['checkout-index', '--', file], r.root);
+    assert.match(fs.readFileSync(path.join(r.root, file), 'utf8'), /^hydrated:/);
+    assert.equal(git(['hash-object', file], r.root), git(['rev-parse', `HEAD:${file}`], r.root));
+    git(['add', '--', file], r.root); // refresh the index stat cache after rematerializing the file
+    assert.equal(git(['status', '--porcelain'], r.root), '');
+    assert.equal(context(r.root, doc).status, 'unknown');
+    assert.match(context(r.root, output).reason, new RegExp(`materialized bytes.*${file}`));
+    const changed = pushChange(r.root);
+    assert.match(runIt(r, { head: changed }), new RegExp(`skipped ${doc}: .*${file}`));
+    git(['config', '--unset', `filter.${driver}.smudge`], r.root);
+    fs.unlinkSync(path.join(r.root, file));
+    git(['checkout-index', '--', file], r.root);
+    inspected = pushChange(r.root);
+    runIt(r, { head: inspected });
+    land(r);
+  }
+  // Initially canonical bytes. Only the renderer's new output cleans differently at staging time.
+  git(['config', '--unset', 'filter.doc.clean'], r.root);
+  pushChange(r.root);
+  const next = pushChange(r.root, 'web/app.js');
+  assert.match(runIt(r, { head: next, edit(cwd) {
+    fs.writeFileSync(path.join(cwd, doc), 'hydrated:new doc\n');
+    fs.writeFileSync(path.join(cwd, healthy), 'verified\n');
+  } }), /skipped docs\/map.md: .*docs\/map.html/);
+  land(r);
+  assert.equal(context(r.root, healthy).status, 'current');
+  assert.equal(context(r.root, doc).inspectedSourceCommit, inspected);
+  assert.deepEqual(git(['diff', '--name-only', next, 'HEAD'], r.root), healthy);
+});
+
 test('old receipts cannot establish freshness or narrow a new inspection; remapping also requires full coverage', () => {
   const r = repo();
   runIt(r);
   land(r);
   const message = git(['log', '-1', '--format=%B'], r.root);
-  assert.match(message, /W12-Inspection-v3: /);
-  git(['commit', '-q', '--amend', '-m', message.replace('W12-Inspection-v3: ', 'W12-Inspection-v2: ')], r.root);
+  assert.match(message, /W12-Inspection-v4: /);
+  git(['commit', '-q', '--amend', '-m', message.replace('W12-Inspection-v4: ', 'W12-Inspection-v3: ')], r.root);
   for (const f of ['docs/map.md', 'docs/map.html']) assert.equal(context(r.root, f).status, 'unknown');
   const next = promptedRun(r, 'claude', pushChange(r.root, 'src/b.js'));
   assert.equal(next.scopes[0].since, null);

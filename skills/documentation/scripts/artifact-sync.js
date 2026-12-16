@@ -439,7 +439,8 @@ function checkPublication(cwd, head, commit, allowed) {
 // Read-side evidence only. Never use commit text to authorize a push, review exemption, or merge.
 // v1 attested a source head but prompted from the scheduler watermark. It cannot prove inspection continuity.
 // v2 did not guarantee that a sparse publishing worktree materialized the mapped source files.
-const INSPECTION = 'W12-Inspection-v3: ';
+// v3 did not bind the materialized source and artifact bytes to the blobs in the receipt's trees.
+const INSPECTION = 'W12-Inspection-v4: ';
 
 function commitMessage({ due, head, branch, tree, touched, ticket, sync }) {
   const artifacts = due.filter(d => [d.path, ...(d.outputs || [])].some(f => touched.includes(f))).map(d => d.path);
@@ -487,8 +488,8 @@ function treeLinks(root, ref, tracked) {
   const links = [];
   for (const row of gitRecords(root, ['ls-tree', '-r', '-z', ref])) {
     const file = row.slice(row.indexOf('\t') + 1);
-    tracked?.add(file);
     const [mode, , oid] = row.split('\t', 1)[0].split(' ');
+    tracked?.set(file, { mode, oid });
     if (mode === '120000' || mode === '160000') links.push({ mode, file, oid });
   }
   return links;
@@ -608,33 +609,80 @@ function completePublication(root, commit, paths) {
   return tree.length === paths.size && tree.every(row => /^100(?:644|755) blob /.test(row));
 }
 
+// Hash literal file bytes with Git's blob framing; never run a filter to prove what a checkout contains.
+// Bound reads per mapping, stream large files, and share successful comparisons across overlapping mappings.
+function byteCheck(root, tracked) {
+  const verified = new Set(), chunk = Buffer.allocUnsafe(64 * 1024);
+  return (files, allowNew = false) => {
+    let remaining = 128 * 1024 * 1024;
+    for (const file of files) {
+      const blob = tracked.get(file);
+      const failure = { file, reason: 'cannot verify materialized bytes against Git blob' };
+      try {
+        // Check ancestors top down before reading, including for a newly created artifact/output.
+        const parts = file.split('/');
+        if (parts.some(p => !p || p === '.' || p === '..')) return failure;
+        let name = root;
+        for (const part of parts.slice(0, -1)) {
+          name = path.join(name, part);
+          const dir = fs.lstatSync(name, { throwIfNoEntry: false });
+          if (dir && !dir.isDirectory()) return failure;
+        }
+        name = path.join(root, file);
+        const stat = fs.lstatSync(name, { throwIfNoEntry: false });
+        if (!blob && allowNew && !stat) continue;
+        if (!stat?.isFile() || !blob || !/^100(?:644|755)$/.test(blob.mode)) return failure;
+        remaining -= stat.size;
+        if (remaining < 0) return { file, reason: 'materialized byte check exceeds 128 MiB at' };
+        if (verified.has(file)) continue;
+        const fd = fs.openSync(name, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        try {
+          if (!fs.fstatSync(fd).isFile()) return failure;
+          const hash = crypto.createHash(blob.oid.length === 64 ? 'sha256' : 'sha1').update(`blob ${stat.size}\0`);
+          for (let left = stat.size; left > 0;) {
+            const n = fs.readSync(fd, chunk, 0, Math.min(left, chunk.length));
+            if (!n) return failure;
+            hash.update(chunk.subarray(0, n));
+            left -= n;
+          }
+          if (fs.readSync(fd, chunk, 0, 1) || hash.digest('hex') !== blob.oid) return failure;
+          verified.add(file);
+        } finally { fs.closeSync(fd); }
+      } catch { return failure; }
+    }
+    return null;
+  };
+}
+
+function materializedPaths(entry, tracked) {
+  const paths = ownedPaths([entry]), sources = entry.sources.map(globToRegExp);
+  for (const [file, { mode }] of tracked) {
+    if (mode !== '160000' && sources.some(re => re.test(file))) paths.add(file);
+  }
+  return paths; // direct gitlink sources attest only the pointer; artifacts/outputs must be regular
+}
+
 // The watermark selects artifacts to schedule, never the scope of their receipts. Work from the private
 // checkout at the publication parent. Reuse a landed inspection only for the same mapping and artifact tree.
 function inspectionScopes(root, head, due) {
-  const tracked = new Set();
-  const links = treeLinks(root, head, tracked);
+  const tracked = new Map();
+  const links = treeLinks(root, head, tracked), check = byteCheck(root, tracked);
   const proofLinks = new Map();
   const eligible = [], scopes = [], skipped = [];
   for (const entry of due) {
     const policy = linkPolicy(entry.sources);
-    const link = obstruction(links, policy);
-    if (link) { skipped.push({ path: entry.path, ...link }); continue; }
+    const problem = obstruction(links, policy) || check(materializedPaths(entry, tracked), true);
+    if (problem) { skipped.push({ path: entry.path, ...problem }); continue; }
     const proof = !entry.retry && inspection(root, entry);
     if (proof && !proofLinks.has(proof.source)) proofLinks.set(proof.source, treeLinks(root, proof.source));
     const paths = ownedPaths([entry]);
     const continuous = proof && !obstruction(proofLinks.get(proof.source), policy) && definition(entry) === definition(proof.entry) && completePublication(root, proof.commit, paths)
       && !changedFiles([proof.commit, head], root).some(f => paths.has(f));
-    const files = continuous ? changedFiles([proof.source, head], root) : [...tracked];
+    const files = continuous ? changedFiles([proof.source, head], root) : [...tracked.keys()];
     const sources = dueEntries([entry], files)[0]?.changed || [];
     const selected = new Set(sources);
     const gitlinks = links.filter(l => l.mode === '160000' && selected.has(l.file)).map(({ file, oid }) => ({ file, oid }));
     const present = sources.filter(f => tracked.has(f));
-    const pointers = new Set(gitlinks.map(l => l.file));
-    for (const file of present) {
-      if (pointers.has(file)) continue; // the inspected value is the gitlink OID, not its subtree
-      if (!fs.lstatSync(path.join(root, file)).isFile()) throw new Error(`mapped source not materialized as a regular file: ${file}`);
-      fs.accessSync(path.join(root, file), fs.constants.R_OK);
-    }
     eligible.push(entry);
     scopes.push({ path: entry.path, globs: entry.sources, since: continuous ? proof.source : null,
       present, removed: sources.filter(f => !tracked.has(f)), ...(gitlinks.length ? { gitlinks } : {}) });
@@ -665,7 +713,8 @@ function artifactContext(cwd, file) {
     if (priorLink) return { ...result, reason: `${priorLink.reason} at inspected revision: ${priorLink.file}` };
     result.inspectedSourceCommit = proof.source;
     const index = gitRecords(root, ['ls-files', '-v', '--stage', '-z']);
-    const link = obstruction(treeLinks(root, 'HEAD'), policy) || checkoutSourceLink(root, policy, local, index);
+    const tracked = new Map();
+    const link = obstruction(treeLinks(root, 'HEAD', tracked), policy) || checkoutSourceLink(root, policy, local, index);
     if (link) return { ...result, reason: `${link.reason} in checkout mapping: ${link.file}` };
     if (definition(entry) !== definition(proof.entry)) return { ...result, reason: 'mapping changed since inspection' };
     const paths = ownedPaths([entry]);
@@ -675,6 +724,11 @@ function artifactContext(cwd, file) {
       .filter(f => paths.has(f) || matchesAny(f, entry.sources));
     if (hidden.length) return { ...result, reason: `git skips worktree checks for: ${hidden.join(', ')}` };
     result.changedArtifacts = [...new Set([...changedFiles([proof.commit, 'HEAD'], root), ...local].filter(f => paths.has(f)))].sort();
+    // A stale report also guides a reader to a subset of paths. Verify every path it would omit.
+    const unchanged = materializedPaths(entry, tracked);
+    for (const f of [...result.changedSources, ...result.changedArtifacts]) unchanged.delete(f);
+    const mismatch = byteCheck(root, tracked)(unchanged);
+    if (mismatch) return { ...result, reason: `${mismatch.reason}: ${mismatch.file}` };
     result.status = result.changedSources.length || result.changedArtifacts.length ? 'stale' : 'current';
     return result;
   } catch (err) { return { ...result, reason: `cannot establish freshness: ${err.message}` }; }
@@ -712,15 +766,13 @@ function run({ root, branch, head, token }, deps = {}) {
     const name = `${branch}${SUFFIX}`;
     wt = freshWorktree(root, head);
     const env = { ...process.env, [ENV_FLAG]: '1' };
-    const { eligible: due, scopes, skipped } = inspectionScopes(wt.dir, head, scheduled);
-    const report = skipDetails(skipped);
-    const retries = due.filter(d => d.retry).map(d => d.retry);
-    const finished = skipped.length ? { attempted: head } : { synced: head };
+    const { eligible, scopes, skipped } = inspectionScopes(wt.dir, head, scheduled);
     // Record obstructions before running any eligible work: failures must not erase a pending retry.
-    if (skipped.length) writeState(dir, branch, { pending: [...skipped, ...retries] });
-    if (!due.length) {
-      writeState(dir, branch, { ...finished, error: null });
-      return `no eligible artifacts${report}`;
+    const recordSkips = entries => writeState(dir, branch, { pending: [...skipped, ...entries.flatMap(d => d.retry || [])] });
+    if (skipped.length) recordSkips(eligible);
+    if (!eligible.length) {
+      writeState(dir, branch, { attempted: head, error: null });
+      return `no eligible artifacts${skipDetails(skipped)}`;
     }
     const repo = deps.repo || originRepo(root);
     // One path per line for paged readers, no path list in argv. Exclusive creation never clobbers a checkout
@@ -740,19 +792,39 @@ function run({ root, branch, head, token }, deps = {}) {
     if (git(['rev-parse', 'HEAD'], wt.dir) !== head || tryGit(['symbolic-ref', '-q', 'HEAD'], wt.dir) !== null) {
       throw new Error('the sync agent moved HEAD or checked out a branch; nothing published');
     }
-    for (const d of due) if (d.then) sh(d.then, wt.dir);
-    const allowed = ownedPaths(due);
-    const touched = [...new Set([...changedFiles(['HEAD'], wt.dir),
-      ...untrackedFiles(wt.dir)])];
-    const outside = touched.filter(f => !allowed.has(f));
+    for (const d of eligible) if (d.then) sh(d.then, wt.dir);
+    const writable = ownedPaths(eligible);
+    const edits = [...new Set([...changedFiles(['HEAD'], wt.dir), ...untrackedFiles(wt.dir)])];
+    const outside = edits.filter(f => !writable.has(f));
     if (outside.length) throw new Error(`the sync agent changed files that are not its artifacts, nothing published: ${outside.join(', ')}`);
+    if (edits.length) git(['--literal-pathspecs', 'add', '--', ...edits], wt.dir);
+    // Staging may clean an edited artifact to a different blob. Compare final bytes, unchanged outputs
+    // included, before issuing receipts; unstage only rejected mappings in this disposable index.
+    const staged = new Map();
+    let tree = git(['write-tree'], wt.dir);
+    treeLinks(wt.dir, tree, staged);
+    const checkOutputs = byteCheck(wt.dir, staged);
+    const due = eligible.filter(d => {
+      const mismatch = checkOutputs(ownedPaths([d]));
+      if (mismatch) skipped.push({ path: d.path, ...mismatch });
+      return !mismatch;
+    });
+    const allowed = ownedPaths(due);
+    if (due.length !== eligible.length) {
+      recordSkips(due);
+      const rejected = [...writable].filter(f => !allowed.has(f));
+      if (rejected.length) git(['--literal-pathspecs', 'reset', '-q', head, '--', ...rejected], wt.dir);
+      tree = git(['write-tree'], wt.dir);
+    }
+    const touched = changedFiles([head, tree], wt.dir);
+    const report = skipDetails(skipped);
+    const retries = due.filter(d => d.retry).map(d => d.retry);
+    const finished = skipped.length ? { attempted: head } : { synced: head };
     if (!touched.length) {
       writeState(dir, branch, { ...finished, ...(skipped.length ? {} : keep),
         pending: [...skipped, ...retries.filter(r => r.resolvedBy)], error: null });
-      return `${skipped.length ? 'eligible artifacts unchanged' : 'artifacts already current'}${report}`;
+      return `${!due.length ? 'no eligible artifacts' : skipped.length ? 'eligible artifacts unchanged' : 'artifacts already current'}${report}`;
     }
-    git(['add', '--', ...touched], wt.dir);
-    const tree = git(['write-tree'], wt.dir);
     execFileSync('git', ['commit', '--quiet', '-F', '-'], { cwd: wt.dir, input: commitMessage({ due, head, branch, tree, touched, ticket, sync: config.sync }), env, stdio: ['pipe', 'pipe', 'pipe'] });
     const commit = git(['rev-parse', 'HEAD'], wt.dir);
     checkPublication(wt.dir, head, commit, allowed);
