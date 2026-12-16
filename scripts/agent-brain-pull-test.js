@@ -838,7 +838,8 @@ for (const layout of ['source', 'installed']) {
       return note;
     };
     const callsFile = path.join(target, 'calls.jsonl');
-    for (const file of ['unmapped.md', outside, 'escape.md']) {
+    fs.symlinkSync(path.join(cwd, 'current.md'), path.join(cwd, 'unmapped-alias.md'));
+    for (const file of ['unmapped.md', 'unmapped-alias.md', outside]) {
       assert.equal(await pi(file), undefined, file);
       assert.equal(claude(file), undefined, file);
     }
@@ -862,7 +863,9 @@ for (const layout of ['source', 'installed']) {
     const asURL = file => require('node:url').pathToFileURL(file).href;
     assert.deepEqual(await pi(asURL(path.join(cwd, 'overview.md'))), patch);
     assert.equal(await pi(asURL(outside)), undefined);
-    assert.equal(await pi(asURL(path.join(cwd, 'escape.md'))), undefined);
+    const escapeNote = claude('escape.md');
+    assert.match(escapeNote, /unknown for "docs\/escape\.md"/);
+    assert.equal((await pi(asURL(path.join(cwd, 'escape.md')))).content[1].text, escapeNote);
     const unknown = claude('rendered.html');
     assert.match(unknown, /unknown for "docs\/overview\.md"/);
     assert.match(unknown, /Reason: "no landed inspection"/);
@@ -870,6 +873,13 @@ for (const layout of ['source', 'installed']) {
     assert.equal((await pi(path.join(cwd, 'rendered.html'))).content[1].text, unknown);
     assert.equal(await pi('current.md'), undefined);
     assert.equal(claude('current.md'), undefined);
+    const beforeLinkRead = fs.readFileSync(callsFile, 'utf8');
+    fs.unlinkSync(path.join(cwd, 'current.md'));
+    fs.symlinkSync(path.join(cwd, 'overview.md'), path.join(cwd, 'current.md'));
+    const replacementNote = claude('current.md');
+    assert.match(replacementNote, /unknown for "docs\/current\.md"/);
+    assert.deepEqual(await pi('current.md'), { content: [...content, { type: 'text', text: replacementNote }], structuredContent });
+    assert.equal(fs.readFileSync(callsFile, 'utf8'), beforeLinkRead, 'no inspection is run on the referent');
     for (const file of ['conflict.md', 'bad.md']) {
       assert.match((await pi(file)).content[1].text, /inspection unavailable or ambiguous/);
       assert.match(claude(file), /inspection unavailable or ambiguous/);

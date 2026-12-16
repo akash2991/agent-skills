@@ -66,9 +66,11 @@ async function freshnessNote(cwd, file, signal) {
     const absolute = path.resolve(cwd, file);
     const relative = relativeFile(root, absolute) || relativeFile(await fs.realpath(root), absolute);
     if (!relative || !await isMapped(root, relative)) return undefined;
-    // Do not apply this checkout's history to bytes read through a symlink to another file.
-    if (await fs.realpath(absolute) !== path.join(await fs.realpath(root), relative)) return undefined;
     mappedFile = relative;
+    // Warn about the requested mapping, never apply its receipt to a symlink's target.
+    if (await fs.realpath(absolute) !== path.join(await fs.realpath(root), relative)) {
+      return formatNote({ status: 'unknown', artifact: relative, reason: 'requested mapped path resolves to another file' });
+    }
     const { stdout } = await exec(process.execPath, [SCRIPT, 'context', '--path', relative.startsWith('--') ? `./${relative}` : relative, '--cwd', root], {
       cwd: root, signal, timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
       // No automatic object fetches in a partial clone (including old Git), nor optional index writes.
