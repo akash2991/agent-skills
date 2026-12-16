@@ -174,12 +174,36 @@ const optionalU64 = value => {
   return unsigned(source) && BigInt(source) <= U64_MAX;
 };
 
-// Preserve JSON numeric spelling through an unrelated settings merge. Serde distinguishes integer
-// `5` from float `5.0`, and JavaScript numbers alone would round some valid native u64/i64 fields.
+// Scan complete string and container tokens before JSON.parse can collapse duplicate members.
+// JSON.parse still validates the grammar and decodes keys (including equivalent Unicode escapes).
+function hasDuplicateMembers(input) {
+  const stack = [];
+  const colon = /[ \t\r\n]*:/y;
+  for (const match of input.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g)) {
+    const token = match[0];
+    if (token === '{') stack.push(new Set());
+    else if (token === '[') stack.push(null);
+    else if (token === '}' || token === ']') stack.pop();
+    else if (stack.at(-1)) {
+      colon.lastIndex = match.index + token.length;
+      if (!colon.test(input)) continue;
+      const key = JSON.parse(token);
+      const members = stack.at(-1);
+      if (members.has(key)) return true;
+      members.add(key);
+    }
+  }
+  return false;
+}
+
+// Preserve numeric spelling: Serde distinguishes `5` from `5.0`, and JavaScript numbers round some u64/i64 fields.
 function parseCodexHookSettings(bytes) {
-  const input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-  return JSON.parse(input, (_key, value, context) => typeof value === 'number' && context.source !== JSON.stringify(value)
-    ? JSON.rawJSON(context.source) : value);
+  try {
+    const input = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (!hasDuplicateMembers(input)) return JSON.parse(input, (_key, value, context) =>
+      typeof value === 'number' && context.source !== JSON.stringify(value) ? JSON.rawJSON(context.source) : value);
+  } catch { throw new Error('Native settings must contain valid JSON (contents omitted)'); }
+  throw new Error('Codex settings must not contain duplicate JSON fields (contents omitted)');
 }
 
 // Matches the representable-in-TOML check on the pinned Codex MCP hook input (including nested values).
@@ -211,6 +235,36 @@ function assertObject(value, what) {
   if (value !== undefined && !isObject(value)) throw new Error(`${what} must be an object`);
 }
 
+// Codex approval keys include event, group index, and handler index. Do not move a foreign slot,
+// even if the command text and matcher would remain identical. No trust records are read or edited.
+function mergeCodexHookGroups(groups, isOwned, wanted, label) {
+  let pending = wanted;
+  let lastGroupToKeep = -1;
+  const next = groups.map((group, groupIndex) => {
+    let changed = false;
+    const hooks = [];
+    for (const [index, hook] of (group.hooks ?? []).entries()) {
+      if (!isOwned(hook)) {
+        if (hooks.length !== index) throw new Error(`${label}[${groupIndex}].hooks[${index}]: cannot update telemetry without moving a Codex project hook approval slot`);
+        hooks.push(hook);
+      } else {
+        changed = true;
+        // Null and omitted both mean match-all. Preserve the exact original group settings.
+        if (pending && group.matcher == null) {
+          hooks.push(pending.hooks[0]);
+          pending = undefined;
+        }
+      }
+    }
+    if (!changed || hooks.length) lastGroupToKeep = groupIndex;
+    return changed ? { ...group, hooks } : group;
+  });
+  // Keep emptied groups before surviving groups as placeholders; only trim owned-only tail groups.
+  next.length = lastGroupToKeep + 1;
+  if (pending) next.push(pending);
+  return next;
+}
+
 function mergeClaudeHooks(settings, name, entry, dir, target) {
   const codex = usesCodexSchema(name, entry);
   if (codex && (!optionalString(settings.description) || Object.keys(settings).some(key => key !== 'hooks' && key !== 'description'))) {
@@ -237,7 +291,8 @@ function mergeClaudeHooks(settings, name, entry, dir, target) {
     }
     const wanted = Object.hasOwn(entry.events, event) ? { hooks: [{ type: 'command', command,
       timeout: event === 'SessionEnd' ? entry.sessionEndTimeout || HOOK_TIMEOUT : HOOK_TIMEOUT }] } : undefined;
-    const merged = mergeOwnedHookGroups(groups, hook => ownsHook(hook, name, entry, target), wanted);
+    const owned = hook => ownsHook(hook, name, entry, target);
+    const merged = codex ? mergeCodexHookGroups(groups, owned, wanted, `${entry.config} hooks.${event}`) : mergeOwnedHookGroups(groups, owned, wanted);
     if (!merged.length && groups.length) delete hooks[event]; else hooks[event] = merged;
   }
   return { ...settings, hooks };
@@ -337,7 +392,7 @@ function probe(target, name, { dir = TELEMETRY_PATH, run = spawnSync } = {}) {
     } else {
       const native = Object.keys(entry.events).find(event => entry.events[event] === 'tool');
       const configFile = path.join(target, entry.config);
-      const settings = readSettings(configFile);
+      const settings = readSettings(configFile, {}, usesCodexSchema(name, entry) ? parseCodexHookSettings : undefined);
       const agy = entry.format === 'antigravity-hooks';
       const groups = (agy ? settings[ANTIGRAVITY_NAME] : settings.hooks)?.[native] || [];
       const expectedCommand = hookCommand(name, entry, dir, target);

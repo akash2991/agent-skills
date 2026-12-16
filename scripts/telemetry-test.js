@@ -1035,6 +1035,10 @@ function brainFixture({ pull = false } = {}) {
   return root;
 }
 const cli = (brain, args, env = {}) => spawnSync(process.execPath, [path.join(brain, 'scripts/agent-brain.js'), ...args], { encoding: 'utf8', env: { ...process.env, HERDR_ENV: '0', ...env } });
+const treeSnapshot = target => fs.readdirSync(target, { recursive: true }).sort().map(rel => {
+  const entry = path.join(target, rel), stat = fs.statSync(entry);
+  return [rel, stat.mtimeMs, stat.isFile() ? fs.readFileSync(entry) : null];
+});
 
 test('target aliases share physical registration, source detection and delivery without rewriting hooks', t => {
   const parent = tmpDir('directory-identity');
@@ -1178,16 +1182,12 @@ test('Codex preflight rejects malformed native handlers before pull or onboard w
   const invalid = { hooks: { PostToolUse: [{ hooks: [null] }] } };
   writeJson(file, invalid);
   writeJson(path.join(target, '.claude/settings.json'), { model: 'keep me' });
-  const snapshot = () => fs.readdirSync(target, { recursive: true }).sort().map(rel => {
-    const entry = path.join(target, rel), stat = fs.statSync(entry);
-    return [rel, stat.mtimeMs, stat.isFile() ? fs.readFileSync(entry) : null];
-  });
-  const before = snapshot();
+  const before = treeSnapshot(target);
   for (const args of [['pull'], ['onboard'], ['onboard', 'codex']]) {
     const result = cli(ROOT, [...args, '--target', target]);
     assert.equal(result.status, 2, `${args}: ${result.stderr}`);
     assert.match(result.stderr, /hooks\.PostToolUse\[0\]\.hooks\[0\] is not a valid Codex handler/);
-    assert.deepEqual(snapshot(), before, `${args} must not create, rewrite, or touch any file`);
+    assert.deepEqual(treeSnapshot(target), before, `${args} must not create, rewrite, or touch any file`);
   }
   assert.equal(fs.existsSync(path.join(target, '.agent-brain/install-state.json')), false);
 
@@ -1206,10 +1206,97 @@ test('Codex preflight rejects malformed native handlers before pull or onboard w
   }
 });
 
+test('Codex preserves native project approval keys in a shared matcher group or when appending a separate group', () => {
+  const project = name => ({ type: 'command', command: `echo project-${name}` });
+  const first = project('before'), after = project('after'), following = project('following');
+  for (const [label, matcher, separate] of [['null', { matcher: null }, false], ['omitted', {}, false], ['tool-specific', { matcher: 'Bash' }, true]]) {
+    const target = projectFixture();
+    const entry = harnesses.codex;
+    const file = path.join(target, entry.config);
+    const old = { type: 'command', command: install.hookCommand('codex', entry, install.SOURCE_PATH, target), timeout: 2 };
+    const groups = separate
+      ? [{ ...matcher, hooks: [first, old] }, { ...matcher, hooks: [old] }, { matcher: 'Read', hooks: [following] }]
+      : [{ ...matcher, hooks: [first, old, after] }, { matcher: 'Read', hooks: [following] }];
+    writeJson(file, { hooks: { PostToolUse: groups } });
+    // Native Codex keys approval by config source + event + group index + handler index.
+    const approvals = list => list.flatMap((group, i) => group.hooks.flatMap((hook, j) =>
+      hook.command.startsWith('echo project-') ? [[`${file}:post_tool_use:${i}:${j}`, group.matcher, hook]] : []));
+    const before = approvals(groups);
+    const pull = () => cli(ROOT, ['pull', '--target', target]);
+    const result = pull();
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+    const next = readJson(file).hooks.PostToolUse;
+    assert.deepEqual(approvals(next), before, label);
+    const managed = { type: 'command', command: install.hookCommand('codex', entry, install.TELEMETRY_PATH, target), timeout: 5 };
+    assert.deepEqual(next, separate
+      ? [{ ...matcher, hooks: [first] }, { ...matcher, hooks: [] }, groups[2], { hooks: [managed] }]
+      : [{ ...matcher, hooks: [first, managed, after] }, groups[1]], label);
+    const stamp = new Date('2001-01-01T00:00:00Z');
+    fs.utimesSync(file, stamp, stamp);
+    const bytes = fs.readFileSync(file);
+    const repeated = pull();
+    assert.equal(repeated.status, 0, `${label}: ${repeated.stderr}`);
+    assert.deepEqual(approvals(readJson(file).hooks.PostToolUse), before);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    assert.equal(fs.statSync(file).mtimeMs, stamp.getTime());
+  }
+});
+
+test('Codex refuses to remove an owned handler if it would shift a foreign approval slot', () => {
+  const target = projectFixture();
+  const entry = harnesses.codex;
+  const file = path.join(target, entry.config);
+  const old = { type: 'command', command: install.hookCommand('codex', entry, install.SOURCE_PATH, target), timeout: 2 };
+  const project = { type: 'command', command: 'echo project' };
+  for (const group of [{ matcher: 'Bash', hooks: [old, project] }, { matcher: null, hooks: [old, old, project] }]) {
+    writeJson(file, { hooks: { PostToolUse: [group] } });
+    const before = treeSnapshot(target);
+    for (const args of [['pull'], ['onboard', 'codex']]) {
+      const result = cli(ROOT, [...args, '--target', target]);
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /cannot update telemetry without moving a Codex project hook approval slot/);
+      assert.deepEqual(treeSnapshot(target), before);
+    }
+  }
+});
+
+test('duplicate Codex JSON fields fail pull and onboard before rewriting settings or install state', () => {
+  const originalHandlers = '[{"hooks":[{"type":"command","command":"echo first project hook"}]}]';
+  const otherHandlers = '[{"hooks":[{"type":"command","command":"echo second project hook"}]}]';
+  for (const installed of [false, true]) {
+    const target = projectFixture(), file = path.join(target, '.codex/hooks.json');
+    const statePath = path.join(target, '.agent-brain/install-state.json');
+    if (installed) {
+      const setup = cli(ROOT, ['pull', '--target', target]);
+      assert.equal(setup.status, 0, setup.stderr);
+    }
+    const stateBefore = installed ? fs.readFileSync(statePath) : undefined;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    for (const body of [
+      `{"hooks":{"PreToolUse":${originalHandlers},"${String.raw`\u0050reToolUse`}":${otherHandlers}}}\n`,
+      `{"hooks":{"PreToolUse":${originalHandlers}},"hooks":{"PreToolUse":${otherHandlers}}}\n`,
+      '{"hooks":{"PostToolUse":[{"matcher":null,"matcher":"Bash","hooks":[]}]}}\n',
+      '{"hooks":{"PostToolUse":[{"hooks":[],"hooks":[]}]}}\n',
+      '{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"echo first","command":"echo second"}]}]}}\n',
+    ]) {
+      fs.writeFileSync(file, body);
+      const before = treeSnapshot(target);
+      for (const args of [['pull'], ['onboard'], ['onboard', 'codex']]) {
+        const result = cli(ROOT, [...args, '--target', target]);
+        assert.equal(result.status, 2, `${args}: ${result.stderr}`);
+        assert.match(result.stderr, /duplicate JSON fields/);
+        assert.equal(fs.readFileSync(file, 'utf8'), body);
+        assert.deepEqual(fs.existsSync(statePath) ? fs.readFileSync(statePath) : undefined, stateBefore);
+        assert.deepEqual(treeSnapshot(target), before);
+      }
+    }
+  }
+});
+
 test('Codex preflight preserves native foreign variants, matcher groups, and exact integer settings', () => {
   const target = projectFixture();
   const file = path.join(target, '.codex/hooks.json');
-  const foreign = `{"description":"project hooks","hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[
+  const foreign = String.raw`{"description":"project hooks, not JSON: {\"hooks\":1, \"hooks\":2}","hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[
     {"type":"mcp_tool","server":"audit","tool":"scan","input":{"checks":[true,{"large":9007199254740993}],"weight":1.0}},
     {"type":"command","command":"echo audit","command_windows":"echo windows","timeout":18446744073709551615,"async":false,"statusMessage":null,"additionalContextLimit":0},
     {"type":"prompt","prompt":"project-owned"},{"type":"agent"}]},{"matcher":null}],"PreToolUse":[]}}`;

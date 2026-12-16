@@ -8,13 +8,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-function readSettings(file, missingValue = {}, parse = bytes => JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))) {
+function parseSettings(bytes) {
+  try { return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
+  catch { throw new Error('Native settings must contain valid JSON (contents omitted)'); }
+}
+
+function readSettings(file, missingValue = {}, parse = parseSettings) {
   try {
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe native settings');
-    let value;
-    try { value = parse(fs.readFileSync(file)); }
-    catch { throw new Error('Native settings must contain valid JSON (contents omitted)'); }
+    const value = parse(fs.readFileSync(file));
     if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.isRawJSON(value)) throw new Error('Native settings must be an object');
     return value;
   } catch (error) {
@@ -56,7 +59,7 @@ function mergeOwnedHookGroups(groups, isOwned, replacement) {
   const next = [];
   let pending = replacement;
   for (const group of groups) {
-    const entries = group.hooks ?? []; // Codex defaults an omitted hooks field to an empty array.
+    const entries = group.hooks ?? [];
     const kept = entries.filter(hook => !isOwned(hook));
     if (kept.length === entries.length) { next.push(group); continue; }
     if (pending) {

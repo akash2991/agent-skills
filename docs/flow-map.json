@@ -1287,7 +1287,7 @@
       "summary": "What a session did, recorded by each harness's own hooks: no model, no instruction, nothing shown to the agent.",
       "steps": [
         [
-          "Preflight registry paths and settings, merge only owned launchers in place, and install Codex hooks that travel with the checkout",
+          "Preflight settings, refusing duplicate Codex JSON fields; replace owned launchers without shifting project approval indices; install portable Codex hooks",
           "det",
           "scripts/lib/telemetry-install.js",
           ""
