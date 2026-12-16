@@ -135,8 +135,9 @@ function updateAttribution(session, event) {
   const checkoutChanged = checkoutObserved && session.root !== event.root;
   const branchChanged = location && (checkoutObserved || event.branch) && session.branch !== event.branch;
   const tabChanged = event.tab && session.tab && event.tab !== session.tab;
+  const tabTicketless = event.tab && event.tab === session.tab && event.tabTicketless === true;
   if ((session.ticketFrom === 'branch' && (checkoutChanged || branchChanged)) ||
-    (session.ticketFrom === 'worktree' && checkoutChanged) || (session.ticketFrom === 'tab' && tabChanged)) {
+    (session.ticketFrom === 'worktree' && checkoutChanged) || (session.ticketFrom === 'tab' && (tabChanged || tabTicketless))) {
     delete session.ticket;
     delete session.ticketFrom;
   }
@@ -224,8 +225,10 @@ function summarize(events) {
           if (typeof event.ok !== 'boolean') delete s.testFails;
           else if (event.ok === false && s.testFails !== undefined) s.testFails += 1;
         }
-        // Legacy dispatch targets lack option-validation evidence; command text is not available to recheck.
-        const validated = act === 'dispatch' ? event.dispatchValidated === true : act === 'spawn' && event.launchHarness;
+        // A successful background-task acknowledgement is not prompt submission. Legacy records lack
+        // foreground evidence and cannot be rechecked without the original input.
+        const validated = act === 'dispatch' ? event.dispatchValidated === true && event.dispatchForeground === true
+          : act === 'spawn' && event.launchHarness;
         if (event.ok === true && validated) for (const target of event.targets || []) {
           if (!linksByPane.has(target)) linksByPane.set(target, []);
           linksByPane.get(target).push({ at, act, by: event.session, launchHarness: event.launchHarness });

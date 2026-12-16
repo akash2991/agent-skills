@@ -292,9 +292,11 @@ test('Antigravity uses only its explicit native error string for tool outcomes',
     const summarizeChild = event => summarize([child[0], event, child[1]]).find(s => s.session === 'child');
     assert.equal(Object.hasOwn(summarizeChild(broken), 'parent'), false);
     assert.equal(Object.hasOwn(summarizeChild(broken), 'unconfirmedSpawnFrom'), false);
+    assert.equal(possible.ok, true);
     const inferred = summarizeChild(possible);
+    // Antigravity's outcome does not establish foreground dispatch mode.
     assert.deepEqual([inferred.parent, inferred.parentFrom, inferred.unconfirmedSpawnFrom], act === 'spawn'
-      ? [undefined, undefined, 'agy-caller'] : ['agy-caller', 'dispatch', undefined]);
+      ? [undefined, undefined, 'agy-caller'] : [undefined, undefined, undefined]);
   }
   assert.ok(install.coverage(harnesses.antigravity).reports.includes('native tool outcomes'));
 });
@@ -371,6 +373,42 @@ test('ticket, persona, project and Herdr pane come from the checkout, the branch
   assert.equal(core.derive({ event: 'invoke', cwd: plain }, { env, run }).persona, undefined);
   assert.equal(calls.length, beforeInvoke, 'Antigravity does not query Herdr on every model call');
   for (const [value, ticket] of [['FAC-57-factory-telemetry', 'FAC-57'], ['feat/abc-7-x', 'ABC-7'], ['main', undefined], ['utf8', undefined], ['release-2026', undefined], ['fix-12-then-FAC-3', 'FAC-3'], ['x-0', undefined]]) assert.equal(core.ticketIn(value), ticket, value);
+});
+
+test('an observed ticketless rename clears a tab ticket but skipped and failed lookups do not', () => {
+  const root = checkoutFixture('main'), store = tmpDir('tab-rename');
+  const env = { AGENT_BRAIN_TELEMETRY_DIR: store, HERDR_ENV: '1', HERDR_TAB_ID: 'w1:t3' };
+  const tabLabel = label => () => JSON.stringify({ result: { tab: { label } } });
+  let now = Date.parse('2026-12-16T10:00:00Z');
+  const emit = (event, run) => {
+    const recorded = core.record('pi', { sessionId: 'renamed', event, cwd: root }, { env, now: now++, run });
+    assert.ok(recorded);
+    return recorded;
+  };
+  const start = emit('session_start', tabLabel('FAC-57 PRIVATE_INITIAL_LABEL'));
+  let queries = 0;
+  const skipped = emit('agent_end', () => { queries += 1; return tabLabel('PRIVATE_UNEXPECTED_LOOKUP')(); });
+  assert.equal(queries, 0);
+  const failed = emit('input', () => { throw new Error('PRIVATE_LOOKUP_FAILURE'); });
+  const malformed = emit('input', () => JSON.stringify({ result: { tab: {} } }));
+  for (const event of [skipped, failed, malformed]) assert.equal(Object.hasOwn(event, 'tabTicketless'), false);
+  const read = () => summarize(lines(store))[0];
+  assert.deepEqual([start.ticket, start.ticketFrom, read().ticket, read().ticketFrom], ['FAC-57', 'tab', 'FAC-57', 'tab']);
+
+  const renamed = emit('input', tabLabel('Triage PRIVATE_TICKETLESS_LABEL'));
+  assert.deepEqual([renamed.tab, renamed.root, renamed.ticket, renamed.tabTicketless], [start.tab, start.root, undefined, true]);
+  const cleared = read();
+  assert.equal(Object.hasOwn(cleared, 'ticket'), false);
+  assert.equal(Object.hasOwn(cleared, 'ticketFrom'), false);
+
+  const replaced = emit('input', tabLabel('FAC-88 PRIVATE_REPLACEMENT_LABEL'));
+  assert.equal(Object.hasOwn(replaced, 'tabTicketless'), false);
+  assert.deepEqual([read().ticket, read().ticketFrom], ['FAC-88', 'tab']);
+  const [replacementOnly] = summarize([start, replaced]);
+  assert.deepEqual([replacementOnly.ticket, replacementOnly.ticketFrom], ['FAC-88', 'tab']);
+  emit('input', tabLabel(''));
+  assert.equal(Object.hasOwn(read(), 'ticketFrom'), false, 'an empty title is also an observed ticketless label');
+  assert.doesNotMatch(JSON.stringify(lines(store)), /PRIVATE_/);
 });
 
 test('a linked worktree reports its own root and the main checkout as its project', () => {
@@ -854,6 +892,39 @@ test('rejected, unresolved or outcome-unknown prompt attempts cannot parent a se
     assert.equal(child(call('claude', flags, 'PostToolUseFailure')).parent, undefined);
     const { dispatchValidated: _marker, ...legacy } = succeeded;
     assert.equal(child(legacy).parent, undefined, 'legacy successful calls did not attest option validation');
+  }
+});
+
+test('native background shell acknowledgements and legacy events cannot establish dispatch parentage', () => {
+  const command = 'herdr agent prompt w1:p2 PRIVATE_PROMPT_TEXT';
+  const at = seconds => new Date(seconds * 1000).toISOString();
+  const claude = (tool, args = {}) => core.normalize('claude', {
+    hook_event_name: 'PostToolUse', session_id: 'caller', tool_name: tool, tool_input: { command, ...args },
+    tool_response: { stdout: 'PRIVATE_TOOL_RESULT' },
+  });
+  const timeline = (call) => summarize([
+    { t: at(100), session: 'recipient', harness: 'pi', pane: 'w1:p2', event: 'session.start' },
+    { t: at(101), ...call },
+    { t: at(110), session: 'recipient', harness: 'pi', pane: 'w1:p2', event: 'turn.end' },
+  ]);
+  const foreground = claude('Bash', { run_in_background: false });
+  const { dispatchForeground: _marker, ...legacy } = foreground;
+  for (const event of [claude('Monitor'), claude('Bash', { run_in_background: true }),
+    claude('Bash', { run_in_background: 'false' }), claude('Bash', { run_in_background: null }), legacy]) {
+    const list = timeline(event);
+    assert.deepEqual([event.acts, event.ok, event.targets, event.dispatchValidated], [['dispatch'], true, ['w1:p2'], true]);
+    assert.equal(Object.hasOwn(event, 'dispatchForeground'), false, event.tool);
+    assert.equal(Object.hasOwn(list.find(s => s.session === 'recipient'), 'parent'), false, event.tool);
+    const caller = list.find(s => s.session === 'caller');
+    assert.deepEqual([caller.acts.dispatch, caller.toolFails], [1, 0]);
+    assert.doesNotMatch(JSON.stringify(event), /PRIVATE_|run_in_background/);
+  }
+  const pi = core.normalize('pi', { event: 'tool_execution_end', toolName: 'bash', sessionId: 'caller', input: { command }, isError: false });
+  for (const event of [foreground, claude('Bash'), pi]) {
+    assert.equal(event.dispatchForeground, true);
+    const recipient = timeline(event).find(s => s.session === 'recipient');
+    assert.deepEqual([recipient.parent, recipient.parentFrom], ['caller', 'dispatch']);
+    assert.doesNotMatch(JSON.stringify(event), /PRIVATE_|run_in_background/);
   }
 });
 

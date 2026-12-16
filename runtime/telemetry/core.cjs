@@ -299,9 +299,10 @@ function derive(event, { env = process.env, run } = {}) {
     if (PANE.test(env[variable] || '')) out[key] = env[variable];
   }
   const label = ['session.start', 'prompt'].includes(event.event) ? tabLabel(env, run) : undefined;
-  const sources = [['branch', place.branch], ['worktree', place.root && path.basename(place.root)], ['tab', label]];
-  for (const [source, value] of sources) {
-    const ticket = ticketIn(value);
+  const tabTicket = ticketIn(label);
+  if (label !== undefined && !tabTicket) out.tabTicketless = true;
+  const sources = [['branch', ticketIn(place.branch)], ['worktree', ticketIn(place.root && path.basename(place.root))], ['tab', tabTicket]];
+  for (const [source, ticket] of sources) {
     if (ticket) { out.ticket = ticket; out.ticketFrom = source; break; }
   }
   if (personaFile(place.root, event.agentType)) { out.persona = event.agentType; out.personaFrom = 'agent-type'; }
@@ -329,6 +330,17 @@ function shellCommand(payload, shell) {
   const args = nativeField(payload, shell.input);
   if (tool === 'Monitor' && args && Object.hasOwn(args, 'ws')) return undefined; // WebSocket mode is not shell input.
   return nativeField(args, shell.argument);
+}
+
+// Record only a recognized foreground request mode, never infer it from a generic tool outcome or result text.
+function foregroundShell(payload, shell) {
+  const policy = shell?.foreground;
+  if (!policy || nativeField(payload, shell.name) !== policy.tool) return false;
+  if (!policy.backgroundFlag) return true;
+  const args = nativeField(payload, shell.input);
+  // Claude Bash's optional run_in_background flag defaults to false. Mistyped or inherited flags aren't evidence.
+  return args && typeof args === 'object' &&
+    (!(policy.backgroundFlag in args) || nativeField(args, policy.backgroundFlag) === false);
 }
 
 function allowedToolMetadata(entry, tool) {
@@ -383,6 +395,7 @@ function normalize(harness, payload, entry = REGISTRY.harnesses[harness]) {
         for (const key of ['skill', 'subagent']) set(key, nativeField(args, fields[key]), NAME);
       }
       Object.assign(event, classify(shellCommand(payload, entry.shell)));
+      if (event.dispatchValidated === true && foregroundShell(payload, entry.shell)) event.dispatchForeground = true;
       event.event = 'tool';
       // Record only explicit native tool outcomes, never result text or a presumed subprocess exit code.
       if (entry.toolOutcome === 'event') event.ok = kind !== 'tool.fail';

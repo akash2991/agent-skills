@@ -1293,13 +1293,13 @@
           ""
         ],
         [
-          "Normalize native events to metadata; validate standalone launcher forms and keep only the literal pane and intended harness, not command text or output",
+          "Normalize native events to metadata; validate standalone shell forms and mark recognized foreground dispatch requests without retaining command text or output",
           "det",
           "runtime/telemetry/core.cjs",
           ""
         ],
         [
-          "Capture the physical directory from each adapter's location signal and derive checkout, ticket, persona and pane",
+          "Capture the physical session directory and derive checkout, ticket, persona and pane; mark a ticketless tab lookup without storing its label",
           "det",
           "runtime/telemetry/core.cjs",
           ""
@@ -1311,7 +1311,7 @@
           ""
         ],
         [
-          "Total activity across lifecycles and clear stale branch or worktree tickets; report launch matches as unconfirmed, and infer first-lifecycle dispatch only from validated commands with native tool success",
+          "Total activity across lifecycles and clear stale attribution; report unconfirmed launch matches and infer first-lifecycle dispatch only with validated arguments, foreground evidence and native tool success",
           "det",
           "runtime/telemetry/read.cjs",
           ""
