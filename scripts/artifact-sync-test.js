@@ -547,7 +547,7 @@ for (const harness of ['claude', 'pi', 'agy']) test(`${harness}: a landed inspec
   }
 });
 
-test('referent-only drift after a landed v2 inspection of a symlink never proves freshness or incremental scope', () => {
+test('referent-only drift after a landed inspection of a symlink never proves freshness or incremental scope', () => {
   const r = repo();
   const doc = 'docs/api.md', link = 'src/api.js', target = 'shared/api.js';
   const entry = { path: doc, sources: ['src/**'] };
@@ -738,13 +738,33 @@ for (const s of JSON.parse(text)) fs.writeFileSync(s.path, 'scope checked: ' + s
   runLarge(pushChange(r.root), a, ['src/a.js', ...names.map(n => `src/new/${n}`)], old);
 });
 
+test('sparse caller stays sparse while the updater can read the excluded source before certification', () => {
+  const r = repo();
+  const source = 'src/a.js';
+  const expected = fs.readFileSync(path.join(r.root, source), 'utf8');
+  git(['sparse-checkout', 'set', 'docs'], r.root);
+  assert.equal(fs.existsSync(path.join(r.root, source)), false);
+  runIt(r, { edit(cwd) {
+    assert.equal(fs.readFileSync(path.join(cwd, source), 'utf8'), expected);
+    assert.equal(git(['ls-files', '-v', '--', source], cwd), `H ${source}`);
+    edit(cwd);
+  } });
+  assert.equal(git(['sparse-checkout', 'list'], r.root), 'docs');
+  assert.equal(fs.existsSync(path.join(r.root, source)), false);
+  land(r);
+  git(['sparse-checkout', 'disable'], r.root);
+  const report = context(r.root, 'docs/map.html');
+  assert.equal(report.status, 'current');
+  assert.equal(report.inspectedSourceCommit, r.head);
+});
+
 test('old receipts cannot establish freshness or narrow a new inspection; remapping also requires full coverage', () => {
   const r = repo();
   runIt(r);
   land(r);
   const message = git(['log', '-1', '--format=%B'], r.root);
-  assert.match(message, /W12-Inspection-v2: /);
-  git(['commit', '-q', '--amend', '-m', message.replace('W12-Inspection-v2: ', 'W12-Inspection-v1: ')], r.root);
+  assert.match(message, /W12-Inspection-v3: /);
+  git(['commit', '-q', '--amend', '-m', message.replace('W12-Inspection-v3: ', 'W12-Inspection-v2: ')], r.root);
   for (const f of ['docs/map.md', 'docs/map.html']) assert.equal(context(r.root, f).status, 'unknown');
   const next = promptedRun(r, 'claude', pushChange(r.root, 'src/b.js'));
   assert.equal(next.scopes[0].since, null);
@@ -764,7 +784,7 @@ test('old receipts cannot establish freshness or narrow a new inspection; remapp
   assert.equal(context(r.root, 'docs/map.html').status, 'current');
 });
 
-// Recreate a landed v2 receipt with the right parent, tree, and mapping but an invalid publication diff.
+// Recreate a landed receipt with the right parent, tree, and mapping but an invalid publication diff.
 function landMalformedReceipt(r) {
   const entry = CONFIG.artifacts[0], extra = 'outside.txt';
   const parent = git(['rev-parse', 'HEAD'], r.root);
@@ -924,7 +944,7 @@ test('submodule descendants cannot support a receipt in history, at the pushed t
   assert.deepEqual(calls, [], 'no model or gh invocation');
   assert.equal(remote(r.root, `${BRANCH}-artifacts`), lastGood, 'no covering publication');
 
-  // Land an old-style v2 receipt at this unsupported source, with the right parent, tree and paths.
+  // Land a synthetic receipt at this unsupported source, with the right parent, tree and paths.
   edit(r.root);
   fs.copyFileSync(path.join(r.root, doc), path.join(r.root, 'docs/map.html'));
   git(['add', 'docs'], r.root);

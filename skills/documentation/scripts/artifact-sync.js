@@ -401,12 +401,16 @@ function freshWorktree(root, head) {
   const dir = path.join(holder, 'wt');
   // Checkout hooks off: nothing may change the files between the commit and what is read or checked.
   git(['-c', `core.hooksPath=${os.devNull}`, 'worktree', 'add', '--quiet', '--detach', dir, head], root);
-  if (git(['status', '--porcelain', '--untracked-files=all'], dir) !== '' || git(['rev-parse', 'HEAD'], dir) !== head) {
-    tryGit(['worktree', 'remove', '--force', dir], root);
-    fs.rmSync(holder, { recursive: true, force: true });
-    throw new Error(`the worktree for ${head.slice(0, 7)} does not match the commit`);
-  }
-  return { dir, remove: () => { tryGit(['worktree', 'remove', '--force', dir], root); fs.rmSync(holder, { recursive: true, force: true }); tryGit(['worktree', 'prune'], root); } };
+  const remove = () => { tryGit(['worktree', 'remove', '--force', dir], root); fs.rmSync(holder, { recursive: true, force: true }); tryGit(['worktree', 'prune'], root); };
+  try {
+    if (tryGit(['config', '--bool', 'core.sparseCheckout'], dir) === 'true') {
+      // Never disable sparsity through shared config. A normal sparse checkout has worktree-local settings.
+      if (tryGit(['config', '--bool', 'extensions.worktreeConfig'], dir) !== 'true') throw new Error('cannot materialize sparse sources without worktree-local config');
+      git(['-c', `core.hooksPath=${os.devNull}`, 'sparse-checkout', 'disable'], dir);
+    }
+    if (git(['status', '--porcelain', '--untracked-files=all'], dir) !== '' || git(['rev-parse', 'HEAD'], dir) !== head) throw new Error(`the worktree for ${head.slice(0, 7)} does not match the commit`);
+    return { dir, remove };
+  } catch (err) { remove(); throw err; }
 }
 
 // A publication must have exactly one parent (<head>) and only add or modify allowed regular files.
@@ -434,7 +438,8 @@ function checkPublication(cwd, head, commit, allowed) {
 
 // Read-side evidence only. Never use commit text to authorize a push, review exemption, or merge.
 // v1 attested a source head but prompted from the scheduler watermark. It cannot prove inspection continuity.
-const INSPECTION = 'W12-Inspection-v2: ';
+// v2 did not guarantee that a sparse publishing worktree materialized the mapped source files.
+const INSPECTION = 'W12-Inspection-v3: ';
 
 function commitMessage({ due, head, branch, tree, touched, ticket, sync }) {
   const artifacts = due.filter(d => [d.path, ...(d.outputs || [])].some(f => touched.includes(f))).map(d => d.path);
@@ -623,9 +628,16 @@ function inspectionScopes(root, head, due) {
     const sources = dueEntries([entry], files)[0]?.changed || [];
     const selected = new Set(sources);
     const gitlinks = links.filter(l => l.mode === '160000' && selected.has(l.file)).map(({ file, oid }) => ({ file, oid }));
+    const present = sources.filter(f => tracked.has(f));
+    const pointers = new Set(gitlinks.map(l => l.file));
+    for (const file of present) {
+      if (pointers.has(file)) continue; // the inspected value is the gitlink OID, not its subtree
+      if (!fs.lstatSync(path.join(root, file)).isFile()) throw new Error(`mapped source not materialized as a regular file: ${file}`);
+      fs.accessSync(path.join(root, file), fs.constants.R_OK);
+    }
     eligible.push(entry);
     scopes.push({ path: entry.path, globs: entry.sources, since: continuous ? proof.source : null,
-      present: sources.filter(f => tracked.has(f)), removed: sources.filter(f => !tracked.has(f)), ...(gitlinks.length ? { gitlinks } : {}) });
+      present, removed: sources.filter(f => !tracked.has(f)), ...(gitlinks.length ? { gitlinks } : {}) });
   }
   return { eligible, scopes, skipped };
 }
